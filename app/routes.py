@@ -75,6 +75,8 @@ async def get_attachment(request: Request, image_id: str):
 
 
 class NewTask(BaseModel):
+    provider: Optional[Literal["codex", "claude"]] = None
+    extra_usage_disabled_confirmed: bool = False
     repository: str
     base_ref: str = "main"
     name: str = ""
@@ -280,6 +282,7 @@ async def options(request: Request):
     m = manager(request)
     request.app.state.completion_validation = completion.validation_capability()
     return {**await request.app.state.catalog.get(), "repos": m.db.recent_repos(),
+            "providers": await m.provider_options(), **m.provider_settings(),
             "backend": m.settings.backend, "subscription_only": m.settings.subscription_only,
             "default_auto_retry": m.settings.default_auto_retry, "default_max_retries": m.settings.default_max_retries,
             "context_warn_percent": m.settings.context_warn_percent, "context_efficiency": context_options(),
@@ -289,6 +292,25 @@ async def options(request: Request):
 
 class CompletionApprovalSettings(BaseModel):
     auto_approve_verified_success: bool
+
+
+class ProviderSettings(BaseModel):
+    default_provider: Literal["codex", "claude"]
+
+
+@router.get("/api/providers/settings")
+async def get_provider_settings(request: Request):
+    return manager(request).provider_settings()
+
+
+@router.put("/api/providers/settings")
+async def put_provider_settings(request: Request, body: ProviderSettings):
+    return manager(request).set_default_provider(body.default_provider)
+
+
+@router.get("/api/providers/limits")
+async def provider_limits(request: Request):
+    return await manager(request).provider_limits()
 
 
 @router.get("/api/completion/settings")

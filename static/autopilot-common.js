@@ -66,7 +66,7 @@
   function settingsLabel(settings) {
     const model = settings?.actual_model || settings?.model || 'Codex CLIの設定';
     const effort = settings?.actual_reasoning_effort || settings?.reasoning_effort || 'high';
-    return `${model} / ${effort.toUpperCase()}${settings?.actual_model ? '（実行報告）' : ''}`;
+    return `${settings?.provider === 'claude' ? 'Claude Code' : 'Codex CLI'} · ${model} / ${effort.toUpperCase()}${settings?.actual_model ? '（実行報告）' : ''}`;
   }
   function settingsTable(settings) {
     const table = document.createElement('table'); table.className = 'ap-table';
@@ -77,7 +77,7 @@
     for (const [name, value] of Object.entries(settings || {})) {
       const row = document.createElement('tr');
       row.append(text('td', name), text('td', settingsLabel(value)),
-        text('td', `モデル: ${sourceLabel(value.model_source)} / 推論: ${sourceLabel(value.reasoning_source)}`));
+        text('td', `Provider: ${sourceLabel(value.provider_source)} / モデル: ${sourceLabel(value.model_source)} / 推論: ${sourceLabel(value.reasoning_source)}`));
       table.append(row);
     }
     return table;

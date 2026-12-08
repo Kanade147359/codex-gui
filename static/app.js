@@ -89,7 +89,7 @@ const repoName = (p) => p.split("/").filter(Boolean).pop() || p;
 const kfmt = (n) => (n == null ? "-" : n >= 1000 ? Math.round(n / 1000) + "k" : String(n));
 const EFFORT_LABELS = { default: "Auto", low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max", ultra: "Ultra" };
 const effortLabel = (e) => EFFORT_LABELS[e] || (e ? e[0].toUpperCase() + e.slice(1) : "-");
-const STATUS_TEXT = { "waiting-for-quota": "Waiting for Codex quota", waiting_dependencies: "Waiting for dependencies", retry_wait: "Retrying", blocked: "Blocked" };
+const STATUS_TEXT = { "waiting-for-quota": "Waiting for provider quota", waiting_dependencies: "Waiting for dependencies", retry_wait: "Retrying", blocked: "Blocked" };
 const statusText = (s) => STATUS_TEXT[s] || s;
 // "Retry 1/3 in 18s": counts down in the browser from next_retry_at (the server only sends the time).
 function retryIn(t) {
@@ -136,6 +136,20 @@ function bar(percent, cls) {
   return `<div class="bar ${level}"><div class="fill" style="width:${p}%"></div></div>`;
 }
 
+function renderProviderLimits(box, note, l) {
+  box.className = "";
+  box.innerHTML = (l.windows || []).map(w => {
+    const remaining = w.remaining_percent;
+    const seconds = w.resets_at ? Math.max(0, Math.ceil(w.resets_at - Date.now() / 1000)) : null;
+    const reset = seconds == null ? "" : `Reset: ${resetText(w.resets_at)} (${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m)`;
+    return `<div class="limit-row"><span class="limit-label">${esc(w.label)}</span>${bar(remaining, w.color || "unknown")}<span class="limit-pct">${remaining == null ? "—" : Math.round(remaining) + "% left"}</span><span class="muted limit-reset">${esc(reset)}</span></div>`;
+  }).join("");
+  note.textContent = [l.error || l.state, l.auth_state, l.status, l.ordinary_usage_allowed === false ? "Ordinary usage unavailable" + (l.reached_type ? ": " + l.reached_type : "") : l.reached_type ? "Rate limited: " + l.reached_type : "",
+    l.available_resets != null ? "Available resets: " + l.available_resets : "",
+    l.available_resets != null ? "Available resets: " + l.available_resets : "",
+    l.fetched_at ? "Last fetched: " + dt(l.fetched_at) : "未取得（通常実行から取得可能な値を表示）", l.stale && l.fetched_at ? "期限切れ" : ""].filter(Boolean).join(" · ");
+}
+
 // Folded sections (<details data-fold>) start closed and remember what the user opened.
 function rememberFolds() {
   document.querySelectorAll("details[data-fold]").forEach((d) => {
@@ -180,7 +194,7 @@ function initDashboard() {
         <tr data-id="${esc(t.id)}">
           <td class="wrap task-name"><a href="/tasks/${esc(t.id)}">${esc(t.name)}</a>${scheduledBadge(t)}</td>
           <td data-label="Repo" title="${esc(t.repository)}"><div class="task-value">${esc(repoName(t.repository))}</div></td>
-          <td data-label="Model" title="${esc(t.effective_model || "")}"><div class="task-value">${esc(modelName(t.effective_model || t.model))}</div></td>
+          <td data-label="Model" title="${esc(t.effective_model || "")}"><div class="task-value">${esc(t.provider === "claude" ? "Claude Code" : "Codex CLI")} · ${esc(modelName(t.effective_model || t.model))}</div></td>
           <td data-label="Effort"><div class="task-value">${esc(effortLabel(t.reasoning_effort))}${t.service_tier !== "default" ? ` <span class="warn" title="Fast mode consumes included usage more quickly.">fast</span>` : ""}</div></td>
           <td data-label="Cache" title="cache hit rate of the latest turn (cached / input)"><div class="task-value">${esc(pct(t.cache_hit_rate))}</div></td>
           <td data-label="Ctx" title="current context / model window"><div class="task-value">${ctxCell(t.context)}${ctxBadges(t)}</div></td>
@@ -289,30 +303,17 @@ function initDashboard() {
 
   async function refreshLimits() {
     try {
-      const l = await api("GET", "/api/limits");
-      renderLimits(l);
+      const providers = await api("GET", "/api/providers/limits");
+      renderLimits(providers.codex);
+      renderProviderLimits($("#claude-limits"), $("#claude-limits-note"), providers.claude);
     } catch (e) {
       $("#limits").textContent = "cannot read usage: " + e.message;
     }
   }
   function renderLimits(l) {
     const box = $("#limits");
-    if (!l.available) {
-      box.innerHTML = `<span class="muted">not available${l.error ? " (" + esc(l.error) + ")" : ""}</span>`;
-      $("#limits-note").textContent = "";
-      return;
-    }
     $("#usage-plan").textContent = l.plan_type ? `(${l.plan_type})` : "";
-    box.className = "";
-    box.innerHTML = l.windows.map((w) => `
-      <div class="limit-row"><span class="limit-label">${esc(w.label)}</span>${bar(w.used_percent)}
-        <span class="limit-pct">${Math.round(w.used_percent)}%</span>
-        <span class="muted limit-reset">${w.resets_at ? "Reset: " + esc(resetText(w.resets_at)) : ""}</span></div>`).join("") ||
-      `<span class="muted">Codex reported no usage windows</span>`;
-    const notes = [];
-    if (l.ordinary_usage_allowed === false) notes.push(`<span class="error">Ordinary usage is not available${l.reached_type ? " (" + esc(l.reached_type) + ")" : ""}.</span>`);
-    if (l.available_resets != null) notes.push(`Available resets: ${l.available_resets}`);
-    $("#limits-note").innerHTML = notes.join(" &nbsp; ");
+    renderProviderLimits(box, $("#limits-note"), l);
   }
 
   // ----- repository bar: git state and AGENTS.md -----
@@ -377,7 +378,20 @@ function initDashboard() {
   const CUSTOM = "__custom__";
   const FALLBACK_EFFORTS = ["low", "medium", "high"];
 
+  const providerSel = $("#provider-select");
+  function providerModels() { return providerSel.value === "claude" ? options.providers?.claude?.models || [] : options.models; }
+  providerSel.addEventListener("change", buildModelSelect);
   function buildModelSelect() {
+    const claude = providerSel.value === "claude";
+    $("#claude-provider-note").hidden = $("#claude-billing-label").hidden = !claude;
+    f.extra_usage_disabled_confirmed.required = claude;
+    for (const name of ["model_verbosity", "web_search", "adaptive_reasoning", "feature_flags", "tool_output", "skills", "tool_profile"]) {
+      if (f[name]) f[name].disabled = claude;
+    }
+    if (claude) {
+      modelSel.innerHTML = '<option value="">Default</option>' + providerModels().map(m => `<option value="${esc(m.slug)}">${esc(m.name)}</option>`).join("") + `<option value="${CUSTOM}">Other…</option>`;
+      modelSel.value = ""; buildEffortSelect(true); return;
+    }
     // "Use Codex default" / the recommended model (GPT-6.1 Sol when this codex lists it) / the rest / Other…
     const rec = options.recommended_model;
     const def = options.default_model ? ` (${options.default_model})` : "";
@@ -393,16 +407,16 @@ function initDashboard() {
   }
 
   function currentModelInfo() {
-    const slug = modelSel.value || options.default_model;
-    return options.models.find((m) => m.slug === slug);
+    const slug = modelSel.value || (providerSel.value === "codex" ? options.default_model : "");
+    return providerModels().find((m) => m.slug === slug);
   }
 
   function buildEffortSelect(reset) {
     // Only the efforts this model supports are offered. Default Low (the model's own default when it has no "low").
     const info = currentModelInfo();
-    const efforts = info && info.efforts.length ? info.efforts : FALLBACK_EFFORTS;
+    const efforts = providerSel.value === "claude" ? [] : info && info.efforts.length ? info.efforts : FALLBACK_EFFORTS;
     const prev = reset ? "" : effortSel.value;
-    const dflt = !modelSel.value && options.default_effort ? options.default_effort : info ? info.default_effort : "";
+    const dflt = providerSel.value === "claude" ? "" : !modelSel.value && options.default_effort ? options.default_effort : info ? info.default_effort : "";
     effortSel.innerHTML = `<option value="default">Auto${dflt ? " (Codex default: " + esc(effortLabel(dflt)) + ")" : ""}</option>` +
       efforts.map((e) => `<option value="${esc(e)}">${esc(effortLabel(e))}</option>`).join("");
     const wanted = [...effortSel.options].some((o) => o.value === prev) ? prev : efforts.includes("low") ? "low" : "default";
@@ -567,6 +581,7 @@ function initDashboard() {
     try {
       options = await api("GET", "/api/options");
     } catch (_) {}
+    providerSel.value = options.default_provider || "codex";
     buildModelSelect();
     renderRecent();
     renderDepChoices();
@@ -626,6 +641,8 @@ function initDashboard() {
         prompt: f.prompt.value,
         ...(images?.hasImages() ? { attachment_ids: await images.ids() } : {}),
         model: selectedModel(),
+        provider: providerSel.value,
+        extra_usage_disabled_confirmed: f.extra_usage_disabled_confirmed.checked,
         reasoning_effort: effortSel.value,
         auto_approval: f.auto_approval.checked,
         service_tier: tierSel.value,
@@ -636,8 +653,8 @@ function initDashboard() {
         adaptive_reasoning: f.adaptive_reasoning.checked,
         context_guard: f.context_guard.checked,
         writable_dirs: f.writable_dirs.value,
-        feature_flags: f.feature_flags.value,
-        ...(window.CtxUI ? CtxUI.formValues() : {}),
+        feature_flags: providerSel.value === "claude" ? "" : f.feature_flags.value,
+        ...(providerSel.value === "claude" ? {tool_profile: "full", tool_output: "default", skills: "default"} : window.CtxUI ? CtxUI.formValues() : {}),
       });
       f.prompt.value = "";
       images?.clear();
@@ -674,10 +691,15 @@ function initDashboard() {
         $("#completion-validation-capability").textContent = validation.bwrap_available ? "✓ bwrap: Available" : "⚠ bwrap: Missing";
         $("#completion-validation-note").textContent = validation.message || "";
       }
+      $("#default-provider").value = options.default_provider || "codex";
       $("#completion-auto-approve").checked = options.completion_approval?.auto_approve_verified_success !== false;
     } catch (_) {}
   }
 
+  $("#default-provider").addEventListener("change", async ev => {
+    try { const saved = await api("PUT", "/api/providers/settings", {default_provider: ev.target.value}); options.default_provider = saved.default_provider; $("#provider-settings-note").textContent = "Saved"; }
+    catch (e) { $("#provider-settings-note").textContent = e.message; ev.target.value = options.default_provider || "codex"; }
+  });
   $("#completion-auto-approve").addEventListener("change", async () => {
     const toggle = $("#completion-auto-approve"), enabled = toggle.checked;
     toggle.disabled = true;
@@ -751,6 +773,8 @@ function initTask() {
 
   function renderTask() {
     const t = task;
+    const scheduledSpeed = $("#sched-speed-fast");
+    if (scheduledSpeed) { scheduledSpeed.disabled = t.provider === "claude"; if (t.provider === "claude") $("#sched-speed-standard").checked = true; }
     const active = ACTIVE.includes(t.status);
     const waiting = WAITING.includes(t.status);
     const busy = active || waiting;
@@ -767,17 +791,17 @@ function initTask() {
       ["Status", taskStatusText(t)], ["Repository", t.repository],
       ["Branch", t.branch + (t.branch_deleted ? " (deleted)" : "")], ["Worktree", t.worktree + (t.worktree_removed ? " (removed)" : t.worktree_pending ? " (created when the task starts)" : "")],
       ["Base ref", `${t.base_ref} (${t.base_sha.slice(0, 10)})`], ["Model", t.effective_model || t.model || "default"],
-      ["Reasoning", effortLabel(t.reasoning_effort)], ["Speed", t.service_tier === "default" ? "Standard" : t.service_tier],
+      ["Provider", t.provider === "claude" ? "Claude Code" : "Codex CLI"], ["Reasoning", effortLabel(t.reasoning_effort)], ["Speed", t.service_tier === "default" ? "Standard" : t.service_tier],
       ["Output verbosity", t.model_verbosity], ["Web search", { cached: "cached", live: "live", disabled: "off" }[t.web_search_mode] || (t.web_search_enabled ? "live" : "off")], ["Network access", t.network_access ? "on" : "off"],
       ["Auto approval", t.auto_approval ? "on (--approve-for-me)" : "off"], ["Sandbox", t.sandbox],
       ["Adaptive reasoning", t.adaptive_reasoning ? "on (suggestions only)" : "off"], ["Context guard", t.context_guard ? "on" : "off"],
       ["Started at", dt(t.started_at)], ["Finished at", dt(t.finished_at)],
       ["Backend", t.backend], ["Exit code", t.exit_code ?? "-"],
-      ["Codex thread", t.codex_thread_id || "-"], ["Last turn at", dt(t.last_turn_at)],
+      ["Provider session", t.codex_thread_id || "-"], ["Last turn at", dt(t.last_turn_at)],
     ];
     if (t.status_detail) rows.push(["Detail", t.status_detail]);
     $("#meta").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
-    $("#meta-summary").textContent = "· " + [t.effective_model || t.model || "default", effortLabel(t.reasoning_effort),
+    $("#meta-summary").textContent = "· " + [t.provider === "claude" ? "Claude Code" : "Codex CLI", t.effective_model || t.model || "default", effortLabel(t.reasoning_effort),
       t.service_tier === "default" ? "Standard" : t.service_tier, t.sandbox, t.branch].join(" · ") + (t.status_detail ? ` · ${t.status_detail}` : "");
 
     if (!busy) stopping = false;
@@ -797,7 +821,7 @@ function initTask() {
     const steerable = active && t.status === "running" && t.backend === "app-server" && !t.worktree_removed;
     $("#send-btn").textContent = steerable ? "Send to running turn" : "Send Standard";
     $("#send-btn").disabled = sending || !(steerable || (idle && t.codex_thread_id));
-    $("#send-fast-btn").hidden = active;  // the speed is chosen per turn; an instruction added to a running turn has none
+    $("#send-fast-btn").hidden = active || t.provider === "claude";  // the speed is chosen per turn; an instruction added to a running turn has none
     $("#send-fast-btn").disabled = sending || !(idle && t.codex_thread_id);
     $("#new-session-btn").disabled = !idle || sending;
     $("#resume-btn").hidden = t.status !== "interrupted";
@@ -817,7 +841,7 @@ function initTask() {
     const ladder = ["low", "medium", "high"];
     // "default" (Auto) is below both steps; xhigh / max / ultra are above them: never offer a step down.
     const at = ladder.includes(t.reasoning_effort) ? ladder.indexOf(t.reasoning_effort) : t.reasoning_effort === "default" ? -1 : 99;
-    const canRetry = idle && t.codex_thread_id && t.adaptive_reasoning !== 0 && !sending;
+    const canRetry = t.provider !== "claude" && idle && t.codex_thread_id && t.adaptive_reasoning !== 0 && !sending;
     for (const [id, effort, rank] of [["#retry-medium-btn", "medium", 1], ["#retry-high-btn", "high", 2]]) {
       const el = $(id);
       el.hidden = !(canRetry && at < rank);
@@ -1087,12 +1111,13 @@ function initTask() {
     if ($("#context-box").hidden) return;
     $("#context-dl").innerHTML =
       `<dt>Current</dt><dd>${c.tokens == null ? "unknown" : esc(kfmt(c.tokens))}</dd>` +
-      `<dt>Model window</dt><dd>${c.window == null ? "unknown" : esc(kfmt(c.window))}</dd>`;
+      `<dt>Model window</dt><dd>${c.window == null ? "unknown" : esc(kfmt(c.window))}</dd>` +
+      `<dt>Remaining</dt><dd>${c.percent == null ? "unknown" : Math.max(0, 100 - c.percent).toFixed(0) + "% of reported window"}</dd>`;
     const bar_ = $("#context-bar");
     bar_.className = "bar " + (c.warn ? "warm" : "ok");
     bar_.firstElementChild.style.width = (c.percent == null ? 0 : Math.min(100, c.percent)) + "%";
     $("#context-note").textContent =
-      c.tokens == null ? "Measured from the next turn (Codex reports the context size with each model request)." :
+      c.tokens == null ? "Unknown until the provider reports context usage." :
       c.percent == null ? "" : `${c.percent.toFixed(0)}% of the model window`;
   }
 

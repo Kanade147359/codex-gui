@@ -74,7 +74,7 @@ def test_markdown_task_common_and_workflow_precedence(git_repo):
     node = raw["nodes"][0]
     node.update(model="explicit-task", reasoning_effort="xhigh", input_files=imported["nodes"][0]["input_files"])
     effective = resolve_execution(manifest(raw)["nodes"][0], manifest(raw))
-    assert effective == dict(model="task-md-model", reasoning_effort="high",
+    assert effective == dict(provider="codex", provider_source="workflow", model="task-md-model", reasoning_effort="high",
                              model_source="markdown: C.md", reasoning_source="markdown: C.md")
     raw["inputs"]["C.md"] = "Implement C."
     assert resolve_execution(node, raw)["model"] == "explicit-task"
@@ -564,3 +564,25 @@ def test_existing_finding_evidence_path_does_not_expand_edit_ownership():
         mentoring.repair_findings(node, source, dict(blocking=[dict(original, path="other-source.txt")]))
     with pytest.raises(ValueError, match="ownership"):
         mentoring.repair_findings(node, source, dict(blocking=[dict(original, id="new-outside-finding")]))
+
+
+def test_claude_autopilot_launch_review_and_fix_keep_provider_and_session(make_manager, git_repo, controlled_install):
+    from test_providers import FakeClaude
+    async def scenario():
+        manager = make_manager(backend="app-server")
+        manager.claude_runner = FakeClaude()
+        ap = controlled_install(manager)
+        raw = plan(git_repo, ("A",))
+        raw["inputs"] = {"A.md": "Provider: claude\nModel: sonnet"}
+        raw["nodes"][0]["input_files"] = ["A.md"]
+        identity = await register(ap, raw)
+        await drive(manager, lambda: ap.ledger.view(identity)["state"] == "completed")
+        node = ap.ledger.view(identity)["nodes"][0]
+        task = manager.get(node["task_id"])
+        turns = manager.db.list_turns(task["id"])
+        assert task["provider"] == "claude" and task["model"] == "claude-sonnet-fixture"
+        assert len(turns) == 2 and {t["thread_id"] for t in turns} == {task["codex_thread_id"]}
+        assert all(r["provider"] == "codex" for r in ap.ledger.rows("reviews"))
+        assert not ap.providers["claude"].calls
+        await manager.shutdown()
+    asyncio.run(scenario())

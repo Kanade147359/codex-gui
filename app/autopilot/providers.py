@@ -298,8 +298,9 @@ class ReviewProvider:
 
 
 class ClaudeProvider(ReviewProvider):
-    def __init__(self, binary="claude"):
+    def __init__(self, binary="claude", on_event=None):
         self.binary = binary
+        self.on_event = on_event
         self.processes = {}
 
     async def probe_capabilities_and_auth(self, policy):
@@ -412,6 +413,9 @@ class ClaudeProvider(ReviewProvider):
                 raise ValueError()
         except (ValueError, RecursionError):
             raise ProviderFailure("invalid_output", "malformed Claude stream-json") from None
+        if self.on_event:
+            for event in events:
+                self.on_event(event)
         error = claude_error(events, version)
         if error:
             # A valid structured result before quota is still not an approval. Preserve its findings.

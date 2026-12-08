@@ -9,7 +9,7 @@
   const message = value => { el('ap-message').textContent = value; el('ap-message').className = ''; };
   const invalidate = () => { preview = null; el('ap-start').disabled = true; el('ap-opt-in').checked = false; };
   function executionDefaults() {
-    return {implementation_model: el('ap-model').value === '__custom__' ? el('ap-model-custom').value.trim() : el('ap-model').value,
+    return {implementation_provider: el('ap-provider').value, implementation_model: el('ap-model').value === '__custom__' ? el('ap-model-custom').value.trim() : el('ap-model').value,
       reasoning_effort: el('ap-effort').value, mentor_enabled: el('ap-mentor-enabled').checked,
       mentor_max_rounds: Number(el('ap-mentor-rounds').value)};
   }
@@ -32,6 +32,7 @@
     }
   }
   for (const control of el('ap-execution-settings').querySelectorAll('input, select')) control.addEventListener('change', () => {
+    if (control.id === 'ap-provider') buildProviderModels();
     changeExecutionDefaults(); el('ap-model-custom-label').hidden = el('ap-model').value !== '__custom__';
     el('ap-mentor-rounds').disabled = !el('ap-mentor-enabled').checked;
   });
@@ -136,14 +137,25 @@
     } catch (error) { showError(error); }
   };
   // Same catalog, recent-repository, folder-browser and base-ref APIs as New Task.
+  function buildProviderModels() {
+    const claude = el('ap-provider').value === 'claude', model = el('ap-model');
+    const defaultOption = text('option', claude ? 'Default' : `Codex CLIの設定を使用${options.default_model ? ` (${options.default_model})` : ''}`); defaultOption.value = '';
+    model.replaceChildren(defaultOption);
+    for (const value of (claude ? options.providers?.claude?.models : options.models) || []) {
+      const option = text('option', `${value.name} — ${value.slug}`); option.value = value.slug; model.append(option);
+    }
+    const custom = text('option', 'モデルIDを入力…'); custom.value = '__custom__'; model.append(custom); model.value = '';
+    const effort = el('ap-effort');
+    effort.replaceChildren();
+    for (const value of claude ? ['default'] : ['high', 'xhigh', 'medium', 'low', 'default']) {
+      const option = text('option', value === 'default' ? 'Auto (CLI default)' : value); option.value = value; effort.append(option);
+    }
+  }
   async function loadOptions() {
     try {
       options = await api('/api/options');
-      const model = el('ap-model'), previous = model.value;
-      const defaultOption = text('option', `Codex CLIの設定を使用${options.default_model ? ` (${options.default_model})` : ''}`); defaultOption.value = '';
-      model.replaceChildren(defaultOption);
-      for (const value of options.models || []) {const option = text('option', `${value.name} — ${value.slug}`); option.value = value.slug; model.append(option);}
-      const custom = text('option', 'モデルIDを入力…'); custom.value = '__custom__'; model.append(custom); model.value = previous;
+      el('ap-provider').value = options.default_provider || 'codex';
+      buildProviderModels();
       for (const repo of options.repos || []) {
         const option = text('option'); option.value = repo; el('ap-repo-candidates').append(option);
       }

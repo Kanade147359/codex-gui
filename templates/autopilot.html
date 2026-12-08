@@ -7,6 +7,7 @@
   <p>大タスクを子タスクへ分け、実装・検証・独立レビューの進捗をまとめて管理します。</p>
   <fieldset id="ap-execution-settings"><legend>実行モデル・メンター</legend>
     <div class="ap-form-grid">
+      <label for="ap-provider">Provider<select id="ap-provider"><option value="codex">Codex CLI</option><option value="claude">Claude Code</option></select></label>
       <label for="ap-model">基本モデル<select id="ap-model"><option value="">Codex CLIの設定を使用</option><option value="__custom__">モデルIDを入力…</option></select></label>
       <label id="ap-model-custom-label" for="ap-model-custom" hidden>モデルID<input id="ap-model-custom" autocomplete="off" placeholder="model id"></label>
       <label for="ap-effort">推論の強さ<select id="ap-effort"><option value="high" selected>High（既定）</option><option value="xhigh">Extra high</option><option value="medium">Medium</option><option value="low">Low</option></select></label>

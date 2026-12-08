@@ -86,7 +86,7 @@ def prepare(inputs):
                 metadata = yaml.safe_load(match[1]) or {}
             except yaml.YAMLError as error:
                 raise ValueError("invalid COMMON metadata") from error
-            if not isinstance(metadata, dict) or set(metadata) - {"goals", "model", "reasoning_effort"}:
+            if not isinstance(metadata, dict) or set(metadata) - {"goals", "provider", "model", "reasoning_effort"}:
                 raise ValueError("COMMON metadata supports explicit goals and execution settings only")
             explicit = metadata.get("goals", [])
             if not isinstance(explicit, list) or any(not isinstance(g, dict) or "source" in g for g in explicit):
@@ -125,6 +125,7 @@ def prepare(inputs):
             "review_files",
             "goal_ids",
             "acceptance_ids",
+            "provider",
             "model",
             "reasoning_effort",
         }

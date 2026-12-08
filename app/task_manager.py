@@ -28,6 +28,8 @@ from . import completion
 from . import git_manager as git
 from .appserver import CLOSED, AppServerClient, AppServerError
 from .codex_login import CodexLogin
+from .claude_runner import ClaudeRunner, ClaudeUnavailable, token_usage as claude_token_usage
+from .provider_usage import ClaudeUsage, display_limits
 from .codex_runner import WEB_SEARCH_MODES, CodexRunner, approval_params, nested, task_config, terminate_process
 from .attachments import AttachmentError, AttachmentStore
 from .config import Settings
@@ -134,6 +136,10 @@ class TaskManager:
         self.attachments = AttachmentStore(settings.home / "attachments", db)
         self.runner = runner or CodexRunner(settings.codex_bin, settings.subscription_only)
         self.runner.instructions = load_instructions(settings.instructions_path)
+        self.claude_runner = ClaudeRunner(settings.claude_bin)
+        self.claude_runner.instructions = self.runner.instructions
+        self.claude_usage = ClaudeUsage(db)
+        self._limits_lock = asyncio.Lock()
         self._app_server = app_server
         self._jobs: dict[str, asyncio.Task] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
@@ -154,6 +160,7 @@ class TaskManager:
         self.autopilot = Autopilot(self)
         self._limits: Optional[dict] = None
         self._limits_at = 0.0
+        self._limits_attempt_at = 0.0
         self._limits_history_at = 0.0
         self._overlap: set[str] = set()
         self.ctx = ContextFeatures(db, settings)
@@ -259,17 +266,42 @@ class TaskManager:
         """The Codex Usage block of the dashboard. `available` is False when there is nothing to show."""
         if not self.uses_app_server:
             return {"available": False, "error": "rate limits need the app-server backend"}
-        fresh = self._limits and time.monotonic() - self._limits_at < self.settings.rate_limit_cache_seconds
-        if force or not fresh:
-            await self.read_limits("poll")
+        async with self._limits_lock:
+            fresh = time.monotonic() - max(self._limits_at, self._limits_attempt_at) < self.settings.rate_limit_cache_seconds
+            if force or not fresh:
+                self._limits_attempt_at = time.monotonic()
+                await self.read_limits("poll")
         if not self._limits:
             return {"available": False, "error": "Codex did not report rate limits"}
         return {"available": True, **self._limits}
 
+    def provider_settings(self):
+        return {"default_provider": self.db.get_settings("providers.").get("providers.default", "codex")}
+
+    def set_default_provider(self, provider):
+        if provider not in ("codex", "claude"):
+            raise TaskError("invalid default provider")
+        self.db.set_setting("providers.default", provider)
+        return self.provider_settings()
+
+    async def provider_options(self):
+        metadata = await self.claude_runner.metadata()
+        # CLI aliases, not an account entitlement claim. Unsupported models fail without fallback.
+        return {"codex": {"name": "Codex CLI"}, "claude": {"name": "Claude Code", **metadata,
+                "models": [dict(slug=alias, name=alias.title(), efforts=[], default_effort="default", service_tiers=[])
+                           for alias in ("opus", "sonnet", "haiku")]}}
+
+    async def provider_limits(self):
+        legacy = await self.rate_limits()
+        codex = display_limits("codex", self._limits, ttl=self.settings.rate_limit_cache_seconds,
+                               error=legacy.get("error", ""), state="ready" if self._limits else "unknown")
+        return {"codex": codex, "claude": self.claude_usage.view(await self.claude_runner.metadata())}
+
     # ---------- creation ----------
 
     async def create_task(self, *, repository: str, base_ref: str = "main", name: str = "", prompt: str,
-                          model: str = "", reasoning_effort: str = "default",
+                          model: str = "", reasoning_effort: str = "default", provider: Optional[str] = None,
+                          extra_usage_disabled_confirmed: bool = False,
                           auto_approval: bool = True, service_tier: str = "default", model_verbosity: str = "low",
                           web_search: Union[bool, str] = "cached", sandbox: str = "workspace-write", network_access: bool = True,
                           adaptive_reasoning: bool = True, context_guard: bool = True,
@@ -288,7 +320,15 @@ class TaskManager:
         prompt = prompt.strip()
         if not prompt and not attachment_ids:
             raise TaskError("prompt is required")
-        await self._check_images(attachment_ids)
+        provider = provider or self.provider_settings()["default_provider"]
+        if provider not in ("codex", "claude"):
+            raise TaskError("invalid provider")
+        if provider == "claude":
+            if reasoning_effort != "default" or service_tier not in ("default", "standard"):
+                raise TaskError("Claude tasks use CLI default effort and Standard speed")
+            if not extra_usage_disabled_confirmed:
+                raise TaskError("Confirm Claude extra usage is disabled before starting")
+        await self._check_images(attachment_ids, provider=provider)
         name = name.strip() or (prompt.splitlines()[0][:60] if prompt else "Image task")
         model = model.strip()
         if model.startswith("-"):
@@ -352,7 +392,8 @@ class TaskManager:
             self.db.create_task(
                 depends_on=deps, message=_Turn(prompt, trigger="initial", attachment_ids=list(attachment_ids)).message(),
                 id=task_id, name=name, repository=repo, worktree=str(wt), branch=branch,
-                base_ref=base_ref, base_sha=base_sha, prompt=prompt, model=model,
+                base_ref=base_ref, base_sha=base_sha, prompt=prompt, model=model, provider=provider,
+                extra_usage_disabled_confirmed=int(extra_usage_disabled_confirmed),
                 reasoning_effort=reasoning_effort, auto_approval=int(auto_approval),
                 service_tier=service_tier, model_verbosity=model_verbosity, web_search_enabled=int(web_search_mode != "disabled"), web_search_mode=web_search_mode,
                 sandbox=sandbox, network_access=int(network_access and sandbox == "workspace-write"),
@@ -448,12 +489,13 @@ class TaskManager:
             raise TaskError("task is blocked by a prerequisite; use Run Anyway or fix the dependency", 409, "blocked")
         self._require_worktree(task)
 
-    async def _check_images(self, ids, resume=False) -> None:
+    async def _check_images(self, ids, resume=False, provider="codex") -> None:
         if not ids:
             return
         try:
             await asyncio.to_thread(self.attachments.resolve, ids)
-            await self.runner.check_image_support(self.settings.backend, resume)
+            if provider == "codex":
+                await self.runner.check_image_support(self.settings.backend, resume)
         except AttachmentError as e:
             raise TaskError(str(e), 400, "invalid_attachment") from e
 
@@ -473,9 +515,11 @@ class TaskManager:
         prompt = prompt.strip()
         if not prompt and not attachment_ids:
             raise TaskError("instruction is required")
-        await self._check_images(attachment_ids, resume=True)
-        tier = self._turn_tier(service_tier)
         task = self.get(task_id)
+        await self._check_images(attachment_ids, resume=True, provider=task["provider"])
+        tier = self._turn_tier(service_tier)
+        if task["provider"] == "claude" and (tier not in (None, "default") or reasoning_effort not in (None, "default")):
+            raise TaskError("Claude tasks use CLI default effort and Standard speed")
         if reasoning_effort is not None and reasoning_effort != task["reasoning_effort"]:
             if reasoning_effort != "default" and not EFFORT_RE.match(reasoning_effort):
                 raise TaskError(f"invalid reasoning effort: {reasoning_effort}")
@@ -508,7 +552,7 @@ class TaskManager:
 
     async def _steer(self, task: dict, prompt: str, attachment_ids=()) -> dict:
         """Add an instruction to the turn that is running now (turn/steer). The exec backend has no such thing."""
-        if not self.uses_app_server:
+        if task["provider"] != "codex" or not self.uses_app_server:
             raise TaskError(f"task is {task['status']}; send the next instruction when it has finished", 409, "active")
         info = self._active_turns.get(task["id"])
         if not info or not info.get("turn") or task["status"] != "running":
@@ -550,14 +594,16 @@ class TaskManager:
         prompt = prompt.strip()
         if not prompt and not attachment_ids:
             raise TaskError("prompt is required")
-        await self._check_images(attachment_ids)
         task = self.get(task_id)
+        await self._check_images(attachment_ids, provider=task["provider"])
         self._require_idle_with_worktree(task)
         return self._begin_turn(task, _Turn(prompt, trigger="new_session", attachment_ids=list(attachment_ids)), stop_reason="", long_context_ack="")
 
     async def compact(self, task_id: str) -> dict:
         """Compact the task's Codex thread (thread/compact/start). Task, worktree, branch and thread id stay as they are."""
         task = self.get(task_id)
+        if task["provider"] != "codex":
+            raise TaskError("Claude manages compaction inside its own session", 409)
         self._require_idle_with_worktree(task)
         if not self.uses_app_server:
             raise TaskError("compaction needs the app-server backend", 409, "unsupported")
@@ -652,7 +698,7 @@ class TaskManager:
                 if await self._prepare(task_id, log, turn):
                     if self._pause_for_dependencies(task_id, turn, log):
                         return
-                    if self.uses_app_server:
+                    if self.get(task_id)["provider"] == "codex" and self.uses_app_server:
                         await self._run_app_server_turn(task_id, log, turn)
                     else:
                         await self._run_process(task_id, log, turn)
@@ -705,7 +751,7 @@ class TaskManager:
         """Before Codex is started: the worktree must exist (a waiting task gets it now), and before a retry its state is
         recorded. Nothing is reset, cleaned or checked out. False if the run cannot go on (the task is settled already)."""
         try:
-            await self._check_images(turn.attachment_ids, resume=bool(turn.resume_thread))
+            await self._check_images(turn.attachment_ids, resume=bool(turn.resume_thread), provider=self.get(task_id)["provider"])
         except TaskError as e:
             self._settle(task_id, log, turn, "failed", failure=Failure("invalid_attachment", recovery.NON_RETRYABLE, str(e)))
             return False
@@ -1174,8 +1220,14 @@ class TaskManager:
         task = self.get(task_id)
         task = {**task, "image_paths": self.attachments.paths(turn.attachment_ids),
                 "service_tier": turn.service_tier or task["service_tier"]}
+        claude = task["provider"] == "claude"
+        runner = self.claude_runner if claude else self.runner
+        terminal = []
         try:
-            proc = await self.runner.spawn(task, turn.resume_thread)
+            proc = await runner.spawn(task, turn.resume_thread)
+        except ClaudeUnavailable as e:
+            self._settle(task_id, log, turn, "failed", failure=Failure("claude_configuration", recovery.NON_RETRYABLE, str(e)))
+            return
         except OSError as e:
             log.add_system(f"failed to start codex: {e}")
             permanent = isinstance(e, (FileNotFoundError, PermissionError, NotADirectoryError))
@@ -1190,7 +1242,7 @@ class TaskManager:
             log.add_system("turn: starting a new Codex session")
         log.add_system("instruction:\n" + turn.prompt[:INSTRUCTION_LOG_CHARS] +
                        (f"\n… (+{len(turn.prompt) - INSTRUCTION_LOG_CHARS} chars)" if len(turn.prompt) > INSTRUCTION_LOG_CHARS else ""))
-        log.add_system(f"started pid {proc.pid}: {' '.join(self.runner.build_command(task, turn.resume_thread))}")
+        log.add_system(f"started {task['provider']} pid {proc.pid}")
         self.db.set_status(task_id, "running", pid=proc.pid, proc_identity=process_identity(proc.pid), started_at=now_iso())
         if task_id in self._stop_requested:  # stop arrived while starting
             asyncio.create_task(terminate_process(proc, self.settings.stop_grace_seconds))
@@ -1211,6 +1263,8 @@ class TaskManager:
                 rules = json.loads(task["completion_contract"] or "{}")
                 if rules:
                     prompt += "\nCompletion contract: " + json.dumps(rules)
+                if claude:
+                    prompt = runner.input(prompt, turn.attachment_ids, self.attachments)
                 proc.stdin.write(prompt.encode())
                 await proc.stdin.drain()
                 proc.stdin.close()
@@ -1219,7 +1273,16 @@ class TaskManager:
 
         def on_stdout(line: str) -> None:
             event = log.add_stdout(line)["event"]
-            self._on_event(task_id, log, turn, event)
+            if claude:
+                from .autopilot.providers import structured_json
+                try:
+                    event = structured_json(line)
+                except ValueError:
+                    terminal.append({"is_error": True})
+                    return
+                self._on_claude_event(task_id, log, turn, event, terminal)
+            else:
+                self._on_event(task_id, log, turn, event)
             if isinstance(event, dict) and event.get("type") in ("turn.failed", "error"):
                 err = event.get("error")
                 message = err.get("message") if isinstance(err, dict) else event.get("message") or err
@@ -1247,12 +1310,19 @@ class TaskManager:
         failure = None
         if task_id in self._stop_requested:
             status = "interrupted" if self._shutting_down else "stopped"
+        elif claude and (terminal or code == 0) and (not terminal or terminal[-1].get("is_error") is not False or terminal[-1].get("subtype") != "success"):
+            status = "failed"
+            rejected = any(e.get("quota") for e in terminal)
+            failure = Failure("claude_quota" if rejected else "claude_result", recovery.QUOTA if rejected else recovery.NON_RETRYABLE,
+                              "Claude rate limit reached" if rejected else "Claude did not produce a successful terminal result; check authentication, model and CLI log")
         elif code == 0:
             status = "completed"
             self._record_completion_pending(task_id, turn.final_text, exit_code=0)
         else:
             status = "failed"
             failure = recovery.classify_exit(code, last_error[0] if last_error else "\n".join(stderr_tail))
+            if claude and code == 1 and failure.category == recovery.UNKNOWN:
+                failure = Failure("claude_configuration", recovery.NON_RETRYABLE, failure.message)
         log.add_system(f"process exited with code {code} -> {status}")
         if turn.thread_id is None:
             log.add_system("no thread.started event with a thread_id was seen in this process's output" +
@@ -1265,6 +1335,55 @@ class TaskManager:
             status = "interrupted" if self._shutting_down else "stopped"
             fields.update(task_outcome="incomplete", outcome_reason="Stopped before completion was accepted.", outcome_source="gate")
         self._settle(task_id, log, turn, status, failure=failure, exit_code=code, **fields)
+
+    def _on_claude_event(self, task_id, log, turn, event, terminal):
+        if not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        self.claude_usage.update(event)
+        info = event.get("rate_limit_info")
+        if kind == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected":
+            terminal.append({"quota": True})
+        if kind == "system" and event.get("subtype") == "init":
+            session = event.get("session_id")
+            if not isinstance(session, str) or not session or (turn.resume_thread and session != turn.resume_thread):
+                terminal.append({"is_error": True})
+                return
+            turn.thread_id, turn.started = session, True
+            fields = dict(codex_thread_id=session, pending_turn=turn.to_json())
+            if isinstance(event.get("model"), str):
+                fields["model"] = event["model"]
+            self.db.update_task(task_id, **fields)
+        if kind == "assistant" and not event.get("parent_tool_use_id"):
+            message = event.get("message")
+            usage = claude_token_usage(message.get("usage") if isinstance(message, dict) else None)
+            if usage:
+                self.db.update_task(task_id, context_tokens=usage["input_tokens"] + usage["output_tokens"])
+        if kind != "result":
+            return
+        if any(e.get("quota") or e.get("is_error") for e in terminal):
+            return
+        if terminal:
+            terminal.append({"is_error": True})
+            return
+        terminal.append(event)
+        if not turn.thread_id or event.get("session_id") != turn.thread_id:
+            event["is_error"] = True
+            return
+        structured = event.get("structured_output")
+        turn.final_text = json.dumps(structured) if isinstance(structured, dict) else str(event.get("result") or "")
+        log.add_event("assistant", turn.final_text[:INSTRUCTION_LOG_CHARS], {})
+        task = self.get(task_id)
+        usage = claude_token_usage(event.get("usage"))
+        if usage:
+            self._store_turn(task_id, log, turn.thread_id, usage, kind=turn.kind,
+                             status="failed" if event.get("is_error") else "completed", started_at=task["started_at"],
+                             model=task["model"], effort=task["reasoning_effort"], cumulative=False)
+        models = event.get("modelUsage")
+        current = models.get(task["model"], {}) if isinstance(models, dict) else {}
+        window = current.get("contextWindow") if isinstance(current, dict) else None
+        if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            self.db.update_task(task_id, context_window=window)
 
     # ---------- completion gate ----------
 
@@ -1426,14 +1545,14 @@ class TaskManager:
 
     def _store_turn(self, task_id: str, log: TaskLog, thread_id: str, total: dict, *, kind: str, status: str,
                     started_at: Optional[str], model: Optional[str], effort: str, turn_id: Optional[str] = None,
-                    context: Optional[dict] = None, turn_tier: Optional[str] = None, observer=None) -> None:
+                    context: Optional[dict] = None, turn_tier: Optional[str] = None, observer=None, cumulative=True) -> None:
         """Save one turn's usage: the difference to the thread's previous running total, plus the new total."""
         if not all(k in total for k in REQUIRED_KEYS):
             log.add_system(f"usage without the expected fields; not recorded: {json.dumps(total)[:300]}")
             return
         turns = self.db.list_turns(task_id)
         previous = next((json.loads(t["total_json"]) for t in reversed(turns) if t["thread_id"] == thread_id), None)
-        delta, not_cumulative = turn_delta(total, previous)
+        delta, not_cumulative = turn_delta(total, previous if cumulative else None)
         if not_cumulative:
             log.add_system("usage went down since the previous turn of this thread; treating it as per-turn usage")
         threads = list(dict.fromkeys(t["thread_id"] for t in turns))
@@ -1494,7 +1613,7 @@ class TaskManager:
         if task_id not in self._jobs:
             return self._stop_orphan(task)
         self._stop_requested.add(task_id)
-        if self.uses_app_server:
+        if task["provider"] == "codex" and self.uses_app_server:
             await self._interrupt(task_id)  # no-op until the turn id is known; the turn loop repeats it then
             return task
         proc = self._procs.get(task_id)
@@ -1737,9 +1856,11 @@ class TaskManager:
         prompt = prompt.strip()
         if not prompt and not attachment_ids:
             raise TaskError("instruction is required", 400, "empty")
-        await self._check_images(attachment_ids, resume=True)
         task = self.get(task_id)
+        await self._check_images(attachment_ids, resume=True, provider=task["provider"])
         tier = self._turn_tier(service_tier) or "default"
+        if task["provider"] == "claude" and tier != "default":
+            raise TaskError("Claude tasks use Standard speed")
         deps = self._check_dependency_ids(depends_on)
         if task_id in deps:
             raise TaskError("an instruction cannot depend on its own target task: it waits for the thread to be idle anyway", 400, "self")
@@ -2092,7 +2213,7 @@ class TaskManager:
         task["effective_model"] = (latest or {}).get("model") or task["model"] or ""
         task["context"] = context_status(task["context_tokens"], task["context_window"],
                                          self.settings.context_warn_percent, bool(task["context_guard"]))
-        task["backend"] = self.settings.backend
+        task["backend"] = "claude" if task["provider"] == "claude" else self.settings.backend
         sched = (scheduled or {}).get(task["id"], {})
         task["scheduled_pending"], task["scheduled_ready"] = sched.get("pending", 0), sched.get("ready", 0)
         zone = ctx_guard.context_zone(task["context_tokens"], task["effective_model"] or task["model"], task["context_window"])
@@ -2135,6 +2256,7 @@ class TaskManager:
         task["completion_approvals"] = self.db.completion_approvals(task["id"])
         result = completion.parse_result(task["semantic_result"])
         task["semantic_status"] = result["status"] if result else "UNKNOWN"
+        task["provider_session_id"] = task["codex_thread_id"]
         task["ctx"] = self.ctx.task_view(task, turns, task["effective_model"] or task["model"],
                                          self.ctx.peek_model(task["effective_model"] or task["model"]).get("tool_output_cap"))
         return task

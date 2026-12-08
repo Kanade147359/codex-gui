@@ -7,7 +7,7 @@ import yaml
 
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\Z")
 EFFORT = re.compile(r"[a-z]{1,16}\Z")
-KEYS = {"model", "reasoning_effort"}
+KEYS = {"provider", "model", "reasoning_effort"}
 
 
 def validate_settings(value, *, allow_empty_model=False):
@@ -17,7 +17,11 @@ def validate_settings(value, *, allow_empty_model=False):
         if not isinstance(raw, str):
             raise ValueError(f"{key} must be a string")
         raw = raw.strip()
-        if key == "model":
+        if key == "provider":
+            raw = {"codex cli": "codex", "claude code": "claude"}.get(raw.lower(), raw.lower())
+            if raw not in ("codex", "claude"):
+                raise ValueError("invalid implementation provider")
+        elif key == "model":
             if not ((not raw and allow_empty_model) or MODEL.fullmatch(raw)):
                 raise ValueError("invalid implementation model")
         elif not EFFORT.fullmatch(raw):
@@ -44,7 +48,7 @@ def markdown_settings(text, name):
     # Also accept `Model: ...` / `Reasoning effort: High` in ordinary Markdown.
     # Fenced examples and quoted material do not silently change execution settings.
     fence = None
-    aliases = {"model": "model", "モデル": "model", "reasoning_effort": "reasoning_effort",
+    aliases = {"provider": "provider", "プロバイダー": "provider", "model": "model", "モデル": "model", "reasoning_effort": "reasoning_effort",
                "reasoning effort": "reasoning_effort", "推論強度": "reasoning_effort"}
     for line in text.splitlines():
         stripped = line.strip()
@@ -59,7 +63,7 @@ def markdown_settings(text, name):
         if fence or line.startswith(("    ", "\t")) or stripped.startswith(">"):
             continue
         directive = re.fullmatch(
-            r"(?:[-*+]\s+)?(?:\*\*)?(model|モデル|reasoning_effort|reasoning effort|推論強度)(?:\*\*)?\s*[:：]\s*(?:\*\*)?(.*?)(?:\*\*)?",
+            r"(?:[-*+]\s+)?(?:\*\*)?(provider|プロバイダー|model|モデル|reasoning_effort|reasoning effort|推論強度)(?:\*\*)?\s*[:：]\s*(?:\*\*)?(.*?)(?:\*\*)?",
             stripped, re.I,
         )
         if not directive:
@@ -87,8 +91,9 @@ def _document_layer(names, inputs):
 
 def resolve_execution(spec, plan):
     policy = plan.get("policy", {})
-    result = dict(model=policy.get("implementation_model", ""),
-                  reasoning_effort=policy.get("reasoning_effort", "high"),
+    result = dict(provider=policy.get("implementation_provider", "codex"), provider_source="workflow",
+                  model=policy.get("implementation_model", ""),
+                  reasoning_effort=policy.get("reasoning_effort", "default" if policy.get("implementation_provider") == "claude" else "high"),
                   model_source="workflow" if policy.get("implementation_model") else "CLI configuration",
                   reasoning_source="workflow" if "reasoning_effort" in policy else "default high")
     inputs = plan.get("inputs", {})
@@ -102,9 +107,13 @@ def resolve_execution(spec, plan):
             values, sources = _document_layer(names, inputs)
         else:
             values, sources = explicit, {key: "task" for key in explicit}
+        if "provider" in values and values["provider"] != result["provider"]:
+            result.update(model="", model_source="CLI configuration",
+                          reasoning_effort="default" if values["provider"] == "claude" else "high",
+                          reasoning_source="CLI default" if values["provider"] == "claude" else "default high")
         for key, value in values.items():
             result[key] = value
-            result["model_source" if key == "model" else "reasoning_source"] = (
+            result[{"model": "model_source", "reasoning_effort": "reasoning_source", "provider": "provider_source"}[key]] = (
                 "markdown: " + sources[key] if names is not None else sources[key]
             )
     return result
@@ -112,4 +121,4 @@ def resolve_execution(spec, plan):
 
 def task_fields(spec, plan):
     settings = resolve_execution(spec, plan)
-    return {key: settings[key] for key in ("model", "reasoning_effort")}
+    return {key: settings[key] for key in ("provider", "model", "reasoning_effort")}

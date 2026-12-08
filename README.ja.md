@@ -208,26 +208,36 @@ Task 詳細の **Context**（Current / Model window / バー）と、ダッシ�
 - **Context Guard**（既定 ON）: 窓の 80%（`CODEX_GUI_CONTEXT_WARN_PERCENT`）を超えると、*This thread has become large. Compaction may reduce repeated context processing.* と **[Compact]** を出します（警告のみ。自動 compact はしません）。
 - **Compact Thread**: 確認ダイアログの後に `thread/compact/start`。compact 後の context サイズは次のターンで分かります（それまで unknown）。
 
-### Codex Usage（利用枠）
+### Providerと利用枠
 
-ダッシュボード上部に `account/rateLimits/read` の内容を表示します（15 秒ごと。サーバー側 30 秒 cache）。
+New TaskとAutopilotで **Codex CLI / Claude Code** を選択できます。DashboardのSettingsで既定Providerを保存でき、初期値はCodexです。タスク一覧（モバイルのカードを含む）と詳細にProvider・モデルを表示します。継続指示・予約指示・Retryは、元のProvider・セッション・worktreeを維持します。
 
-```text
-Codex Usage (prolite)
-Weekly   ██░░░░░░░░   11%   Reset: Oct 8 18:20
-Running: 4
+Claude Codeの実行ファイルは `CLAUDE_BIN`（既定 `claude`）で指定します。Default / Opus / Sonnet / Haiku / 任意のモデルIDを選択できます。これらはCLIのエイリアスであり、アカウントの利用権限を保証する一覧ではありません。利用できないモデルはエラーになり、別モデルやAPI課金へ自動で切り替えません。推論はCLI既定、速度はStandardです。Codex専用の検索・出力・ツール設定は適用しません。
+
+実行前に公式CLIの `auth status --json` でサブスクリプション認証を確認し、APIキー・別の課金経路は拒否します。アカウントの追加従量利用が無効であることの確認も必要です。このアカウント設定をCLIから自動確認する手段はありません。`--safe-mode` と実行時だけの設定で独自hooks・MCP等を無効化し、ユーザーの設定ファイルは書き換えません。OS sandboxが使えなければ起動を拒否します。検証環境ではsocat未導入による停止を、モデル要求前に確認しました。必要条件は[Claude sandboxの公式資料](https://code.claude.com/docs/en/sandboxing)を参照してください。
+
+Autopilotでは基本設定よりMarkdownの明示指定を優先します。優先順は、基本設定 → COMMON → ノード設定 → 担当Markdownです。Providerが変わる層でモデル指定がなければ、そのProviderのCLI既定を使います。例:
+
+```yaml
+---
+provider: claude
+model: sonnet
+---
 ```
 
-- ウィンドウは `windowDurationMins` で **5 hour / Weekly** に分類します。**プランによっては週次の 1 本だけで 5 時間枠は返ってきません**（確認した環境では週次のみ。2 本返るプランもあります）。無い枠は表示しません。
-- `Available resets: N`（利用可能な reset 数）も表示のみ。**reset を GUI が使うことはありません。**
-- 利用枠の履歴を `rate_limit_history` テーブルに保存します（Task の各ターンの開始時・終了時は必ず、Codex からの更新通知は 5 分に 1 回まで）。後から Task ごとの消費を分析するためで、**自動制御には使いません**。
-  `GET /api/limits/history?task_id=...` で取れます。
-- Task 詳細の **Observed quota change**: 最新ターンの開始前後の使用率（`5 hour 31% → 33%` / `Weekly 12% → 13%`）。
-  整数 % の粗い値なので *Observed only; not an exact per-task cost.* と表示し、**他の Task が同時に動いていたときは個別 Task の消費として断定しません**（その旨を表示）。
+両Providerの残量・リセット日時と残り時間・最終取得日時・取得状態・レート制限状態を同時表示します。残量の色は **緑: 50%以上 / 黄: 20%以上50%未満 / 赤: 20%未満 / 灰: 不明**。未取得・期限切れ・取得不能の値を100%にせず、正確な残りトークン数は推測しません。タスクのコンテキスト残量と入出力トークンは、取得できた情報から別に表示します。
+
+Codexは既存の `account/rateLimits/read`（30秒キャッシュ）と更新通知を使用します。`rate_limit_history` と `/api/limits/history?task_id=...` は従来どおりです。利用可能なreset数はAPIで保持し、GUIからresetを消費しません。詳細の **Observed quota change** は実行前後の粗い差分であり、並列実行中の他タスク分を個別タスクの消費として断定しません。
+
+Claudeは通常タスク・既存独立レビューが出す `stream-json` の `rate_limit_event` を共通形式に変換し、DBにキャッシュします（鮮度5分、枠ごとの取得時刻を保持）。5時間・週間・モデル別の利用率は、イベントに含まれる項目だけを表示します。リセット時刻を過ぎただけでは残量を回復扱いにしません。枯渇時は明示的なRetryを待ち、利用枠を調べるためだけのモデル要求は発行しません。非公開OAuth APIや認証情報の直接抽出にも依存しません。
+
+**Claude Code 2.1.185** のHeadlessを、隔離HOME・localhost応答スタブ・合成API認証で検証しました。応答とterminal successを確認しましたが、この条件ではstatusLineは実行されず、利用枠イベントも得られませんでした。実サブスクリプションのイベント形状・残量・モデル利用権限は未測定です。statusLineの `rate_limits` は最初の応答後にだけ存在する場合があり、設定を自動変更して取得する処理は追加していません。[公式イベント仕様](https://code.claude.com/docs/en/agent-sdk/typescript#sdkratelimitevent)、[statusLine仕様](https://code.claude.com/docs/en/statusline)を参照してください。
+
+macOS・Linux・WSLではCLI自身のsandbox機能を使用します。今回の実CLI検証はLinuxのみで、macOS・WSLの実機試験と実課金の可能性があるE2Eは未実施です。[実装・テスト結果と取得制約](docs/provider-selection-and-usage.md)に詳細を記載しています。
 
 ### 利用枠が尽きたとき
 
-Codex が「枠が使えない」と言ったとき（`ordinaryUsageAllowed: false`、`rateLimitReachedType`、`usageLimitExceeded` / `rateLimitExceeded` エラー）、Task は **`waiting-for-quota`**（ダッシュボードでは *Waiting for Codex quota*）になります。
+Codex が「枠が使えない」と言ったとき（`ordinaryUsageAllowed: false`、`rateLimitReachedType`、`usageLimitExceeded` / `rateLimitExceeded` エラー）、Task は **`waiting-for-quota`**（ダッシュボードでは *Waiting for provider quota*）になります。
 
 - **自動で再試行しません。** 別の課金経路にも移りません。枠が戻ったら詳細画面の **Retry last instruction** で、同じ thread に最後の指示を送り直せます。
 - 開始前に枠が無いと分かった場合は、turn を開始しません。

@@ -111,7 +111,7 @@ def execution_manifest(body):
     defaults = body.get("execution_defaults")
     if defaults is None:
         return raw
-    allowed = {"implementation_model", "reasoning_effort", "mentor_enabled", "mentor_max_rounds"}
+    allowed = {"implementation_provider", "implementation_model", "reasoning_effort", "mentor_enabled", "mentor_max_rounds"}
     if not isinstance(defaults, dict) or set(defaults) - allowed:
         raise ValueError("invalid execution defaults")
     if isinstance(raw, str):

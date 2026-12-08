@@ -45,6 +45,17 @@ def fake_codex_state(tmp_path_factory, monkeypatch):
     return state
 
 
+@pytest.fixture(autouse=True)
+def isolate_claude_probes(monkeypatch):
+    # Existing API/browser tests must never probe the owner's real Claude account.
+    from app.claude_runner import ClaudeRunner
+    async def capture(self, *args):
+        if args == ('--version',): return '2.1.185 (fixture)'
+        if args == ('--help',): return '--safe-mode --strict-mcp-config --json-schema --resume --setting-sources --effort'
+        return '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+    monkeypatch.setattr(ClaudeRunner, '_capture', capture)
+
+
 @pytest.fixture
 def git_repo(tmp_path):
     repo = tmp_path / "repo"

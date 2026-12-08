@@ -135,6 +135,7 @@ def manifest(value):
         "review_timeout",
         "provider_backoff",
         "replanning",
+        "implementation_provider",
         "implementation_model",
         "reasoning_effort",
         "mentor_enabled",
@@ -167,9 +168,9 @@ def manifest(value):
             raise ValueError(f"invalid {key}")
     from .execution import validate_settings, resolve_execution
 
-    execution = validate_settings(dict(model=policy.get("implementation_model", ""),
-                                       reasoning_effort=policy.get("reasoning_effort", "high")), allow_empty_model=True)
-    policy.update(implementation_model=execution["model"], reasoning_effort=execution["reasoning_effort"])
+    execution = validate_settings(dict(provider=policy.get("implementation_provider", "codex"), model=policy.get("implementation_model", ""),
+                                       reasoning_effort=policy.get("reasoning_effort", "default" if policy.get("implementation_provider") == "claude" else "high")), allow_empty_model=True)
+    policy.update(implementation_provider=execution["provider"], implementation_model=execution["model"], reasoning_effort=execution["reasoning_effort"])
     for key, default in (("extra_usage_disabled_confirmed", False), ("automatic_acceptance", True),
                          ("mentor_enabled", True), ("semantic_recovery", True)):
         policy.setdefault(key, default)
@@ -220,6 +221,7 @@ def manifest(value):
             "goal_ids",
             "acceptance_ids",
             "replan",
+            "provider",
             "model",
             "reasoning_effort",
         }:

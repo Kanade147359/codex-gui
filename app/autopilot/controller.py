@@ -42,7 +42,7 @@ class Autopilot:
     def __init__(self, manager, *, providers=None, validator=None):
         self.manager = manager
         self.ledger = Ledger(manager.db)
-        self.providers = providers or dict(claude=ClaudeProvider(), codex=CodexProvider(manager.settings.codex_bin))
+        self.providers = providers or dict(claude=ClaudeProvider(manager.settings.claude_bin, on_event=manager.claude_usage.update), codex=CodexProvider(manager.settings.codex_bin))
         self.validator = validator or Validator()
         self.root = manager.settings.home / "autopilot"
         self.jobs = {}
@@ -99,7 +99,7 @@ class Autopilot:
             warnings=warnings,
             execution_order=[n["id"] for n in plan["nodes"]],
             execution_settings={n["id"]: resolve_execution(n, plan) for n in plan["nodes"]},
-            review_provider="Claude Code; only confirmed included quota permits independent Codex fallback",
+            review_provider="Independent provider/session; only confirmed included quota permits fallback",
             target="main (explicit permission)"
             if plan["permissions"]["publish_main"]
             else "workflow-owned integration ref",
@@ -219,6 +219,13 @@ class Autopilot:
         from .environment import preflight
 
         await preflight(task["worktree"], node["spec"]["validation"])
+        if task["provider"] == "claude":
+            from app.claude_runner import ClaudeUnavailable
+            try:
+                await self.manager.claude_runner.require_ready(task)
+            except ClaudeUnavailable as e:
+                raise ProviderFailure("configuration", str(e)) from e
+            return
         capability = await self.providers["codex"].probe_capabilities_and_auth(workflow["plan"]["policy"])
         if capability.get("fixture") is True:
             return
@@ -240,7 +247,12 @@ class Autopilot:
         from app.task_manager import TaskError
 
         workflow = self.ledger.get("workflows", node["workflow_id"])
-        fields = dict(fields, **task_fields(node["spec"], workflow["plan"]))
+        execution = task_fields(node["spec"], workflow["plan"])
+        if task["codex_thread_id"]:
+            execution["provider"] = task["provider"]
+            if task["provider"] == "claude":
+                execution["model"] = task["model"]
+        fields = dict(fields, **execution)
         queued = self.manager._queue_fields(turn, **fields)
         from contextlib import nullcontext
 
@@ -283,8 +295,12 @@ class Autopilot:
             if _scheduled:
                 # claim_scheduled owns the task status change in this same transaction.
                 execution = task_fields(node["spec"], workflow["plan"])
-                c.execute("UPDATE tasks SET model=?,reasoning_effort=? WHERE id=?",
-                          (execution["model"], execution["reasoning_effort"], task["id"]))
+                if task["codex_thread_id"]:
+                    execution["provider"] = task["provider"]
+                    if task["provider"] == "claude":
+                        execution["model"] = task["model"]
+                c.execute("UPDATE tasks SET model=?,reasoning_effort=?,provider=? WHERE id=?",
+                          (execution["model"], execution["reasoning_effort"], execution["provider"], task["id"]))
             c.execute(
                 "UPDATE ap_nodes SET state='implementing',generation=generation+1,reason='',fix_rounds=?,no_progress=?,pending_no_progress=0 WHERE id=?",
                 (
@@ -505,7 +521,7 @@ class Autopilot:
                             n["id"],
                             state,
                             "waiting_implementation_provider",
-                            reason="Included Codex quota unavailable; no provider slot held",
+                            reason="Included provider quota unavailable; no provider slot held",
                         )
                     elif task and task["status"] in ("failed", "stopped", "blocked", "interrupted"):
                         self.ledger.transition(
@@ -563,7 +579,14 @@ class Autopilot:
             self.ledger.transition(n["id"], "launching", "pending")
             return
         try:
-            await self.providers["codex"].probe_capabilities_and_auth(w["plan"]["policy"])
+            if task_fields(n["spec"], w["plan"])["provider"] == "claude":
+                from app.claude_runner import ClaudeUnavailable
+                try:
+                    await self.manager.claude_runner.require_ready({"extra_usage_disabled_confirmed": w["plan"]["policy"]["extra_usage_disabled_confirmed"]})
+                except ClaudeUnavailable as e:
+                    raise ProviderFailure("configuration", str(e)) from e
+            else:
+                await self.providers["codex"].probe_capabilities_and_auth(w["plan"]["policy"])
         except ProviderFailure as e:
             self.ledger.transition(
                 n["id"],
@@ -606,6 +629,7 @@ class Autopilot:
             base_ref=base,
             name=f"Autopilot {w['name'] if 'name' in w else w['plan']['name']}: {n['name']}",
             prompt=prompt,
+            extra_usage_disabled_confirmed=w["plan"]["policy"]["extra_usage_disabled_confirmed"],
             completion_contract=n["spec"]["contract"],
             auto_retry=True,
             max_retries=w["plan"]["policy"]["infra_retries"],
@@ -953,10 +977,13 @@ class Autopilot:
         if previous and previous[-1]["payload"].get("retry_at", 0) > time.time():
             return None
         # Only a quota event or the persisted confirmed quota cache switches providers.
+        implementation = self.manager.db.get_task(n.get("task_id")) if n.get("task_id") else None
+        primary = "codex" if implementation and implementation["provider"] == "claude" else "claude"
+        secondary = "claude" if primary == "codex" else "codex"
         fallback = any(
-            r["provider"] == "claude" and r["payload"].get("error_kind") == "included_quota" for r in previous
+            r["provider"] == primary and r["payload"].get("error_kind") == "included_quota" for r in previous
         )
-        for provider in ["codex"] if fallback else ["claude", "codex"]:
+        for provider in [secondary] if fallback else [primary, secondary]:
             key = self._availability_key(provider, w)
             rows = self.ledger.rows("provider_availability", "key=?", (key,))
             if not rows or rows[0]["state"] != "included_quota":
@@ -1373,7 +1400,10 @@ class Autopilot:
                 + str(reference)
             )
         turn = _Turn(prompt, resume_thread=task["codex_thread_id"], service_tier="default", trigger="autopilot_fix")
-        fields = self.manager._queue_fields(turn, **task_fields(n["spec"], workflow["plan"]))
+        execution = task_fields(n["spec"], workflow["plan"])
+        if task["provider"] == "claude" and task["codex_thread_id"]:
+            execution.update(provider="claude", model=task["model"])
+        fields = self.manager._queue_fields(turn, **execution)
         op_id = uuid.uuid4().hex
         with self.ledger.transaction() as c:
             w = c.execute("SELECT state,generation FROM ap_workflows WHERE id=?", (n["workflow_id"],)).fetchone()
@@ -1438,6 +1468,12 @@ class Autopilot:
 
     async def _probe_implementation(self, n):
         w = self.ledger.get("workflows", n["workflow_id"])
+        task = self.manager.db.get_task(n["task_id"])
+        if task["provider"] == "claude":
+            # Claude has no non-model quota poll. Do not use Codex availability or spend a turn probing.
+            self.ledger.transition(n["id"], "probing_implementation", "waiting_implementation_provider",
+                                   reason="Claude quota unavailable; retry explicitly after checking included usage")
+            return
         key = self._availability_key("codex", w)
         now = time.time()
         with self.ledger.transaction() as c:
@@ -1533,7 +1569,10 @@ class Autopilot:
             prompt, resume_thread=task["codex_thread_id"], service_tier="default", trigger="autopilot_integration"
         )
         workflow = self.ledger.get("workflows", n["workflow_id"])
-        fields = self.manager._queue_fields(turn, **task_fields(n["spec"], workflow["plan"]))
+        execution = task_fields(n["spec"], workflow["plan"])
+        if task["provider"] == "claude" and task["codex_thread_id"]:
+            execution.update(provider="claude", model=task["model"])
+        fields = self.manager._queue_fields(turn, **execution)
         with self.ledger.transaction() as c:
             live = c.execute("SELECT state FROM ap_workflows WHERE id=?", (n["workflow_id"],)).fetchone()
             if live["state"] != "running":

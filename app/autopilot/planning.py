@@ -230,7 +230,7 @@ def propose_graph(ap, source, replan, fixed, proposal, session):
                     replan=dict(parent=source["name"], depth=1, revision=revision_id))
         if old.get("plan_artifact"):
             spec["plan_artifact"] = old["plan_artifact"]
-        for key in ("model", "reasoning_effort"):
+        for key in ("provider", "model", "reasoning_effort"):
             if key in old:
                 spec[key] = old[key]
         added.append(spec)

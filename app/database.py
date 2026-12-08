@@ -185,7 +185,7 @@ CREATE TABLE IF NOT EXISTS recent_repos (
 """
 
 TASK_COLUMNS = (
-    "id name repository worktree branch base_ref base_sha prompt model reasoning_effort "
+    "id name repository worktree branch base_ref base_sha prompt model reasoning_effort provider extra_usage_disabled_confirmed "
     "auto_approval status pid exit_code git_summary worktree_removed branch_deleted "
     "created_at started_at finished_at codex_thread_id last_turn_at "
     "service_tier model_verbosity web_search_enabled web_search_mode sandbox network_access adaptive_reasoning context_guard writable_dirs feature_flags "
@@ -204,6 +204,8 @@ TASK_COLUMNS = (
 # Columns added after the first release: (name, definition) applied to databases that lack them.
 # service_tier holds Codex's own id: "default" is Standard speed, "priority" is Fast.
 TASK_MIGRATIONS = [
+    ("provider", "TEXT NOT NULL DEFAULT 'codex'"),
+    ("extra_usage_disabled_confirmed", "INTEGER NOT NULL DEFAULT 0"),
     ("evidence_result", "TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(evidence_result IN ('PASS','FAIL','UNKNOWN'))"),
     ("evidence_reason", "TEXT NOT NULL DEFAULT 'Completion has not been checked.'"),
     ("approval_source", "TEXT NOT NULL DEFAULT ''"), ("approved_at", "TEXT"),

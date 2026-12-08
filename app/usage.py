@@ -7,6 +7,7 @@ total of the same thread. The app-server also reports `tokenUsage.last` (the mos
 current context size) and `modelContextWindow`.
 """
 import json
+import math
 from typing import Optional
 
 # Reported by the CLI today. The last two are optional: stored as NULL when the CLI omits them.
@@ -129,7 +130,8 @@ def window_label(duration_mins: Optional[int]) -> str:
 
 
 def _window(raw) -> Optional[dict]:
-    if not isinstance(raw, dict) or not isinstance(raw.get("usedPercent"), (int, float)):
+    if (not isinstance(raw, dict) or not isinstance(raw.get("usedPercent"), (int, float))
+            or isinstance(raw.get("usedPercent"), bool) or not math.isfinite(raw["usedPercent"])):
         return None
     mins = raw.get("windowDurationMins") if isinstance(raw.get("windowDurationMins"), int) else None
     return {"kind": window_kind(mins), "label": window_label(mins), "used_percent": raw["usedPercent"],

@@ -513,3 +513,9 @@ body.graph-wide .graph-shell { grid-template-columns:minmax(0,1fr); height:calc(
   .ap-panel button, #ap-picker button { min-height: 40px; }
   .ap-review-summary { padding: .75rem; }
 }
+
+/* Quota bars show remaining allowance; unknown never implies full. */
+.bar.unknown { background: #7775; }
+.bar.unknown .fill { background: #888; }
+.bar.ok .fill { background: var(--green, #3fb950); }
+.limit-pct { min-width: 5em; }

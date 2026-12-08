@@ -28,7 +28,12 @@
     <button id="resume-all-btn" hidden title="Continue every interrupted task in its existing Codex thread">Resume interrupted</button></p>
 </section>
 
+<section class="usage-box" id="claude-usage-box" data-mobile-panel="tasks settings"><h2>Claude Code Usage</h2><div id="claude-limits" class="muted">loading…</div><p id="claude-limits-note" class="muted small"></p></section>
+
 <section class="usage-box" data-mobile-panel="settings">
+  <h2>Default provider</h2>
+  <label>Provider<select id="default-provider"><option value="codex">Codex CLI</option><option value="claude">Claude Code</option></select></label>
+  <p id="provider-settings-note" class="muted small"></p>
   <h2>Completion validation</h2>
   <p id="completion-validation-capability" class="muted">bwrap: Checking…</p>
   <p id="completion-validation-note" class="muted small"></p>
@@ -128,6 +133,7 @@
         </div>
       </fieldset>
       <div class="row">
+        <label>Provider<select name="provider" id="provider-select"><option value="codex">Codex CLI</option><option value="claude">Claude Code</option></select></label>
         <label>Model
           <select name="model_choice" id="model-select"></select>
           <input name="model_custom" id="model-custom" placeholder="model id" hidden>
@@ -141,6 +147,8 @@
           <span class="small muted" id="fast-note" hidden>Fast mode consumes included usage more quickly.</span>
         </label>
       </div>
+      <p id="claude-provider-note" class="muted small" hidden>Claude CLIの標準機能を使用します。Codex専用の検索・出力・ツール設定は適用されません。利用可能なモデルは契約・CLIに依存します。</p>
+      <label id="claude-billing-label" class="check" hidden><input type="checkbox" name="extra_usage_disabled_confirmed"> Claudeアカウントの追加従量利用が無効であることを確認しました（CLIからの自動確認はできません）</label>
       <div class="checks">
         <label class="check"><input type="checkbox" name="auto_approval" checked> Auto approve <span class="muted">(sandboxed review, <code>--approve-for-me</code>)</span></label>
         <label class="check">Web search
