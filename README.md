@@ -77,11 +77,13 @@ Settings can be changed with environment variables ([Environment Variables](#env
    - **Run & add another:** Keep the form open and add the next task. You can **run multiple tasks in parallel on the same repository** (each task gets its own branch and worktree)
    - **After other tasks complete:** Start automatically once other tasks have finished ([Task Dependencies](#task-dependencies))
 3. A worktree and branch are created, and Codex starts inside it (the dashboard refreshes every 2 seconds)
-4. The dashboard can be filtered by repository. Click a row to open the detail page, where you can inspect the Codex log (click an event type to see the raw event JSON) and Git Status / Diff / Log
+4. The dashboard shows 10 tasks per page; **Per page** also offers 30 and 50 and remembers your choice in this browser. Search (name, ID, repository, branch), repository/status filters and sorting apply to all tasks before pagination. Previous/Next and the page/total counts work on desktop and mobile; changing filters or page size returns to page 1. Automatic refresh keeps the current page. Click a row for the detail page (Codex log — click an event type for raw JSON — and Git Status / Diff / Log).
 5. Send follow-ups from **Additional instruction** on the detail page ([Follow-up Instructions](#follow-up-instructions))
 6. Stop / Commit / Push / Delete Worktree / Delete Branch are all on the detail page ([Git Worktree Handling](#git-worktree-handling))
 
 The diff shown is the **difference from the base commit** (including commits Codex made), plus untracked files.
+
+Task list API and performance measurements: [pagination validation](docs/task-pagination.md).
 
 ## Security
 

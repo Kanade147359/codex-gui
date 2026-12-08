@@ -184,7 +184,7 @@ def test_the_task_and_dashboard_pages_initialise_and_render_the_context_ui(git_r
         responses = {f"/api/tasks/{tid}": c.get(f"/api/tasks/{tid}").json(), f"/api/tasks/{tid}/log": {"entries": [], "offset": 0},
                      f"/api/tasks/{tid}/usage": c.get(f"/api/tasks/{tid}/usage").json(), f"/api/tasks/{tid}/git": c.get(f"/api/tasks/{tid}/git").json(),
                      f"/api/tasks/{tid}/agents-audit": c.get(f"/api/tasks/{tid}/agents-audit").json(),
-                     "/api/tasks": c.get("/api/tasks").json(), "/api/options": c.get("/api/options").json(), "/api/limits": {"available": False},
+                     "/api/tasks": c.get("/api/tasks").json(), "/api/tasks/page": c.get("/api/tasks/page").json(), "/api/options": c.get("/api/options").json(), "/api/limits": {"available": False},
                      "/api/efficiency": c.get("/api/efficiency").json(), "/api/repo-info": {"git": {"label": "clean"}, "agents_md": {"found": False, "nested": []}},
                      "/api/repos": {"repos": []}}
     task_page = page_run(tmp_path, "task", tid, responses)

@@ -27,6 +27,11 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 textarea { resize: vertical; }
 
 /* dashboard */
+.task-list-controls, .task-pagination { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 14px 0; }
+.task-list-controls label { display: flex; flex: 1 1 160px; gap: 6px; align-items: center; min-width: 0; }
+.task-list-controls input, .task-list-controls select { min-width: 0; width: 100%; }
+.task-pagination { justify-content: center; }
+#task-page-info { text-align: center; flex: 1 1 160px; }
 .tasks-scroll { max-width: 100%; overflow-x: auto; }
 table.tasks { width: 100%; border-collapse: collapse; }
 table.tasks th { text-align: left; color: var(--muted); font-weight: normal; padding: 6px 10px; border-bottom: 1px solid var(--border); }

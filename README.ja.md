@@ -78,11 +78,13 @@ cd codex-gui
    - **Run & add another:** フォームを開いたまま次のタスクを追加。**同じリポジトリで複数タスクを並列実行**できます（タスクごとに別 branch・別 worktree）
    - **After other tasks complete:** ほかの Task が終わってから自動で開始します（[Task の依存関係](#task-の依存関係)）
 3. worktree と branch が作られ、その中で Codex が起動する（ダッシュボードは 2 秒ごとに自動更新）
-4. ダッシュボードはリポジトリで絞り込み可能。行をクリックすると詳細画面。Codex ログ（種別名をクリックで生イベント JSON）と Git の Status / Diff / Log を確認
+4. ダッシュボードは既定で10件ずつ表示し、**Per page** で30・50件にも変更できます（ブラウザに保存）。検索（タスク名・ID・リポジトリ・ブランチ）、リポジトリ・ステータスの絞り込み、ソートは全タスクを対象に適用します。PC・スマートフォンとも前後移動・現在／総ページ数・総件数を表示。表示件数やフィルタの変更で先頭ページに戻り、定期更新ではページ位置を維持します。行から詳細画面を開くと、Codex ログ（種別名をクリックで生イベント JSON）と Git の Status / Diff / Log を確認できます。
 5. 追加指示は詳細画面の **Additional instruction** から（[追加指示](#追加指示)）
 6. Stop / Commit / Push / Delete Worktree / Delete Branch は詳細画面から（[Git worktree の扱い](#git-worktree-の扱い)）
 
 Diff は **base commit との差分**（Codex が作った commit も含む）に、未追跡ファイルを加えたものです。
+
+一覧APIと性能比較の詳細は [ページネーションの検証結果](docs/task-pagination.md) を参照してください。
 
 ## セキュリティ
 

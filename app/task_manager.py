@@ -2167,6 +2167,12 @@ class TaskManager:
         by_id, edges, scheduled = {t["id"]: t for t in tasks}, self.db.dependency_map(), self.db.scheduled_counts()
         return [self._present(t, latest.get(t["id"]), by_id, edges, scheduled) for t in tasks]
 
+    def task_page_view(self, **params) -> dict:
+        result = self.db.task_page(**params)
+        latest, edges, by_id, scheduled = (result.pop(k) for k in ("latest", "edges", "by_id", "scheduled"))
+        result["tasks"] = [self._present(t, latest.get(t["id"]), by_id, edges, scheduled) for t in result["tasks"]]
+        return result
+
     def attempts(self, task_id: str) -> list[dict]:
         self.get(task_id)
         return self.db.list_attempts(task_id)
