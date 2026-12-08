@@ -142,7 +142,7 @@ function renderProviderLimits(box, note, l) {
     const remaining = w.remaining_percent;
     const seconds = w.resets_at ? Math.max(0, Math.ceil(w.resets_at - Date.now() / 1000)) : null;
     const reset = seconds == null ? "" : `Reset: ${resetText(w.resets_at)} (${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m)`;
-    return `<div class="limit-row"><span class="limit-label">${esc(w.label)}</span>${bar(remaining, w.color || "unknown")}<span class="limit-pct">${remaining == null ? "—" : Math.round(remaining) + "% left"}</span><span class="muted limit-reset">${esc(reset)}</span></div>`;
+    return `<div class="limit-row"><span class="limit-label">${esc(w.label)}</span>${bar(remaining, w.color || "unknown")}<span class="limit-pct">${remaining == null ? "—" : (Math.floor(remaining * 10) / 10) + "% left"}</span><span class="muted limit-reset">${esc(reset)}</span></div>`;
   }).join("");
   note.textContent = [l.error || l.state, l.auth_state, l.status, l.ordinary_usage_allowed === false ? "Ordinary usage unavailable" + (l.reached_type ? ": " + l.reached_type : "") : l.reached_type ? "Rate limited: " + l.reached_type : "",
     l.available_resets != null ? "Available resets: " + l.available_resets : "",
@@ -385,7 +385,8 @@ function initDashboard() {
     const claude = providerSel.value === "claude";
     $("#claude-provider-note").hidden = $("#claude-billing-label").hidden = !claude;
     f.extra_usage_disabled_confirmed.required = claude;
-    for (const name of ["model_verbosity", "web_search", "adaptive_reasoning", "feature_flags", "tool_output", "skills", "tool_profile"]) {
+    $("#ctx-verify-btn").disabled = claude;
+    for (const name of ["model_verbosity", "web_search", "adaptive_reasoning", "feature_flags", "ctx_tool_output", "ctx_skills", "ctx_tool_profile", "writable_dirs"]) {
       if (f[name]) f[name].disabled = claude;
     }
     if (claude) {
@@ -596,6 +597,13 @@ function initDashboard() {
     dialog.showModal();
     (f.repository.value ? f.prompt : f.repository).focus();
   });
+  if (new URLSearchParams(location.search).get("attach_artifacts")) {
+    try {
+      const incoming = JSON.parse(sessionStorage.getItem("codex-gui-artifact-draft") || "null");
+      if (incoming) { images?.add(incoming.inputs || []); if (incoming.repository) f.repository.value = incoming.repository; sessionStorage.removeItem("codex-gui-artifact-draft"); }
+    } catch (_) {}
+    $("#new-task-btn").click();
+  }
   // ----- run after other tasks -----
 
   function renderDepChoices() {
@@ -639,7 +647,7 @@ function initDashboard() {
         base_ref: baseValue(),
         name: f.name.value,
         prompt: f.prompt.value,
-        ...(images?.hasImages() ? { attachment_ids: await images.ids() } : {}),
+        ...(images?.hasImages() ? { attachment_ids: await images.ids(), artifact_refs: images.refs() } : {}),
         model: selectedModel(),
         provider: providerSel.value,
         extra_usage_disabled_confirmed: f.extra_usage_disabled_confirmed.checked,
@@ -652,9 +660,10 @@ function initDashboard() {
         sandbox: f.sandbox.value,
         adaptive_reasoning: f.adaptive_reasoning.checked,
         context_guard: f.context_guard.checked,
-        writable_dirs: f.writable_dirs.value,
+        writable_dirs: providerSel.value === "claude" ? "" : f.writable_dirs.value,
         feature_flags: providerSel.value === "claude" ? "" : f.feature_flags.value,
-        ...(providerSel.value === "claude" ? {tool_profile: "full", tool_output: "default", skills: "default"} : window.CtxUI ? CtxUI.formValues() : {}),
+        ...(window.CtxUI ? CtxUI.formValues() : {}),
+        ...(providerSel.value === "claude" ? {tool_profile: "full", tool_output: "default", skills: "default"} : {}),
       });
       f.prompt.value = "";
       images?.clear();
@@ -1048,7 +1057,7 @@ function initTask() {
   });
   $("#schedule-btn").addEventListener("click", async () => {
     const prompt = $("#instruction").value;
-    if (!prompt.trim() && !images?.hasImages()) { setMsg("Write an instruction or attach an image first.", true); return; }
+    if (!prompt.trim() && !images?.hasImages()) { setMsg("Write an instruction or attach a file first.", true); return; }
     const after = $("#delivery-after").checked;
     const deps = after ? [...schedDeps] : [];
     if (after && !deps.length) { setMsg("Select at least one task to wait for, or choose “Send when thread is idle”.", true); return; }
@@ -1244,6 +1253,8 @@ function initTask() {
     $("#git-status").hidden = gitTab !== "status";
     $("#git-diff").hidden = gitTab !== "diff";
     $("#git-log").hidden = gitTab !== "log";
+    $("#task-files").hidden = gitTab !== "files";
+    if (gitTab === "files") window.TaskFileUI.refresh();
   }));
 
   async function action(label, fn) {
@@ -1340,7 +1351,7 @@ function initTask() {
       const lastMessage = task.messages?.at(-1);
       if (lastMessage?.prompt === prompt) previousImages = lastMessage.attachment_ids || [];
     }
-    if (!prompt.trim() && !images?.hasImages() && !previousImages.length) { setMsg("Write an instruction or attach an image first.", true); return; }
+    if (!prompt.trim() && !images?.hasImages() && !previousImages.length) { setMsg("Write an instruction or attach a file first.", true); return; }
     if (confirmText && !confirm(confirmText)) return;
     sending = true;
     images?.setBusy(true);

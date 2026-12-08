@@ -43,12 +43,21 @@ reported reset, whichever comes first. No token allowance is estimated.
 
 ## Verification (2026-12-08)
 
+After incorporating main `c51e99d`, the complete suite with browser and localhost
+CLI smoke enabled passed **1148 tests, 19 skipped, 2 warnings**, in **681.15 seconds**.
+The final process-identity correction additionally passed 94 Provider/recovery
+tests, and the final Provider browser controls passed at both 390px and 1440px.
+These runs overlap; counts are not added together.
+
 Tests used dedicated temporary databases, repositories, worktrees and localhost
 servers. Because the work disk and `/tmp` initially ran out of space, test dependencies,
-data, Chromium and logs were placed in a task-specific `/dev/shm` directory.
+data, Chromium and logs were initially placed in a task-specific `/dev/shm` directory.
+After disk space became available, latest-main validation used a worktree-local
+ignored `.venv` and a dedicated `/var/tmp` test data directory: Codex sandboxes
+hide host `/dev/shm`, and repository-local test data affects AGENTS ancestor discovery.
 Production GUI ports, databases, processes and other task worktrees were untouched.
 
-- Full suite with `CODEX_GUI_BROWSER=1 CODEX_GUI_CLAUDE_CLI_SMOKE=1 pytest -q`:
+- Original-base full suite with `CODEX_GUI_BROWSER=1 CODEX_GUI_CLAUDE_CLI_SMOKE=1 pytest -q`:
   **1039 passed, 16 skipped, 2 warnings**, 255.47 seconds. The skips retain the
   existing unavailable/opt-in integration gates; real paid/subscription inference
   was not enabled. Warnings: FastAPI/httpx deprecation and an intentional duplicate
@@ -70,6 +79,14 @@ Production GUI ports, databases, processes and other task worktrees were untouch
   was missing: **exit 1, zero model requests**. It did not fall back to unsandboxed
   execution. No system packages or user settings were changed to make it pass.
 - Changed JavaScript passed `node --check`; `git diff --check` passed.
+
+The task branch also incorporates main `c51e99d`, preserving its generic file and
+Artifact inputs. A dedicated merge-focused run passed **109 tests**, including the
+installed Codex/local-response file transfer smoke and a new Claude file-manifest
+ownership/continuation test. Ordinary files are not encoded as image blocks.
+A final process-lifecycle correction passed **94 Provider/recovery tests**: live
+Claude/renamed launchers are matched by their recorded boot/start-time identity,
+adopted after a GUI crash, and reaped on Stop without launching a duplicate task.
 
 The scheduled API regression now waits for the fake turn to be running before
 steering and asserts the HTTP response. This fixes a startup timing race without

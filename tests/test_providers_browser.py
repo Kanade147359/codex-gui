@@ -23,6 +23,8 @@ def test_provider_selection_usage_continue_schedule_and_default(gui_url, width):
         page.locator('#provider-select').select_option('claude')
         assert page.locator('#model-select option').all_text_contents() == ['Default','Opus','Sonnet','Haiku','Other…']
         assert page.locator('#effort-select').input_value() == 'default'
+        assert page.locator('#ctx-tool-profile').is_disabled()
+        assert page.locator('#ctx-tool-output').is_disabled()
         page.locator('[name="prompt"]').fill('ok fixture')
         from test_attachments import image_bytes
         page.locator('#new-task-attachments input[type=file]').set_input_files(

@@ -185,3 +185,60 @@ def test_invalid_or_api_key_auth_never_starts_a_turn(monkeypatch, auth):
         assert (await runner.metadata())['state'] == 'unavailable'
         with pytest.raises(ClaudeUnavailable): await runner.require_ready(dict(extra_usage_disabled_confirmed=True))
     asyncio.run(run())
+
+
+def test_claude_keeps_generic_file_inputs_as_owned_manifests(make_manager, git_repo):
+    async def run():
+        m = make_manager(backend='app-server'); m.claude_runner = FakeClaude()
+        payload = b'opaque-file-content-is-not-a-prompt'
+        async def stream(): yield payload
+        attachment = await m.attachments.upload_file(stream(), 'input.txt')
+        task = await m.create_task(repository=str(git_repo), prompt='use the file', provider='claude',
+                                   extra_usage_disabled_confirmed=True, attachment_ids=[attachment['id']])
+        task = await done(m, task['id']); session = task['codex_thread_id']
+        await m.send_instruction(task['id'], 'use it again', attachment_ids=[attachment['id']])
+        task = await done(m, task['id'])
+        assert task['task_outcome'] == 'success' and task['codex_thread_id'] == session
+        entries = [json.loads(line) for line in m.log_path(task['id']).read_text().splitlines()]
+        messages = [e['event']['message']['content'] for e in entries if (e.get('event') or {}).get('type') == 'user']
+        assert len(messages) == 2
+        path = str(m.attachments.path(m.attachments.get(attachment['id'])))
+        for content in messages:
+            assert len(content) == 1 and content[0]['type'] == 'text'
+            assert path in content[0]['text'] and payload.decode() not in content[0]['text']
+        await m.shutdown()
+    asyncio.run(run())
+
+
+def test_live_claude_process_is_adopted_and_stop_reaps_renamed_launcher(make_manager, git_repo):
+    import os
+    import signal
+    import subprocess
+    from app.procinfo import process_identity, cmdline
+    from test_database import new_task
+    async def run():
+        m = make_manager(stop_grace_seconds=.05)
+        proc = subprocess.Popen(['/bin/sh', '-c', "trap '' TERM; echo ready; exec sleep 60"],
+                                start_new_session=True, stdout=subprocess.PIPE, text=True)
+        try:
+            assert proc.stdout.readline().strip() == 'ready'
+            identity = process_identity(proc.pid)
+            if not identity:
+                pytest.skip('requires process start-time identity')
+            assert 'codex' not in cmdline(proc.pid) and 'claude' not in cmdline(proc.pid)
+            task = new_task(m.db, provider='claude', repository=str(git_repo), worktree=str(git_repo),
+                            status='running', pid=proc.pid, proc_identity=identity,
+                            codex_thread_id='persisted-claude-session')
+            m.recover()
+            m.tick(); m.tick()
+            assert task['id'] in m._adopted
+            assert m.get(task['id'])['status'] == 'running' and not m._jobs
+            await m.stop(task['id'])
+            assert await asyncio.to_thread(proc.wait, timeout=3) == -signal.SIGKILL
+            assert m.get(task['id'])['status'] == 'stopped' and not m.get(task['id'])['retry_count']
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL); proc.wait()
+            proc.stdout.close()
+            await m.shutdown()
+    asyncio.run(run())

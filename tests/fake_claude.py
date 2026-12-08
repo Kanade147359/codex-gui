@@ -15,6 +15,7 @@ def emit(**event):
     print(json.dumps(dict(session_id=session, **event)), flush=True)
 
 emit(type='system', subtype='init', model='claude-sonnet-fixture')
+emit(type='user', message=message['message'])
 if 'fixture A' in prompt:
     Path('A.txt').write_text('bad\n')
 if prompt.startswith('Autopilot correction'):

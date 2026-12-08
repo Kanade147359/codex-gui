@@ -123,6 +123,8 @@ class ClaudeRunner:
         content = [{"type": "text", "text": prompt}]
         for image_id in attachments:
             image = store.get(image_id)
+            if image.get("kind", "image") != "image":
+                continue  # ordinary files are supplied by the shared file_prompt manifest
             content.append({"type": "image", "source": {"type": "base64", "media_type": image["media_type"],
                            "data": base64.b64encode(store.path(image).read_bytes()).decode()}})
         return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
