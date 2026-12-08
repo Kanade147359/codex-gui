@@ -364,10 +364,10 @@ def test_truncated_diagnostics_cannot_hide_nonpermission_uncertainty(proc_tree, 
     monkeypatch.setattr(Path, "iterdir", lambda path: iter([proc / "1", proc / "42", proc / "43"])
                         if path == proc else original_iterdir(path))
     monkeypatch.setattr(os, "readlink", denied)
-    snapshot = processes.observe([root], uid, proc_root=proc)
-    assert snapshot["unknown"] is True and snapshot["errors"] == [{"pid": 42, "reason": "permission_denied"}]
-    assert snapshot["permission_only"] is False
-    monkeypatch.setattr(processes, "observe", lambda roots, uid: snapshot)
+    local_report = processes.observe([root], uid, proc_root=proc)
+    assert local_report["unknown"] is True and local_report["errors"] == [{"pid": 42, "reason": "permission_denied"}]
+    assert local_report["permission_only"] is False
+    monkeypatch.setattr(processes, "observe", lambda roots, uid: local_report)
     monkeypatch.setenv("CODEX_GUI_GC_PROCESS_HELPER", "1")
     calls = []
     monkeypatch.setattr(processes, "_helper_snapshot",
