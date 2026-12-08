@@ -26,8 +26,15 @@ It does not change ptrace policy or process protections.
   matching root indexes and bounded diagnostics. Environment values, file
   contents and process paths are not returned.
 - The normal process scan runs first. The helper can supplement permission
-  failures; unrelated uncertainty remains protected. A missing permission,
-  timeout, invalid response or incomplete observation keeps candidates.
+  failures even if other uncertainty also exists; it never clears independent
+  uncertainty. A missing permission, timeout, invalid response or incomplete
+  observation keeps candidates.
+- Different mount namespaces are checked against the process's full mountinfo
+  and the host's filesystem-relative managed paths. A mount exposing any part
+  of a managed root (including under an unrelated bind-mount alias) marks it
+  busy; a demonstrably disjoint mount does not globally block GC. Every
+  sibling thread's mount namespace is included. Missing or changing mount
+  information stays unknown, not idle.
 - GC makes another observation immediately before removal, under its existing
   launch gate. It does not reuse an earlier privileged snapshot as deletion
   authorization. Ownership, Git, task, retention and explicit-artifact checks
@@ -60,12 +67,17 @@ The permission file is `/etc/sudoers.d/codex-gui-proc-observer-<your-uid>`. A
 numeric `#UID` entry binds the permission to the installing user. The system's
 sudo configuration must include `/etc/sudoers.d`, as standard Ubuntu installs do.
 Re-run the installer after reviewing a helper update; a Git update alone does
-not replace the root-owned installed copy.
+not replace the root-owned installed copy. The revised observer uses protocol
+version 2, so an older installed copy cannot satisfy a newer GUI's request.
+If installation preflight reports an inaccessible parent directory, inspect
+it with `namei -l /usr/local/libexec/codex-gui/proc_observer.py` before
+changing permissions. Do not recursively loosen unrelated directories.
 
 ## Check, then opt in
 
-This check reads process metadata only. It does not open the production DB or
-scan production worktrees:
+This check reads process metadata and mount information for the managed
+worktree root only. It does not open the production DB or recursively scan
+production worktrees:
 
 ```bash
 CODEX_GUI_GC_PROCESS_HELPER=1 /usr/bin/python3 -I -S app/gc_processes.py --check
@@ -88,9 +100,10 @@ Run** to inspect the result. This flag does not change the saved GC deletion
 setting: an existing enabled setting is still enabled. Do not start another GUI
 against the same database just to test the helper.
 
-Different mount namespaces or otherwise inaccessible process state may still
-prevent collection. A successful helper check resolves process visibility only;
-source references, recent use and other GC exclusions remain in effect.
+Different mount namespaces with an overlapping bind mount are marked busy, and
+inaccessible or changing namespace information still prevents collection. A
+successful helper check resolves process visibility only; source references,
+recent use and other GC exclusions remain in effect.
 
 ## Disable or remove
 

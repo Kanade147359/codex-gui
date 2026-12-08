@@ -68,9 +68,15 @@ for target in (destination, rule):
             info = path.lstat()
         except FileNotFoundError:
             continue
+        except PermissionError:
+            raise SystemExit(
+                f"Cannot inspect {path}; check parent traversal permissions with namei -l {target}"
+            )
         expected = stat.S_ISREG if path == target else stat.S_ISDIR
         if info.st_uid != 0 or info.st_mode & 0o022 or not expected(info.st_mode):
             raise SystemExit(f"Installation path must be root-owned, non-symlink and not group/other writable: {path}")
+        if path != target and not os.access(path, os.X_OK):
+            raise SystemExit(f"Cannot traverse {path}; inspect its permissions with namei -l {target}")
 
 with (staging / "proc_observer.py").open("xb") as stream:
     stream.write(content)

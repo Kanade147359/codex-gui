@@ -22,6 +22,12 @@ def proc_tree(tmp_path):
     (proc / "1" / "comm").write_text("systemd\n")
     (proc / "self" / "ns").mkdir(parents=True)
     (proc / "self" / "ns" / "mnt").symlink_to("mnt:[100]")
+    (proc / "self" / "ns" / "pid").symlink_to("pid:[100]")
+    device = tmp_path.stat().st_dev
+    simulated_device = f"{os.major(device)}:{os.minor(device)}"
+    (proc / "self" / "mountinfo").write_text(
+        f"1 0 {simulated_device} / {tmp_path} rw - ext4 /dev/test rw\n"
+    )
     uid = os.getuid() + 12345
     root = tmp_path / "worktree"
     root.mkdir()
@@ -45,6 +51,10 @@ def proc_tree(tmp_path):
         (directory / "environ").write_bytes(b"")
         (directory / "ns").mkdir()
         (directory / "ns" / "mnt").symlink_to("mnt:[100]")
+        (directory / "ns" / "pid").symlink_to("pid:[200]")
+        (directory / "mountinfo").write_text(
+            f"2 1 {simulated_device} / {tmp_path} rw - ext4 /dev/test rw\n"
+        )
         return directory
 
     # The init process is not owned by the target user.
@@ -169,13 +179,102 @@ def test_dead_leader_with_readable_links_still_has_unknown_sibling_activity(proc
     assert processes.observe([root], uid, proc_root=proc)["unknown"] is True
 
 
-def test_different_mount_namespace_is_not_assumed_to_have_the_same_paths(proc_tree):
+def test_foreign_mount_exposing_gc_root_is_busy_even_without_open_files(proc_tree):
     proc, uid, root, add = proc_tree
-    process = add(cwd=root)
+    process = add()
     (process / "ns" / "mnt").unlink()
     (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    # The mount provides an alias for the host root; cwd/exe do not point there.
+    entry = (proc / "self" / "mountinfo").read_text().split()
+    device = entry[2]
+    (process / "mountinfo").write_text(
+        f"3 1 {device} /worktree /container/build rw - ext4 /dev/test rw\n"
+    )
+    snapshot = processes.observe([root], uid, proc_root=proc)
+    assert snapshot["busy"] == [0] and snapshot["unknown"] is False
+
+
+def test_foreign_namespace_with_disjoint_mounts_is_not_global_unknown(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    entry = (proc / "self" / "mountinfo").read_text().split()
+    (process / "mountinfo").write_text(
+        f"3 1 {entry[2]} /some-other-project /data rw - ext4 /dev/test rw\n"
+    )
+    snapshot = processes.observe([root], uid, proc_root=proc)
+    assert snapshot["unknown"] is False and snapshot["busy"] == []
+
+
+def test_foreign_namespace_with_other_filesystem_is_disjoint(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    (process / "mountinfo").write_text("3 1 100:999 / / rw - overlay overlay rw\n")
+    snapshot = processes.observe([root], uid, proc_root=proc)
+    assert snapshot["unknown"] is False and snapshot["busy"] == []
+
+
+@pytest.mark.parametrize("source", ["/", "/worktree/target", "/worktree"])
+def test_foreign_mount_ancestor_and_descendant_protect_gc_root(proc_tree, source):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    device = (proc / "self" / "mountinfo").read_text().split()[2]
+    (process / "mountinfo").write_text(
+        f"3 1 {device} {source} /mount rw - ext4 /dev/test rw\n"
+    )
+    assert processes.observe([root], uid, proc_root=proc)["busy"] == [0]
+
+
+def test_foreign_namespace_invalid_mountinfo_is_unknown(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    (process / "mountinfo").write_text("incomplete\n")
     snapshot = processes.observe([root], uid, proc_root=proc)
     assert snapshot["unknown"] is True
+    assert snapshot["permission_only"] is False
+
+
+def test_foreign_namespace_multiple_threads_all_checked(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add(threads=2)
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    device = (proc / "self" / "mountinfo").read_text().split()[2]
+    for tid, source in [(42, "/unrelated"), (43, "/worktree/target")]:
+        thread = process / "task" / str(tid)
+        (thread / "ns").mkdir(parents=True)
+        (thread / "ns" / "mnt").symlink_to(f"mnt:[{101 + tid}]")
+        (thread / "mountinfo").write_text(
+            f"4 1 {device} {source} /data rw - ext4 /dev/test rw\n"
+        )
+    snapshot = processes.observe([root], uid, proc_root=proc)
+    assert snapshot["busy"] == [0] and snapshot["unknown"] is False
+
+
+def test_foreign_namespace_missing_sibling_thread_fails_closed(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add(threads=2)
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    assert processes.observe([root], uid, proc_root=proc)["unknown"] is True
+
+
+def test_cross_namespace_scan_never_leaks_mount_paths(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    (process / "mountinfo").write_text(
+        f"9 1 100:999 /super-secret /private rw - ext4 /dev/test rw\n"
+    )
+    assert "super-secret" not in json.dumps(processes.observe([root], uid, proc_root=proc))
 
 
 @pytest.mark.parametrize("race", ["starttime", "uid"])
@@ -249,6 +348,7 @@ def test_truncated_diagnostics_cannot_hide_nonpermission_uncertainty(proc_tree, 
     proc, uid, root, add = proc_tree
     add(pid=42)
     add(pid=43)
+    (proc / "43" / "mountinfo").write_text("malformed mount table\\n")
     original = os.readlink
 
     def denied(path, *args, **kwargs):
@@ -269,13 +369,18 @@ def test_truncated_diagnostics_cannot_hide_nonpermission_uncertainty(proc_tree, 
     assert snapshot["permission_only"] is False
     monkeypatch.setattr(processes, "observe", lambda roots, uid: snapshot)
     monkeypatch.setenv("CODEX_GUI_GC_PROCESS_HELPER", "1")
-    monkeypatch.setattr(processes, "_helper_snapshot", lambda roots: pytest.fail("nonpermission errors cannot be cleared"))
-    assert processes.inspect_usage([root])["unknown"] is True
+    calls = []
+    monkeypatch.setattr(processes, "_helper_snapshot",
+                        lambda roots: (calls.append(roots) or snapshot()))
+    result = processes.inspect_usage([root])
+    assert result["unknown"] is True and result["source"] == "helper"
+    assert calls  # the helper can run even though nonpermission uncertainty remains
 
 
 def snapshot(*, uid=1000, busy=(), reason=None):
     return {"uid": uid, "busy": list(busy), "unknown": reason is not None,
             "permission_only": reason == "permission_denied",
+            "permission_denied": reason == "permission_denied",
             "errors": [] if reason is None else [{"pid": 42, "reason": reason}]}
 
 
@@ -323,6 +428,22 @@ def test_permission_fallback_is_fresh_and_fails_closed_when_helper_disappears(mo
     assert len(calls) == 2
 
 
+def test_mixed_permission_and_unrelated_uncertainty_never_becomes_safe(monkeypatch):
+    monkeypatch.setenv("CODEX_GUI_GC_PROCESS_HELPER", "1")
+    local = snapshot(reason="permission_denied")
+    local.update(permission_only=False,
+                 errors=[{"pid": 11, "reason": "permission_denied"},
+                         {"pid": 12, "reason": "mount_namespace_unavailable"}])
+    monkeypatch.setattr(processes, "observe", lambda roots, uid: local)
+    calls = []
+    monkeypatch.setattr(processes, "_helper_snapshot",
+                        lambda roots: (calls.append(roots) or snapshot(busy=[0])))
+    result = processes.inspect_usage([Path("/worktree")])
+    assert calls and result["source"] == "helper"
+    assert result["busy"] == [0] and result["unknown"] is True
+    assert not result["permission_only"]
+
+
 @pytest.fixture
 def helper_transport(monkeypatch):
     namespace = {"pid": "pid:[1]", "mnt": "mnt:[2]", "user": "user:[3]"}
@@ -337,8 +458,9 @@ def helper_transport(monkeypatch):
             if timeout:
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"])
             request = json.loads(kwargs["input"])
-            reply = {"version": 1, "nonce": request["nonce"], "namespaces": request["namespaces"],
-                     "uid": 1000, "busy": [], "unknown": False, "errors": []}
+            reply = {"version": 2, "nonce": request["nonce"], "namespaces": request["namespaces"],
+                     "uid": 1000, "busy": [], "unknown": False,
+                     "permission_only": True, "permission_denied": False, "errors": []}
             if mutation:
                 mutation(reply)
             return subprocess.CompletedProcess(command, returncode,
@@ -363,10 +485,12 @@ def test_helper_transport_uses_only_fixed_command_and_minimal_environment(helper
 
 
 @pytest.mark.parametrize("change", [
-    {"uid": 0}, {"uid": True}, {"version": 2}, {"version": True},
+    {"uid": 0}, {"uid": True}, {"version": 1}, {"version": True},
     {"nonce": "0" * 32}, {"namespaces": {"mnt": "different"}},
     {"busy": [1]}, {"busy": [True]}, {"busy": [-1]}, {"busy": [0, 0]},
     {"unknown": "false"}, {"busy": None}, {"errors": "none"},
+    {"permission_denied": "false"}, {"permission_only": None},
+    {"permission_denied": True},
     {"errors": [{"pid": 42, "reason": "permission_denied"}]},
     {"unknown": True, "errors": [{"pid": "42", "reason": "permission_denied"}]},
 ])
@@ -425,7 +549,7 @@ def helper_input(monkeypatch):
     monkeypatch.setattr(sys, "argv", [str(processes.HELPER_PATH)])
     monkeypatch.setattr(processes.signal, "alarm", lambda seconds: None)
     monkeypatch.setattr(processes.signal, "signal", lambda *args: None)
-    request = {"version": 1, "nonce": "a" * 32, "namespaces": namespaces, "roots": ["/worktree"]}
+    request = {"version": 2, "nonce": "a" * 32, "namespaces": namespaces, "roots": ["/worktree"]}
     calls = []
 
     def observe(roots, uid):
@@ -507,3 +631,49 @@ def test_helper_bounds_root_count_and_input_bytes(helper_input, monkeypatch):
     assert feed({**request, "roots": ["/one", "/two"]}) == 1 and calls == []
     monkeypatch.setattr(processes, "MAX_REQUEST", 64)
     assert feed(raw=b"x" * 65 + b"\n") == 1 and calls == []
+
+
+def test_registered_pending_worktree_in_foreign_mount_scan_does_not_block_existing_worktrees(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    device = (proc / "self" / "mountinfo").read_text().split()[2]
+    (process / "mountinfo").write_text(
+        f"3 1 {device} /unrelated /data rw - ext4 /dev/test rw\n"
+    )
+    pending = root.parent / "future" / "not-created"
+    assert not pending.exists()
+    snapshot = processes.observe([root, pending], uid, proc_root=proc)
+    assert snapshot["unknown"] is False and snapshot["busy"] == []
+
+
+def test_foreign_mount_with_host_pid_namespace_protects_all_roots(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    (process / "ns" / "pid").unlink()
+    (process / "ns" / "pid").symlink_to("pid:[100]")
+    (process / "mountinfo").write_text("3 1 100:999 / / rw - overlay overlay rw\n")
+    result = processes.observe([root], uid, proc_root=proc)
+    assert result["busy"] == [0] and result["unknown"] is False
+
+
+def test_helper_observer_never_stats_caller_roots(proc_tree, monkeypatch):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    original = Path.stat
+
+    def deny_root_stat(path, *args, **kwargs):
+        if path == root:
+            raise AssertionError("privileged observer must not stat a supplied root")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_root_stat)
+    result = processes.observe([root], uid, proc_root=proc)
+    assert result["busy"] == [] and result["unknown"] is False
+
+

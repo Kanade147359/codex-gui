@@ -6,6 +6,7 @@ user-writable checkout, inspect Git/DB data, or open paths supplied in a request
 """
 import json
 import os
+import re
 import secrets
 import signal
 import stat
@@ -13,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2
 HELPER_PATH = Path("/usr/local/libexec/codex-gui/proc_observer.py")
 MAX_REQUEST = 1024 * 1024
 MAX_ROOTS = 4096
@@ -57,16 +58,118 @@ def _namespaces(proc_root=Path("/proc")):
     return {name: os.readlink(proc_root / "self" / "ns" / name) for name in ("pid", "mnt", "user")}
 
 
+
+def _mount_path(raw):
+    """Decode the four octal escapes in Linux mountinfo without trusting paths."""
+    if re.search(rb"\\(?![0-7]{3})", raw):
+        raise ValueError("invalid_mountinfo_escape")
+    decoded = re.sub(rb"\\([0-7]{3})",
+                     lambda match: bytes((int(match[1], 8),)), raw)
+    path = os.fsdecode(decoded)
+    if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
+        raise ValueError("invalid_mountinfo_path")
+    return path
+
+
+def _mounts(proc):
+    """Kernel mountinfo identifies each mounted subtree by filesystem and root."""
+    lines = _read(proc / "mountinfo").splitlines()
+    if not lines:
+        raise ValueError("missing_mountinfo")
+    result = []
+    for line in lines:
+        before, sep, _ = line.partition(b" - ")
+        fields = before.split()
+        if not sep or len(fields) < 6:
+            raise ValueError("invalid_mountinfo")
+        major_minor = fields[2].split(b":")
+        if len(major_minor) != 2 or any(not part.isdigit() for part in major_minor):
+            raise ValueError("invalid_mountinfo_device")
+        result.append(((int(major_minor[0]), int(major_minor[1])),
+                       _mount_path(fields[3]), _mount_path(fields[4])))
+    return result
+
+
+def _inside(path, parent):
+    return path == parent or path.startswith(parent.rstrip("/") + "/")
+
+
+def _host_mount_roots(roots, proc_root):
+    """Translate host paths to filesystem-relative paths, not process pathnames."""
+    mounts = _mounts(proc_root / "self")
+    mapped = []
+    for root in roots:
+        path = str(root)
+        # The observer must not open or stat a caller-supplied root, even as
+        # a root-owned helper. Use kernel mountinfo alone. GC separately proves
+        # the worktree's lexical path, ownership and filesystem before removal.
+        matches = [entry for entry in mounts if _inside(path, entry[2])]
+        if not matches:
+            raise ValueError("unmapped_gc_root")
+        entry = max(matches, key=lambda m: len(m[2]))
+        suffix = path[len(entry[2]):].lstrip("/")
+        mapped.append((entry[0], os.path.normpath(os.path.join(entry[1], suffix))))
+    return mapped
+
+
+def _foreign_mount_roots(proc, identity, host_ns, mapped):
+    """Fail closed for any bind mount that can expose a managed root under an alias.
+
+    For a different mount namespace, string paths from cwd/fd are not comparable
+    with paths in our namespace. A mounted subtree overlapping a GC root therefore
+    protects that root whether or not the process currently has an open file.
+    """
+    if identity[3] == 1:
+        threads = [proc]
+    else:
+        taskdir = proc / "task"
+        threads = [thread for thread in taskdir.iterdir() if thread.name.isdigit()]
+        if len(threads) != identity[3] or proc.name not in {thread.name for thread in threads}:
+            raise ValueError("incomplete_process_threads")
+    busy = set()
+    observed = {}
+    mounts_by_namespace = {}
+    mount_readers = {}
+    for thread in threads:
+        namespace = os.readlink(thread / "ns" / "mnt")
+        observed[thread.name] = namespace
+        if namespace == host_ns:
+            # A sibling thread has the host namespace. Its references are not
+            # covered by the leader's cwd/fd inspection.
+            busy.update(range(len(mapped)))
+            continue
+        if namespace not in mounts_by_namespace:
+            mounts_by_namespace[namespace] = _mounts(thread)
+            mount_readers[namespace] = thread
+        for index, (device, gc_root) in enumerate(mapped):
+            if any(mount_device == device
+                   and (_inside(mount_root, gc_root) or _inside(gc_root, mount_root))
+                   for mount_device, mount_root, _ in mounts_by_namespace[namespace]):
+                busy.add(index)
+    if identity[3] > 1:
+        current = {thread.name: os.readlink(thread / "ns" / "mnt")
+                   for thread in (proc / "task").iterdir() if thread.name.isdigit()}
+        if current != observed:
+            raise ValueError("process_threads_changed")
+    # A mount table can change without changing its namespace inode.
+    for namespace, thread in mount_readers.items():
+        if _mounts(thread) != mounts_by_namespace[namespace]:
+            raise ValueError("process_mounts_changed")
+    return busy
+
+
 def observe(roots, uid, proc_root=Path("/proc")):
     """Return only matching root indexes and bounded reasons, never process data."""
     busy, errors = set(), []
     unknown = False
     permission_only = True
+    permission_denied = False
 
     def error(pid, reason):
-        nonlocal unknown, permission_only
+        nonlocal unknown, permission_only, permission_denied
         unknown = True
         permission_only = permission_only and reason == "permission_denied"
+        permission_denied = permission_denied or reason == "permission_denied"
         if len(errors) < MAX_ERRORS:
             errors.append({"pid": int(pid), "reason": reason})
 
@@ -74,9 +177,14 @@ def observe(roots, uid, proc_root=Path("/proc")):
         if _read(proc_root / "1" / "comm", 4096).strip() not in {b"systemd", b"init", b"tini", b"dumb-init"}:
             error(1, "visibility_unknown")
         mount_namespace = os.readlink(proc_root / "self" / "ns" / "mnt")
+        pid_namespace = os.readlink(proc_root / "self" / "ns" / "pid")
         processes = list(proc_root.iterdir())
+        # Resolve host mount roots lazily: processes in our namespace need no
+        # mountinfo parsing and empty-root checks never authorize deletion.
+        host_roots = None
     except (OSError, ValueError):
         return {"uid": uid, "busy": [], "unknown": True, "permission_only": False,
+                "permission_denied": False,
                 "errors": [{"pid": 0, "reason": "visibility_unknown"}]}
     prefixes = [(str(root), str(root).rstrip("/") + "/") for root in roots]
     for proc in processes:
@@ -92,8 +200,26 @@ def observe(roots, uid, proc_root=Path("/proc")):
                 continue
             if before[2] in {b"Z", b"X"}:
                 error(proc.name, "inspection_failed")
-            if os.readlink(proc / "ns" / "mnt") != mount_namespace:
-                error(proc.name, "mount_namespace_mismatch")
+            process_namespace = os.readlink(proc / "ns" / "mnt")
+            if process_namespace != mount_namespace and roots:
+                if os.readlink(proc / "ns" / "pid") == pid_namespace:
+                    # Processes sharing the host PID namespace can access
+                    # host paths through procfs magic links; do not infer
+                    # disjointness solely from their mount table.
+                    busy.update(range(len(roots)))
+                else:
+                    if host_roots is None:
+                        host_roots = _host_mount_roots(roots, proc_root)
+                    busy.update(_foreign_mount_roots(proc, before, mount_namespace, host_roots))
+                after = _identity(proc)
+                if (before[:2] != after[:2] or before[3] != after[3]
+                        or os.readlink(proc / "ns" / "mnt") != process_namespace):
+                    error(proc.name, "process_changed")
+                elif after[2] in {b"Z", b"X"} and not _dead(after):
+                    error(proc.name, "inspection_failed")
+                # The foreign namespace has either been proven disjoint or
+                # marked busy. Its pathname strings must not be compared here.
+                continue
             cwd = os.readlink(proc / "cwd").removesuffix(" (deleted)")
             refs.extend((cwd, os.readlink(proc / "exe").removesuffix(" (deleted)")))
             for fd in (proc / "fd").iterdir():
@@ -138,7 +264,8 @@ def observe(roots, uid, proc_root=Path("/proc")):
                     if ref == exact or ref.startswith(prefix):
                         busy.add(index)
     return {"uid": uid, "busy": sorted(busy), "unknown": unknown,
-            "permission_only": permission_only, "errors": errors}
+            "permission_only": permission_only, "permission_denied": permission_denied,
+            "errors": errors}
 
 
 def _roots(values):
@@ -191,7 +318,10 @@ def _helper_snapshot(roots):
         if (not isinstance(reply, dict) or type(reply.get("version")) is not int or reply["version"] != VERSION
                 or reply.get("nonce") != request["nonce"] or reply.get("namespaces") != namespaces
                 or type(reply.get("uid")) is not int or reply["uid"] != os.getuid()
-                or type(reply.get("unknown")) is not bool or not isinstance(reply.get("busy"), list)
+                or type(reply.get("unknown")) is not bool or type(reply.get("permission_denied")) is not bool
+                or type(reply.get("permission_only")) is not bool
+                or (reply["permission_denied"] and not reply["unknown"])
+                or not isinstance(reply.get("busy"), list)
                 or len(reply["busy"]) > len(roots)
                 or any(type(index) is not int or not 0 <= index < len(roots) for index in reply["busy"])
                 or len(set(reply["busy"])) != len(reply["busy"])
@@ -210,16 +340,21 @@ def inspect_usage(roots):
     local = observe(roots, os.getuid())
     local["source"] = "local"
     if (not local["unknown"] or os.environ.get("CODEX_GUI_GC_PROCESS_HELPER") != "1"
-            or local.get("permission_only") is not True):
+            or local.get("permission_denied") is not True):
         return local
     try:
         remote = _helper_snapshot(roots)
     except (OSError, ValueError, subprocess.SubprocessError):
         local["errors"].append({"pid": 0, "reason": "helper_unavailable"})
         return local
-    # The helper re-enumerates all caller-owned processes. It can replace only
-    # permission-related uncertainty; keep every locally observed busy root.
+    # The helper re-enumerates all caller-owned processes. Preserve every root
+    # observed busy locally. A *nonpermission* local failure remains unknown
+    # even if the helper later returns a complete snapshot.
     remote["busy"] = sorted(set(local["busy"]) | set(remote["busy"]))
+    if not local.get("permission_only", False):
+        remote["unknown"] = True
+        remote["permission_only"] = False
+        remote["errors"] = (local["errors"] + remote["errors"])[:MAX_ERRORS]
     remote["source"] = "helper"
     return remote
 
@@ -270,7 +405,11 @@ def helper_main():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"] and os.geteuid() != 0:
-        status = inspect_usage([])
+        # Checking a real managed root exercises cross-namespace mounts too;
+        # an empty list cannot establish that GC targets are visible.
+        home = Path(os.environ.get("CODEX_GUI_HOME", "~/.local/share/codex-gui")).expanduser()
+        root = home / "worktrees"
+        status = inspect_usage(_roots([str(root.absolute())]))
         print(json.dumps(status, indent=2))
         sys.exit(1 if status["unknown"] else 0)
     sys.exit(helper_main())
