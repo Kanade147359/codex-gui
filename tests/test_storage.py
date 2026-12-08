@@ -404,6 +404,21 @@ def test_new_reference_after_scan_is_rechecked_before_temp_deletion(scratch):
     assert source.exists() and "referenced_by_worktree" in report["items"][0]["reasons"]
 
 
+def test_process_observer_lost_before_temp_deletion_preserves_scratch(scratch):
+    collector, _, payload, marker = scratch
+    probes = []
+
+    def probe(roots):
+        probes.append(1)
+        return set(), len(probes) > 1
+
+    collector.probe = probe
+    report = collector.collect(False, 5)
+    assert len(probes) == 2 and payload.is_dir() and marker.is_file()
+    assert report["released_bytes"] == 0
+    assert "process_inspection_unavailable" in report["items"][0]["reasons"]
+
+
 def test_reactivation_during_final_reference_inventory_protects_temp(scratch, monkeypatch):
     collector, db, payload, _ = scratch
     original = collector._worktree_refers_to

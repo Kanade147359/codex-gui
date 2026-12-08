@@ -18,6 +18,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .gc_processes import process_usage
+
 DAY = 86400
 TERMINAL = {"completed", "failed", "stopped", "blocked"}
 TASK_SNAPSHOT_SQL = """SELECT t.*, EXISTS (
@@ -183,65 +185,6 @@ def launch_guard(home, *, exclusive=False, filename="artifact-gc.lock"):
         if acquired:
             fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
-
-
-def process_usage(roots):
-    """Inspect same-user processes, including inherited open files and mapped executables.
-
-    Inspection failures fail closed. Stateless scans do not infer activity from directory mtimes.
-    """
-    busy = set()
-    # Codex commands can run in a private PID namespace. An apparently empty /proc is not proof of idleness.
-    try:
-        unknown = Path("/proc/1/comm").read_text().strip() not in {"systemd", "init", "tini", "dumb-init"}
-    except OSError:
-        unknown = True
-    uid = os.getuid()
-    prefixes = [(str(root), str(root) + "/", root) for root in roots]
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
-            continue
-        try:
-            if proc.stat().st_uid != uid:
-                continue
-            refs = []
-            cwd = None
-            for name in ("cwd", "exe"):
-                try:
-                    reference = os.readlink(proc / name).removesuffix(" (deleted)")
-                    refs.append(reference)
-                    if name == "cwd":
-                        cwd = reference
-                except FileNotFoundError:
-                    pass  # exited processes / kernel threads
-            for fd in (proc / "fd").iterdir():
-                try:
-                    refs.append(os.readlink(fd).removesuffix(" (deleted)"))
-                except FileNotFoundError:
-                    pass
-            for line in (proc / "maps").read_text().splitlines():
-                fields = line.split(None, 5)
-                if len(fields) == 6 and fields[5].startswith("/"):
-                    refs.append(fields[5].removesuffix(" (deleted)"))
-            env = (proc / "environ").read_bytes().split(b"\0")
-            for value in env:
-                if value.startswith((b"CARGO_TARGET_DIR=", b"CARGO_BUILD_TARGET_DIR=", b"CARGO_BUILD_BUILD_DIR=",
-                                     b"KBUILD_OUTPUT=", b"TMPDIR=", b"TMP=", b"TEMP=")):
-                    reference = os.fsdecode(value.split(b"=", 1)[1])
-                    if reference:
-                        if not os.path.isabs(reference) and cwd:
-                            reference = os.path.normpath(os.path.join(cwd, reference))
-                        refs.append(reference)
-            for ref in set(refs):
-                if ref.startswith("/"):
-                    for exact, prefix, root in prefixes:
-                        if ref == exact or ref.startswith(prefix):
-                            busy.add(root)
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except (OSError, ValueError):
-            unknown = True
-    return busy, unknown
 
 
 class Scanner:
@@ -598,6 +541,28 @@ class ArtifactGC:
                             if check:
                                 row.update(check)
                             row.update(candidate=False, reasons=(check or {}).get("reasons") or ["changed_before_delete"])
+                            continue
+                        # Git and file verification can take a long time. Obtain
+                        # a fresh observation after that work, while still gated.
+                        roots.update(Path(worktree["path"]) for worktree in check["worktrees"])
+                        busy, unknown = scanner.probe(roots)
+                        in_use = any(Path(worktree["path"]) in busy for worktree in check["worktrees"])
+                        if unknown or in_use:
+                            reasons = (["process_inspection_unavailable"] if unknown else [])
+                            if in_use:
+                                reasons.append("worktree_process_active")
+                            row.update(candidate=False, reasons=reasons)
+                            continue
+                        # Sending a continuation can queue an owner while the
+                        # helper is running, even though dispatch is gated.
+                        previous_owners = {task["id"]: task for task in scanner.tasks
+                                           if task["id"] in check["task_ids"]}
+                        current_owners = {task["id"]: task for task in self.db.gc_tasks()
+                                          if overlaps(row["path"], task["worktree"])}
+                        latest_config = self.settings()
+                        if (current_owners != previous_owners or not latest_config["auto_delete"]
+                                or latest_config["retention_days"] != scanner.retention_days):
+                            row.update(candidate=False, reasons=["changed_before_delete"])
                             continue
                         try:
                             remove_verified(Path(row["path"]), scanner.root, row["identity"])

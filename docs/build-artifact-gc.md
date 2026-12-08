@@ -36,6 +36,10 @@ restarted for this read-only analysis.
 
 Hardened same-user processes can also deny `/proc` inspection on the host. Such
 failures exclude collection rather than treating an inaccessible process as idle.
+An [optional root-owned process observer](gc-process-helper.md) can resolve those
+permission failures while the GUI and deletion remain unprivileged. It requires
+explicit administrator installation and a separate launch opt-in; other GC
+protections remain in effect.
 
 ## What can be collected
 

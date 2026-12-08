@@ -113,6 +113,7 @@ does not reclaim outputs created before this change.
 | `CODEX_GUI_BUILD_CACHE_MAX_GIB` | `20` | Configured limit for **each** of sccache and ccache; integer 1–1024. |
 | `CODEX_GUI_MIN_FREE_GIB` | `10` | Free-space floor before admitting tasks; finite 0–1024. |
 | `CODEX_GUI_TASK_RESERVE_GIB` | `2` | Estimated extra free space reserved for each active/new task; finite 0–1024. |
+| `CODEX_GUI_GC_PROCESS_HELPER` | `0` | Opt in to the separately installed, read-only process observer when same-user `/proc` inspection is denied. See [setup and removal](gc-process-helper.md). |
 
 To disable the byte admission budget, set both free-space values to zero. Disk
 inspection and inode checks still apply. Change configuration in the GUI's launch

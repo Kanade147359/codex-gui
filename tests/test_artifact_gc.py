@@ -446,6 +446,89 @@ def test_process_revalidation_prevents_deletion(environment, monkeypatch):
     assert 'worktree_process_active' in report['items'][0]['reasons']
 
 
+def test_process_observer_lost_before_deletion_preserves_artifact(environment, monkeypatch):
+    settings, db, root, now, _ = environment
+    path = cache(root, now)
+    probes = []
+
+    def probe(roots):
+        probes.append(1)
+        return set(), len(probes) > 1
+
+    monkeypatch.setattr(gc, 'process_usage', probe)
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(5, True)
+    report = service.run(False)
+    assert len(probes) >= 2 and path.is_dir()
+    assert report['released_bytes'] == 0
+    assert 'process_inspection_unavailable' in report['items'][0]['reasons']
+
+
+@pytest.mark.parametrize("fail_on", [2, 3])
+def test_helper_timeout_on_deletion_recheck_keeps_artifact(environment, monkeypatch, fail_on):
+    from app import gc_processes
+
+    settings, db, root, now, _ = environment
+    path = cache(root, now)
+    monkeypatch.setenv('CODEX_GUI_GC_PROCESS_HELPER', '1')
+    monkeypatch.setattr(gc, 'process_usage', gc_processes.process_usage)
+    monkeypatch.setattr(gc_processes, 'observe', lambda roots, uid: {
+        'uid': uid, 'busy': [], 'unknown': True, 'permission_only': True,
+        'errors': [{'pid': 42, 'reason': 'permission_denied'}],
+    })
+    monkeypatch.setattr(gc_processes, '_trusted_helper', lambda: True)
+    monkeypatch.setattr(gc_processes, '_namespaces', lambda: {'pid': 'pid:[1]', 'mnt': 'mnt:[2]', 'user': 'user:[3]'})
+    original = subprocess.run
+    requests = []
+
+    def run(command, *args, **kwargs):
+        if command[0] != '/usr/bin/sudo':
+            return original(command, *args, **kwargs)
+        request = json.loads(kwargs['input'])
+        requests.append(request)
+        if len(requests) >= fail_on:
+            raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+        reply = {key: request[key] for key in ('version', 'nonce', 'namespaces')}
+        reply.update(uid=os.getuid(), busy=[], unknown=False, errors=[])
+        return subprocess.CompletedProcess(command, 0, json.dumps(reply).encode(), b'')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(5, True)
+    report = service.run(False)
+    assert len(requests) == fail_on and len({request['nonce'] for request in requests}) == fail_on
+    assert path.is_dir() and report['released_bytes'] == 0
+    assert 'process_inspection_unavailable' in report['items'][0]['reasons']
+
+
+@pytest.mark.parametrize("change", ["queued", "scheduled", "retention", "disabled"])
+def test_owner_and_policy_changes_during_final_probe_prevent_deletion(environment, monkeypatch, change):
+    settings, db, root, now, _ = environment
+    path = cache(root, now)
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(5, True)
+    probes = []
+
+    def probe(roots):
+        probes.append(1)
+        if len(probes) == 3:
+            if change == "queued":
+                db.set_status('owner', 'queued')
+            elif change == "scheduled":
+                db.create_scheduled('owner', 'next turn', 'default')
+            elif change == "retention":
+                service.configure(6, True)
+            else:
+                service.configure(5, False)
+        return set(), False
+
+    monkeypatch.setattr(gc, 'process_usage', probe)
+    report = service.run(False)
+    assert len(probes) == 3 and path.is_dir()
+    assert report['released_bytes'] == 0 and report['candidate_count'] == 0
+    assert report['items'][0]['reasons'] == ['changed_before_delete']
+
+
 def test_queued_during_scan_prevents_deletion(environment, monkeypatch):
     settings, db, root, now, _ = environment
     path = cache(root, now)

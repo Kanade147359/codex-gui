@@ -1,0 +1,121 @@
+# Optional process observer for GC
+
+Some processes deny inspection of `/proc/<pid>/cwd`, open files, memory mappings
+or environment even to the same user. GC keeps its candidates when it cannot
+establish whether they are in use. A process name such as `ssh-agent` is not an
+exception to that protection.
+
+The optional helper lets the normal user GUI obtain a fresh, read-only process
+observation with elevated permissions. It does not run the GUI, access the task
+database, inspect repository contents, change task state, or delete anything.
+It does not change ptrace policy or process protections.
+
+## Permission boundary
+
+- The reviewed `app/gc_processes.py` is copied unchanged to the fixed path
+  `/usr/local/libexec/codex-gui/proc_observer.py`, owned by root with mode `0644`.
+  The file and every parent must be free of symlinks and group/other write access.
+- The only authorized command is
+  `/usr/bin/python3 -I -S /usr/local/libexec/codex-gui/proc_observer.py`.
+  Its sudoers rule specifies the entire argument list with `NOPASSWD: NOSETENV:`.
+  There is no permission to run generic Python, a checkout module, a shell, or
+  additional arguments as root. The isolated system interpreter loads no GUI
+  package, virtual environment or user site customization.
+- The caller UID comes from `SUDO_UID`, not from the request. The observer checks
+  process identity and namespaces, reads bounded `/proc` data, and returns
+  matching root indexes and bounded diagnostics. Environment values, file
+  contents and process paths are not returned.
+- The normal process scan runs first. The helper can supplement permission
+  failures; unrelated uncertainty remains protected. A missing permission,
+  timeout, invalid response or incomplete observation keeps candidates.
+- GC makes another observation immediately before removal, under its existing
+  launch gate. It does not reuse an earlier privileged snapshot as deletion
+  authorization. Ownership, Git, task, retention and explicit-artifact checks
+  still apply. The actual removal runs as the ordinary GUI user.
+
+## Install from a reviewed checkout
+
+Use the same reviewed PR/revision that you will run. Read `app/gc_processes.py`
+and `tools/install-gc-process-helper.sh` first. The installer is an explicit
+administrator setup step; GUI startup never installs privileges automatically.
+
+Run the following **as your normal GUI user**, without putting `sudo` before
+the script. It needs the system `/usr/bin/python3`, `sudo`, `install` and
+`/usr/sbin/visudo`.
+
+```bash
+bash tools/install-gc-process-helper.sh --check
+bash tools/install-gc-process-helper.sh
+```
+
+Preflight checks source syntax and ownership, trusted destination paths and the
+exact sudoers rule. Staging uses a private directory in `/var/tmp`, so a full
+`/tmp` does not prevent installation. The installer prints the source SHA-256,
+uses `sudo install` to make the root-owned copies and validates sudoers before
+and after installation. It refuses root invocation and unsafe existing paths.
+It does not enable GC or edit the database, task worktrees, shell configuration
+or service configuration.
+
+The permission file is `/etc/sudoers.d/codex-gui-proc-observer-<your-uid>`. A
+numeric `#UID` entry binds the permission to the installing user. The system's
+sudo configuration must include `/etc/sudoers.d`, as standard Ubuntu installs do.
+Re-run the installer after reviewing a helper update; a Git update alone does
+not replace the root-owned installed copy.
+
+## Check, then opt in
+
+This check reads process metadata only. It does not open the production DB or
+scan production worktrees:
+
+```bash
+CODEX_GUI_GC_PROCESS_HELPER=1 /usr/bin/python3 -I -S app/gc_processes.py --check
+```
+
+`"source": "helper"` with `"unknown": false` confirms that the privileged
+fallback completed. `"source": "local"` with `"unknown": false` means the normal
+scan was already sufficient. An `unknown` result exits with status 1 and keeps
+GC protected; the helper does not turn other exclusions into candidates.
+
+Stop the existing GUI normally, wait for it to exit, and launch the same
+checkout as the ordinary user with the opt-in flag:
+
+```bash
+CODEX_GUI_GC_PROCESS_HELPER=1 ./run.sh
+```
+
+Keep the existing `CODEX_GUI_HOME` and other launch settings. Use **Storage → Dry
+Run** to inspect the result. This flag does not change the saved GC deletion
+setting: an existing enabled setting is still enabled. Do not start another GUI
+against the same database just to test the helper.
+
+Different mount namespaces or otherwise inaccessible process state may still
+prevent collection. A successful helper check resolves process visibility only;
+source references, recent use and other GC exclusions remain in effect.
+
+## Disable or remove
+
+To disable use, stop the GUI normally and relaunch it without the flag (or with
+`CODEX_GUI_GC_PROCESS_HELPER=0`). Remove a persistent export from the GUI's launch
+configuration if you added one. The normal conservative process scan remains.
+
+To revoke this user's narrowly scoped permission:
+
+```bash
+sudo rm -- "/etc/sudoers.d/codex-gui-proc-observer-$(id -u)"
+sudo visudo -c
+```
+
+If no other user has installed a rule for this observer, remove the installed
+file and its now-empty dedicated directory:
+
+```bash
+sudo rm -- /usr/local/libexec/codex-gui/proc_observer.py
+sudo rmdir -- /usr/local/libexec/codex-gui
+```
+
+Do not remove `/etc/sudoers.d` or `/usr/local/libexec`. Revocation changes no task
+data and needs no database restore. With the flag still set but the helper
+unavailable, GC falls back to keeping candidates that cannot be inspected.
+
+See [build artifact GC](build-artifact-gc.md) for all collection conditions and
+[build storage](build-storage.md) for the capacity policy.
