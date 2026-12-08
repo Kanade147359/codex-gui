@@ -60,15 +60,24 @@ def _namespaces(proc_root=Path("/proc")):
 
 
 def _mount_path(raw):
-    """Decode the four octal escapes in Linux mountinfo without trusting paths."""
+    """Decode kernel mountinfo path fields into comparable, canonical Linux paths.
+
+    Kernel mountinfo is authoritative mount metadata, not a user-supplied path
+    to open. Reject invalid escapes and traversal, but tolerate repeated or
+    trailing separators found in some WSL/DrvFs mount records. Every mount
+    remains in the inventory after normalization, so a bind mount cannot
+    disappear from the safety check.
+    """
     if re.search(rb"\\(?![0-7]{3})", raw):
         raise ValueError("invalid_mountinfo_escape")
     decoded = re.sub(rb"\\([0-7]{3})",
                      lambda match: bytes((int(match[1], 8),)), raw)
     path = os.fsdecode(decoded)
-    if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
+    if not path.startswith("/") or "\x00" in path or ".." in path.split("/"):
         raise ValueError("invalid_mountinfo_path")
-    return path
+    # POSIX normpath deliberately retains precisely two leading slashes;
+    # Linux treats them identically to one. Normalize before overlap tests.
+    return os.path.normpath("/" + path.lstrip("/"))
 
 
 def _mounts(proc):

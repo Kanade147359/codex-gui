@@ -102,6 +102,9 @@ against the same database just to test the helper.
 
 Different mount namespaces with an overlapping bind mount are marked busy, and
 inaccessible or changing namespace information still prevents collection.
+Mountinfo path fields are decoded and normalized before comparison, including
+repeated/trailing slashes on WSL; invalid escapes and traversal still fail
+closed. A malformed unrelated mountinfo entry is not silently discarded.
 The `--check` result lists bounded failure stages, such as
 `foreign_mountinfo_invalid_mountinfo` or
 `host_mountinfo_oserror_13`, without exposing paths or process contents.
