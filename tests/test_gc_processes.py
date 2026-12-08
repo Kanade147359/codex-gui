@@ -184,14 +184,14 @@ def test_dead_leader_with_readable_links_still_has_unknown_sibling_activity(proc
     ("//mnt/wsl//Ubuntu/", "/mnt/wsl/Ubuntu"),
     ("/mnt/wsl/./Ubuntu/", "/mnt/wsl/Ubuntu"),
     ("/", "/"),
-    ("/mnt/space\\\\040dir/", "/mnt/space dir"),
+    ("/mnt/space\\040dir/", "/mnt/space dir"),
 ])
 def test_mountinfo_kernel_paths_are_normalized(input_path, expected):
     assert processes._mount_path(input_path.encode()) == expected
 
 
 @pytest.mark.parametrize("input_path", [
-    "relative/path", "/mnt/../tmp", "/mnt/../../etc", "/path\\\\123junk",
+    "relative/path", "/mnt/../tmp", "/mnt/../../etc", "/path\\not-octal",
 ])
 def test_mountinfo_invalid_paths_still_fail_closed(input_path):
     with pytest.raises(ValueError):
@@ -205,9 +205,9 @@ def test_host_mountinfo_unrelated_noncanonical_path_does_not_block_scan(proc_tre
     (process / "ns" / "mnt").symlink_to("mnt:[101]")
     device = (proc / "self" / "mountinfo").read_text().split()[2]
     with (proc / "self" / "mountinfo").open("a") as source:
-        source.write("6 1 0:77 / /mnt/wsl//special/ rw - tmpfs none rw\\n")
+        source.write("6 1 0:77 / /mnt/wsl//special/ rw - tmpfs none rw\n")
     (process / "mountinfo").write_text(
-        f"3 1 {device} /unrelated// /data rw - ext4 /dev/test rw\\n"
+        f"3 1 {device} /unrelated// /data rw - ext4 /dev/test rw\n"
     )
     report = processes.observe([root], uid, proc_root=proc)
     assert report["unknown"] is False and report["busy"] == []
@@ -220,7 +220,7 @@ def test_noncanonical_foreign_bind_mount_still_protects_managed_root(proc_tree):
     (process / "ns" / "mnt").symlink_to("mnt:[101]")
     device = (proc / "self" / "mountinfo").read_text().split()[2]
     (process / "mountinfo").write_text(
-        f"3 1 {device} //worktree/// /data/ rw - ext4 /dev/test rw\\n"
+        f"3 1 {device} //worktree/// /data/ rw - ext4 /dev/test rw\n"
     )
     report = processes.observe([root], uid, proc_root=proc)
     assert report["unknown"] is False and report["busy"] == [0]
