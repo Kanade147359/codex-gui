@@ -158,6 +158,27 @@ def _foreign_mount_roots(proc, identity, host_ns, mapped):
     return busy
 
 
+
+# These are internal observation failure categories, never file or process data.
+# Even the root helper reports only the stage and a bounded code to callers.
+SAFE_FAILURE_CODES = {
+    "process_file_too_large", "invalid_process_identity",
+    "invalid_mountinfo_escape", "invalid_mountinfo_path",
+    "missing_mountinfo", "invalid_mountinfo", "invalid_mountinfo_device",
+    "unmapped_gc_root", "incomplete_process_threads",
+    "process_threads_changed", "process_mounts_changed",
+}
+
+
+def _observation_failure(stage, exception):
+    if isinstance(exception, ValueError):
+        code = str(exception)
+        return f"{stage}_{code}" if code in SAFE_FAILURE_CODES else f"{stage}_invalid"
+    if isinstance(exception, OSError):
+        # errno is numeric; path and exception messages are never returned.
+        return f"{stage}_oserror_{exception.errno if exception.errno is not None else 'unknown'}"
+    return f"{stage}_invalid"
+
 def observe(roots, uid, proc_root=Path("/proc")):
     """Return only matching root indexes and bounded reasons, never process data."""
     busy, errors = set(), []
@@ -192,6 +213,7 @@ def observe(roots, uid, proc_root=Path("/proc")):
             continue
         refs = []
         before = None
+        stage = "identity"
         try:
             before = _identity(proc)
             # Non-dumpable processes can have root-owned /proc directories even
@@ -199,7 +221,8 @@ def observe(roots, uid, proc_root=Path("/proc")):
             if uid not in before[1] or _dead(before):
                 continue
             if before[2] in {b"Z", b"X"}:
-                error(proc.name, "inspection_failed")
+                error(proc.name, "leader_exited_with_live_threads")
+            stage = "mount_namespace"
             process_namespace = os.readlink(proc / "ns" / "mnt")
             if process_namespace != mount_namespace and roots:
                 if os.readlink(proc / "ns" / "pid") == pid_namespace:
@@ -209,38 +232,46 @@ def observe(roots, uid, proc_root=Path("/proc")):
                     busy.update(range(len(roots)))
                 else:
                     if host_roots is None:
+                        stage = "host_mountinfo"
                         host_roots = _host_mount_roots(roots, proc_root)
+                    stage = "foreign_mountinfo"
                     busy.update(_foreign_mount_roots(proc, before, mount_namespace, host_roots))
+                stage = "identity_recheck"
                 after = _identity(proc)
                 if (before[:2] != after[:2] or before[3] != after[3]
                         or os.readlink(proc / "ns" / "mnt") != process_namespace):
                     error(proc.name, "process_changed")
                 elif after[2] in {b"Z", b"X"} and not _dead(after):
-                    error(proc.name, "inspection_failed")
+                    error(proc.name, "leader_exited_with_live_threads")
                 # The foreign namespace has either been proven disjoint or
                 # marked busy. Its pathname strings must not be compared here.
                 continue
+            stage = "cwd_exe"
             cwd = os.readlink(proc / "cwd").removesuffix(" (deleted)")
             refs.extend((cwd, os.readlink(proc / "exe").removesuffix(" (deleted)")))
+            stage = "file_descriptors"
             for fd in (proc / "fd").iterdir():
                 try:
                     refs.append(os.readlink(fd).removesuffix(" (deleted)"))
                 except FileNotFoundError:
                     pass  # A descriptor closed between enumeration and readlink.
+            stage = "memory_maps"
             for line in _read(proc / "maps").splitlines():
                 fields = line.split(None, 5)
                 if len(fields) == 6 and fields[5].startswith(b"/"):
                     refs.append(os.fsdecode(fields[5]).removesuffix(" (deleted)"))
+            stage = "environment"
             for value in _read(proc / "environ").split(b"\0"):
                 if value.startswith(ENV_PATHS):
                     reference = os.fsdecode(value.split(b"=", 1)[1])
                     if reference:
                         refs.append(os.path.normpath(os.path.join(cwd, reference)))
+            stage = "identity_recheck"
             after = _identity(proc)
             if before[:2] != after[:2]:
                 error(proc.name, "process_changed")
             elif after[2] in {b"Z", b"X"} and not _dead(after):
-                error(proc.name, "inspection_failed")
+                error(proc.name, "leader_exited_with_live_threads")
         except (FileNotFoundError, ProcessLookupError):
             # Missing cwd/exe/maps on a *live* process is not proof of exit.
             try:
@@ -248,16 +279,16 @@ def observe(roots, uid, proc_root=Path("/proc")):
                 if before is not None and before[:2] != after[:2]:
                     error(proc.name, "process_changed")
                 elif uid in after[1] and not _dead(after):
-                    error(proc.name, "inspection_failed")
+                    error(proc.name, stage + "_missing_live_process_entry")
             except (FileNotFoundError, ProcessLookupError):
                 if proc.exists():
-                    error(proc.name, "inspection_failed")
+                    error(proc.name, stage + "_missing_live_process_entry")
             except (OSError, ValueError, KeyError):
-                error(proc.name, "inspection_failed")
+                error(proc.name, "identity_recheck_failed")
         except PermissionError:
             error(proc.name, "permission_denied")
-        except (OSError, ValueError, KeyError):
-            error(proc.name, "inspection_failed")
+        except (OSError, ValueError, KeyError) as exception:
+            error(proc.name, _observation_failure(stage, exception))
         for ref in set(refs):
             if ref.startswith("/"):
                 for index, (exact, prefix) in enumerate(prefixes):

@@ -344,6 +344,39 @@ def test_observation_deadline_is_not_swallowed_by_per_process_error_handling(pro
         processes.observe([root], uid, proc_root=proc)
 
 
+
+def test_foreign_mountinfo_exposes_sanitized_failure_category(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[foreign]")
+    (process / "mountinfo").write_text("malformed mount table\\n")
+    result = processes.observe([root], uid, proc_root=proc)
+    assert result["unknown"] is True
+    assert result["errors"] == [{"pid": 42, "reason": "foreign_mountinfo_invalid_mountinfo"}]
+
+
+def test_missing_host_mountinfo_has_distinct_failure_category(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[foreign]")
+    (proc / "self" / "mountinfo").write_text("malformed host mount table\\n")
+    result = processes.observe([root], uid, proc_root=proc)
+    assert result["unknown"] is True
+    assert result["errors"] == [{"pid": 42, "reason": "host_mountinfo_invalid_mountinfo"}]
+
+
+def test_failure_reason_does_not_emit_exception_paths_or_contents():
+    class UnsafeError(ValueError):
+        pass
+
+    result = processes._observation_failure(
+        "foreign_mountinfo", UnsafeError("/private/credentials/secret"))
+    assert result == "foreign_mountinfo_invalid"
+    assert "private" not in result
+
+
 def test_truncated_diagnostics_cannot_hide_nonpermission_uncertainty(proc_tree, monkeypatch):
     proc, uid, root, add = proc_tree
     add(pid=42)

@@ -101,9 +101,15 @@ setting: an existing enabled setting is still enabled. Do not start another GUI
 against the same database just to test the helper.
 
 Different mount namespaces with an overlapping bind mount are marked busy, and
-inaccessible or changing namespace information still prevents collection. A
-successful helper check resolves process visibility only; source references,
-recent use and other GC exclusions remain in effect.
+inaccessible or changing namespace information still prevents collection.
+The `--check` result lists bounded failure stages, such as
+`foreign_mountinfo_invalid_mountinfo` or
+`host_mountinfo_oserror_13`, without exposing paths or process contents.
+`busy: [0]` refers to the single broad worktree root used for the check; it
+does not mean that every individual GC candidate is busy. The Storage Dry Run
+performs candidate-specific checks. A successful helper check resolves process
+visibility only; source references, recent use and other GC exclusions remain
+in effect.
 
 ## Disable or remove
 
