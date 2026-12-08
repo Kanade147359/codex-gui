@@ -3,7 +3,21 @@
 {% block page %}storage{% endblock %}
 {% block content %}
 <section>
-  <h1>Build artifact GC</h1>
+  <h1>Storage</h1>
+  <h2>空き容量とタスク起動</h2>
+  <p id="storage-admission" role="status" aria-live="polite">空き容量を確認しています。</p>
+  <p class="muted">空き容量が不足したタスクはキューで待機し、回復後に同じ作業を再開します。予約容量は起動判断の目安で、ディスクの使用量を強制制限するものではありません。</p>
+  <div style="overflow-x:auto">
+    <table><thead><tr><th>保存先</th><th>空き容量</th><th>起動に必要な空き</th><th>状態</th></tr></thead><tbody id="storage-volumes"></tbody></table>
+  </div>
+  <p id="storage-system-tmp" class="muted"></p>
+  <h2>共有コンパイラキャッシュ</h2>
+  <p id="storage-cache-summary"></p>
+  <div id="storage-cache-tools"></div>
+  <p class="muted">ビルド出力はworktreeごとに分離します。共有キャッシュとは別に、下のGC設定で不要な生成物と管理された一時ファイルを回収できます。</p>
+</section>
+<section>
+  <h2>Build artifact GC</h2>
   <p>終了したタスクの再生成可能なビルドキャッシュを毎日調査します。初期設定は5日保持・Dry Runです。</p>
   <p class="muted">利用日時が不明、Needs Review、稼働中、共有、symlink、Git管理対象、明示的な成果物は除外します。
     残したいキャッシュには <code>.codex-gui-keep</code> を配置できます。</p>

@@ -47,6 +47,12 @@ failures exclude collection rather than treating an inaccessible process as idle
 - `build/` requires a local `CMakeCache.txt` proving both the source directory and
   build directory, plus `CMakeFiles/`. Unknown build systems are reported and
   excluded. Nested source project manifests disqualify the enclosing build.
+- Kbuild output requires its generated Makefile to identify that output and Linux
+  source in the same managed Git worktree, plus `.config`, `include/config/auto.conf`
+  and `include/generated/autoconf.h`. Only lower directories containing `.o`,
+  `built-in.a` or `lib.a` and matching command records qualify. Configuration,
+  headers, images, modules, keys, unknown files and root-level `vmlinux.o` stay.
+  Evidence is read with `O_NOATIME`; failure to do so excludes the candidate.
 - Git must recognize each enclosing worktree. Caches must be ignored by Git,
   contain no tracked or nonignored untracked files, and contain no Git metadata,
   logs or databases. Dirty source files elsewhere in a worktree are preserved;
@@ -78,7 +84,8 @@ means the displayed bytes are a lower bound.
 ## Coordination and persistence
 
 Deletion holds an exclusive `flock` gate shared with the existing `_dispatch`
-claim/launch path. Dispatch takes a nonblocking shared lock; tasks queued during
+claim/launch path. Dispatch also takes a short nonblocking exclusive lock so
+capacity admission and task claims are serialized across processes; tasks queued during
 collection stay queued until the scheduler can dispatch them. Already claimed
 jobs have protected active/queued DB states before the lock is released. A separate
 collection gate prevents duplicate manual/daily runs without blocking dispatch
@@ -90,7 +97,8 @@ processes (cwd, executable, open FDs, mappings and Cargo target environment), sh
 references, Git state, cache identity and file times. Unknown state fails closed.
 Removal is anchored with directory descriptors, `O_NOFOLLOW`, inode identity and
 Python's symlink-resistant `rmtree`; Python 3.10 uses a Linux `/proc/self/fd`
-parent anchor. No Git worktree or branch operation is performed.
+parent anchor. No Git worktree or branch operation is performed. GUI-owned task
+temporary directories use the same gate and audit run; see [build storage](build-storage.md).
 
 Settings reuse `app_settings` (`artifact_gc.retention_days`,
 `artifact_gc.auto_delete`). The idempotently created `artifact_gc_runs` table

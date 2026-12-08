@@ -19,6 +19,12 @@ def test_storage_dry_run_settings_and_history(gui_url):
         try:
             page.goto(url + '/storage')
             page.wait_for_function("!document.getElementById('gc-dry-run').disabled")
+            page.wait_for_selector('#storage-volumes tr')
+            assert page.locator('#storage-volumes tr').count() >= 3
+            assert 'タスク' in page.locator('#storage-admission').inner_text()
+            assert 'sccache' in page.locator('#storage-cache-tools').inner_text()
+            assert 'ccache' in page.locator('#storage-cache-tools').inner_text()
+            assert 'tmp/tasks' in page.locator('#storage-volumes').inner_text()
             assert page.locator('#gc-days').input_value() == '5'
             assert not page.locator('#gc-delete').is_checked()
             assert page.locator('#gc-run').is_disabled()

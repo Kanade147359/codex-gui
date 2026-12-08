@@ -771,6 +771,11 @@ async def artifact_gc_state(request: Request):
             "running": m._gc_job is not None and not m._gc_job.done()}
 
 
+@router.get("/api/storage")
+async def storage_state(request: Request):
+    return await run_in_threadpool(manager(request).storage_status)
+
+
 @router.put("/api/artifact-gc/settings")
 async def artifact_gc_settings(request: Request, body: ArtifactGCSettings):
     return manager(request).artifact_gc.configure(body.retention_days, body.auto_delete)

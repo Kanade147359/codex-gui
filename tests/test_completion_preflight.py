@@ -11,7 +11,7 @@ from app import completion
 from app.database import Database, SCHEMA
 from app.main import create_app
 from app.task_manager import TaskManager
-from conftest import FakeRunner
+from conftest import FakeRunner, mock_bwrap_lookup
 from test_completion import calls, done
 
 
@@ -101,7 +101,7 @@ def test_bwrap_capability_uses_safe_lookup(monkeypatch, path, available):
 
 
 def test_bwrap_missing_never_launches_validation_or_unsandboxed_fallback(tmp_path, monkeypatch):
-    monkeypatch.setattr(completion.shutil, "which", lambda _: None)
+    mock_bwrap_lookup(monkeypatch, None)
     async def forbidden(*args, **kwargs):
         pytest.fail("no subprocess may be launched when the validation sandbox is missing")
     monkeypatch.setattr(completion.asyncio, "create_subprocess_exec", forbidden)
@@ -110,7 +110,7 @@ def test_bwrap_missing_never_launches_validation_or_unsandboxed_fallback(tmp_pat
 
 
 def test_bwrap_disappearing_after_preflight_requires_review_without_fallback(tmp_path, monkeypatch):
-    monkeypatch.setattr(completion.shutil, "which", lambda _: "/missing/bwrap")
+    mock_bwrap_lookup(monkeypatch, "/missing/bwrap")
     attempts = []
     async def vanished(*argv, **kwargs):
         attempts.append(argv)
@@ -124,7 +124,7 @@ def test_bwrap_disappearing_after_preflight_requires_review_without_fallback(tmp
 @pytest.mark.parametrize("backend", ["exec", "app-server"])
 def test_missing_bwrap_requires_review_without_retry_or_releasing_dependents(
         backend, git_repo, make_manager, fake_codex_state, tmp_path, monkeypatch):
-    monkeypatch.setattr(completion.shutil, "which", lambda _: None)
+    mock_bwrap_lookup(monkeypatch, None)
     marker = tmp_path / "unsafe-validation-ran"
     m = make_manager(backend=backend, retry_backoff_seconds=(0.01,))
     async def scenario():
@@ -161,7 +161,7 @@ def test_without_validation_commands_bwrap_missing_does_not_change_decision(
         rules, outcome, git_repo, make_manager, monkeypatch):
     def forbidden_lookup(_):
         pytest.fail("deterministic-only contracts do not require bwrap preflight")
-    monkeypatch.setattr(completion.shutil, "which", forbidden_lookup)
+    mock_bwrap_lookup(monkeypatch, forbidden_lookup)
     m = make_manager()
     async def scenario():
         try:
@@ -175,7 +175,7 @@ def test_without_validation_commands_bwrap_missing_does_not_change_decision(
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires the real read-only bwrap sandbox")
 def test_bwrap_restored_rerun_checks_without_reexecuting_codex(git_repo, make_manager, fake_codex_state, monkeypatch):
     installed_bwrap = shutil.which("bwrap")
-    monkeypatch.setattr(completion.shutil, "which", lambda _: None)
+    mock_bwrap_lookup(monkeypatch, None)
     m = make_manager()
     async def scenario():
         try:
@@ -184,7 +184,7 @@ def test_bwrap_restored_rerun_checks_without_reexecuting_codex(git_repo, make_ma
             child = await m.create_task(repository=str(git_repo), prompt="ok", depends_on=[parent["id"]])
             first = await done(m, parent)
             assert first["task_outcome"] == "needs_review" and m.get(child["id"])["status"] == "waiting_dependencies"
-            monkeypatch.setattr(completion.shutil, "which", lambda _: installed_bwrap)
+            mock_bwrap_lookup(monkeypatch, installed_bwrap)
             result = await m.rerun_completion(parent["id"])
             assert result["task_outcome"] == "success", result["completion_checks"]
             assert result["codex_thread_id"] == first["codex_thread_id"]
@@ -197,11 +197,11 @@ def test_bwrap_restored_rerun_checks_without_reexecuting_codex(git_repo, make_ma
 
 
 def test_startup_and_options_report_current_bwrap_capability(settings, monkeypatch):
-    monkeypatch.setattr(completion.shutil, "which", lambda _: None)
+    mock_bwrap_lookup(monkeypatch, None)
     app = create_app(settings, FakeRunner())
     assert app.state.completion_validation["bwrap_available"] is False
     with TestClient(app) as client:
         info = client.get("/api/options").json()["completion_validation"]
         assert not info["bwrap_available"] and "manual review" in info["message"]
-        monkeypatch.setattr(completion.shutil, "which", lambda _: "/usr/bin/bwrap")
+        mock_bwrap_lookup(monkeypatch, "/usr/bin/bwrap")
         assert client.get("/api/options").json()["completion_validation"]["bwrap_available"] is True

@@ -1,0 +1,136 @@
+# Build storage and capacity admission
+
+Open **Storage** (`/storage`) for current free space, task admission budgets,
+compiler-cache availability and the existing build-artifact GC controls.
+`GET /api/storage` returns the same read-only snapshot. Capacity checks do not
+walk worktrees recursively or add work to the task-list polling endpoint.
+
+## Task execution
+
+Both ordinary Codex execution backends (`exec` and `app-server`) receive the same
+task-local shell configuration on a new thread and on resume. SSH inheritance,
+subscription-only authentication and the existing sandbox remain in force.
+Read-only tasks do not receive additional writable directories or compiler
+wrappers. The separate Autopilot reviewer/provider sandboxes are unchanged.
+
+- `target` and Kbuild output directories stay in their worktrees. Nested
+  worktrees therefore retain separate compiler outputs. The GUI does **not**
+  assign every task one shared `CARGO_TARGET_DIR`.
+- Workspace-write tasks get `TMPDIR`, `TMP` and `TEMP` under
+  `CODEX_GUI_HOME/tmp/tasks/<task-id>`. The GUI stores an owner/inode record outside
+  that writable directory. Unknown existing directories are never adopted.
+  Compiler-cache OFF still uses the managed temporary directory.
+- Schema/image capability probes use `CODEX_GUI_HOME/tmp/probes`.
+- A missing compiler-cache executable causes ordinary compilation, with the
+  reason shown in Storage. The GUI does not install tools or rewrite a project.
+
+### Rust
+
+When installed, **sccache 0.20.0 or newer** can use a shared local cache under
+`build-cache/sccache`. Managed operation uses client-side compilation and an
+isolated Unix socket, so compilation remains in the calling task's sandbox.
+Older/unknown/prerelease versions, an overlong socket path, or explicit wrapper,
+sccache or incremental-build settings cause managed sccache to be skipped.
+Existing Cargo wrapper settings are respected, including inline TOML tables.
+
+When no explicit incremental setting exists and compiler-cache management is ON,
+the GUI sets `CARGO_INCREMENTAL=0` to avoid accumulating per-worktree incremental
+state. This trades local incremental rebuild speed for reduced retained output.
+
+The shared cache has a configured size limit. An already running managed sccache
+daemon retains its startup limit until it exits; the GUI does not stop another
+task's cache server to apply a new limit.
+
+### C/C++ and Kbuild
+
+When installed, ccache shares `build-cache/ccache` with a configured size limit.
+The GUI prepends compiler-name shims to the task's PATH, including discovered
+versioned and cross-compiler names. This also works with Kbuild's normal compiler
+commands. Compiler arguments and the selected compiler are preserved.
+
+Absolute compiler paths, explicit compound compiler commands, and custom ccache
+settings are respected. Those commands may bypass the managed cache. Cache hits
+also depend on compiler options and embedded paths; the GUI does not weaken
+cache correctness or silently rewrite debug information to increase hits.
+
+## Capacity policy
+
+Before creating an immediate worktree or claiming a queued task, the GUI checks
+the data, worktree, managed temporary and compiler-cache filesystems. Unreadable
+capacity information and inode exhaustion prevent dispatch. The admission
+budget on each filesystem is:
+
+```
+minimum free space + reserve per task × (active/claimed tasks + the new task)
+```
+
+The check and atomic task claim share a short exclusive interprocess gate with
+GC. A queued task reports `Waiting for storage`, keeps its instruction and retry
+count, and starts after space returns. A new task waiting for storage does not
+create its worktree yet. Continuations preserve their thread and source changes.
+The GUI and Storage page remain available while tasks wait. A separate 32 MiB
+startup check provides a useful diagnostic before SQLite initializes WAL/SHM.
+
+These are admission estimates, **not filesystem quotas**. A running compiler or
+an explicit path such as `/tmp/custom-target` can still consume additional space.
+Storage shows `/tmp` and `/run/shm` independently; a full unrelated tmpfs does not
+block a task whose managed temporary directory is on a healthy filesystem.
+The shared app-server's own internal temporary handling still follows its parent
+environment, while task shell processes receive the task-local TMPDIR.
+
+## Retention and collection
+
+Use the existing **Dry Run** before enabling automatic deletion in Storage.
+Existing deletion preferences are preserved; deletion remains disabled by
+default and the default retention is five days. Once deletion is enabled, low
+space may trigger collection before the next daily scan, at most once an hour.
+Pressure never relaxes retention or protection rules.
+
+The same audited GC run collects owned task temporary directories after their
+owner finishes and retention expires. Running/pending/review work, unknown
+process state, ownership mismatch, symlinks, external hardlinks, mounts, special
+files, source checkouts/manifests, databases, explicit artifacts and keep markers
+prevent collection. Ownership and process state are checked again before a
+directory-descriptor-anchored removal. References from registered worktrees also
+protect scratch data; an unreadable or unexpectedly missing source tree prevents
+collection. Bare Git metadata is retained as well. Existing `/tmp` and `/run/shm` directories
+are never adopted or deleted by this feature.
+
+For Kbuild, only positively identified object-only subdirectories are collected.
+Kernel configuration, generated headers, finished images, modules, signing keys,
+unknown files and root-level `vmlinux.o` are retained. See
+[the GC safety rules](build-artifact-gc.md) for full eligibility criteria.
+
+Compiler caches and completed build outputs are different storage budgets. A
+compiler-cache limit does not bound all `target` directories. Enabling cache reuse
+does not reclaim outputs created before this change.
+
+## Configuration
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `CODEX_GUI_BUILD_CACHE` | `1` | Enable automatic compiler-cache configuration; `0` preserves managed TMPDIR but disables wrappers/incremental overrides. |
+| `CODEX_GUI_BUILD_CACHE_MAX_GIB` | `20` | Configured limit for **each** of sccache and ccache; integer 1–1024. |
+| `CODEX_GUI_MIN_FREE_GIB` | `10` | Free-space floor before admitting tasks; finite 0–1024. |
+| `CODEX_GUI_TASK_RESERVE_GIB` | `2` | Estimated extra free space reserved for each active/new task; finite 0–1024. |
+
+To disable the byte admission budget, set both free-space values to zero. Disk
+inspection and inode checks still apply. Change configuration in the GUI's launch
+environment and restart the GUI through the normal update procedure.
+
+## Validation
+
+```
+python -m pytest -q tests/test_storage.py tests/test_build_environment.py tests/test_artifact_gc.py tests/test_codex_runner.py
+CODEX_GUI_BROWSER=1 python -m pytest -q tests/test_ui_storage_browser.py
+```
+
+Tests use disposable repositories, databases and fake provider executables.
+Real compiler-cache hit rates and real provider shell execution require local
+acceptance testing with the installed tool versions; no paid model call is part
+of these tests.
+
+References: [Cargo output](https://doc.rust-lang.org/cargo/reference/build-cache.html),
+[sccache configuration](https://github.com/mozilla/sccache/blob/main/docs/Configuration.md),
+[ccache](https://ccache.dev/manual/latest.html),
+[Kbuild output](https://www.kernel.org/doc/html/latest/kbuild/kbuild.html).

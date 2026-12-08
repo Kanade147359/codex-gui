@@ -1,0 +1,420 @@
+"""Capacity admission, recovery, and bounded ownership of disposable task scratch."""
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import storage
+from app.artifact_gc import launch_guard
+from app.config import Settings
+from app.main import create_app
+from app.storage import GIB, StorageGuard, TemporaryCollector, WAIT_PREFIX
+from conftest import FakeRunner, wait_for
+
+
+def measured(path, free=50 * GIB, error=None, inodes=1000):
+    return dict(path=str(path), free_bytes=free, total_bytes=100 * GIB,
+                used_bytes=100 * GIB - free, device=1, free_inodes=inodes, error=error)
+
+
+def test_capacity_budget_counts_active_and_new_tasks_once_per_volume(tmp_path, monkeypatch):
+    settings = Settings(home=tmp_path, storage_min_free_gib=10, storage_task_reserve_gib=2)
+    monkeypatch.setattr(storage, "disk_state", lambda path: measured(path, 16 * GIB))
+    guard = StorageGuard(settings)
+    assert guard.check(active_count=2)["can_start"]
+    denied = guard.check(active_count=3)
+    assert not denied["can_start"]
+    assert all(row["required_bytes"] == 18 * GIB for row in denied["volumes"])
+    assert denied["reason"].count("GiB free") == 1
+
+
+@pytest.mark.parametrize("result", [{"free": 0}, {"inodes": 0}, {"error": "permission denied"}])
+def test_unknown_or_exhausted_volume_prevents_dispatch(tmp_path, monkeypatch, result):
+    monkeypatch.setattr(storage, "disk_state", lambda path: measured(path, **result))
+    assert not StorageGuard(Settings(home=tmp_path)).check()["can_start"]
+    with pytest.raises(RuntimeError, match="data directory"):
+        storage.ensure_startup_space(tmp_path)
+
+
+def test_disk_probe_handles_nonexistent_and_unreadable_paths(tmp_path, monkeypatch):
+    assert storage.disk_state(tmp_path / "not-created" / "yet")["free_bytes"] > 0
+    monkeypatch.setattr(storage.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(PermissionError("denied")))
+    assert "denied" in storage.disk_state(tmp_path)["error"]
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1", "1025"])
+def test_invalid_admission_configuration_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("CODEX_GUI_MIN_FREE_GIB", value)
+    with pytest.raises(ValueError):
+        Settings.from_env()
+
+
+def test_full_system_tmp_does_not_block_managed_tmp(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "disk_state", lambda path: measured(path, 0 if str(path) == "/tmp" else 50 * GIB))
+    status = StorageGuard(Settings(home=tmp_path)).status()
+    assert status["can_start"]
+    assert next(row for row in status["system_temporary"] if row["path"] == "/tmp")["free_bytes"] == 0
+
+
+@pytest.mark.parametrize("backend", ["exec", "app-server"])
+def test_capacity_wait_defers_checkout_then_runs_once(git_repo, make_manager, monkeypatch, backend):
+    free = [GIB]
+    monkeypatch.setattr(storage, "disk_state", lambda path: measured(path, free[0]))
+    m = make_manager(backend=backend, storage_min_free_gib=10, storage_task_reserve_gib=2)
+
+    async def scenario():
+        try:
+            task = await m.create_task(repository=str(git_repo), prompt="ok")
+            tid = task["id"]
+            m._tick_queue()
+            m._tick_queue()
+            row = m.get(tid)
+            assert row["status"] == "queued" and row["claimed_by"] is None
+            assert row["status_detail"].startswith(WAIT_PREFIX)
+            assert row["retry_count"] == 0 and not m.db.list_attempts(tid)
+            assert row["worktree_pending"] and not Path(row["worktree"]).exists()
+            free[0] = 50 * GIB
+            m._tick_queue()
+            m._tick_queue()
+            done = await wait_for(lambda: m.get(tid)["status"] == "completed" and m.get(tid))
+            assert len(m.db.list_attempts(tid)) == 1
+            assert done["worktree"] == task["worktree"] and Path(done["worktree"]).is_dir()
+            assert not done["worktree_pending"] and not done["status_detail"].startswith(WAIT_PREFIX)
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["exec", "app-server"])
+def test_storage_wait_resume_preserves_thread_and_uncommitted_work(git_repo, make_manager, monkeypatch, backend):
+    free = [50 * GIB]
+    monkeypatch.setattr(storage, "disk_state", lambda path: measured(path, free[0]))
+    m = make_manager(backend=backend, storage_min_free_gib=10, storage_task_reserve_gib=2)
+
+    async def scenario():
+        try:
+            task = await m.create_task(repository=str(git_repo), prompt="ok first")
+            done = await wait_for(lambda: m.get(task["id"])["status"] == "completed" and m.get(task["id"]))
+            thread = done["codex_thread_id"]
+            source = Path(done["worktree"]) / "uncommitted.txt"
+            source.write_text("keep my work")
+            free[0] = GIB
+            await m.send_instruction(task["id"], "ok next")
+            assert m.get(task["id"])["status"] == "queued"
+            assert len(m.db.list_attempts(task["id"])) == 1
+            free[0] = 50 * GIB
+            m._tick_queue()
+            resumed = await wait_for(lambda: m.get(task["id"])["status"] == "completed" and m.get(task["id"]))
+            assert resumed["codex_thread_id"] == thread
+            assert source.read_text() == "keep my work"
+            assert len(m.db.list_attempts(task["id"])) == 2
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["exec", "app-server"])
+def test_build_environment_ownership_rejection_is_not_retried(git_repo, make_manager, backend):
+    m = make_manager(backend=backend, build_cache_enabled=False, default_auto_retry=True,
+                     default_max_retries=3, retry_backoff_seconds=(0.01,))
+
+    async def scenario():
+        try:
+            # Prevent dispatch until the isolated ownership record has been prepared.
+            with launch_guard(m.settings.home) as acquired:
+                assert acquired
+                task = await m.create_task(repository=str(git_repo), prompt="ok")
+                prepared = m.build_environment.prepare(task)
+                payload = Path(prepared["build_env"]["TMPDIR"]) / "valuable.txt"
+                payload.write_text("keep temporary data")
+                source = Path(task["worktree"]) / "uncommitted.txt"
+                source.write_text("keep source")
+                marker = m.build_environment.owner_root / f"{task['id']}.json"
+                record = json.loads(marker.read_text())
+                record["inode"] += 1
+                marker.write_text(json.dumps(record))
+                before = marker.read_bytes()
+            m._tick_queue()
+            done = await wait_for(lambda: m.get(task["id"])["status"] not in
+                                 {"queued", "starting", "running"} and m.get(task["id"]))
+            assert done["status"] == "failed" and done["auto_retry_enabled"]
+            assert done["last_failure_kind"] == "build_environment"
+            assert done["retry_count"] == 0 and done["next_retry_at"] is None
+            for _ in range(3):
+                m.tick()
+                await asyncio.sleep(0.02)
+            assert m.get(task["id"])["status"] == "failed"
+            assert len(m.db.list_attempts(task["id"])) == 1
+            assert not m.get(task["id"])["codex_thread_id"]
+            assert marker.read_bytes() == before
+            assert payload.read_text() == "keep temporary data" and source.read_text() == "keep source"
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_storage_api_remains_available_while_tasks_wait(settings, monkeypatch):
+    monkeypatch.setattr(storage, "disk_state", lambda path: measured(path, GIB))
+    settings.storage_min_free_gib = 10
+    app = create_app(settings, FakeRunner())
+    with TestClient(app) as client:
+        response = client.get("/api/storage")
+        assert response.status_code == 200
+        data = response.json()
+        assert not data["can_start"] and data["volumes"]
+        assert data["build_cache"]["max_gib"] == 20
+        assert client.get("/storage").status_code == 200
+
+
+def test_dispatch_capacity_claim_requires_exclusive_gate(git_repo, make_manager, settings):
+    m = make_manager()
+
+    async def scenario():
+        try:
+            with launch_guard(settings.home) as acquired:
+                assert acquired
+                task = await m.create_task(repository=str(git_repo), prompt="ok")
+                assert m.get(task["id"])["claimed_by"] is None
+                assert not m._dispatch(task["id"])
+            m._tick_queue()
+            await wait_for(lambda: m.get(task["id"])["status"] == "completed")
+            assert len(m.db.list_attempts(task["id"])) == 1
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())
+
+
+class TemporaryDB:
+    def __init__(self, task):
+        self.task = task
+        self.settings = {"artifact_gc.auto_delete": "true", "artifact_gc.retention_days": "5"}
+
+    def gc_tasks(self):
+        return [dict(self.task)]
+
+    def get_settings(self, prefix):
+        return self.settings
+
+
+@pytest.fixture
+def scratch(tmp_path, monkeypatch):
+    now = time.time() + 10 * storage.DAY
+    monkeypatch.setattr(storage.time, "time", lambda: now)
+    payload = tmp_path / "tmp" / "tasks" / "task-1"
+    payload.mkdir(parents=True)
+    owners = tmp_path / "tmp" / "owners"
+    owners.mkdir()
+    wt = tmp_path / "worktrees" / "repo" / "task-1"
+    wt.mkdir(parents=True)
+    info = payload.stat()
+    owner = dict(version=1, task_id="task-1", worktree=str(wt), path=str(payload),
+                 device=info.st_dev, inode=info.st_ino)
+    marker = owners / "task-1.json"
+    marker.write_text(json.dumps(owner))
+    (payload / "temporary.bin").write_bytes(b"x" * 8192)
+    task = dict(id="task-1", worktree=str(wt), status="completed", task_outcome="success",
+                finished_at=storage.iso(now - 6 * storage.DAY), completion_contract="{}")
+    db = TemporaryDB(task)
+    collector = TemporaryCollector(tmp_path, db, probe=lambda roots: (set(), False))
+    return collector, db, payload, marker
+
+
+def test_owned_temp_dry_run_and_collection_preserve_source_and_record(scratch):
+    collector, db, payload, marker = scratch
+    source = Path(db.task["worktree"]) / "source.py"
+    source.write_text("keep")
+    preview = collector.collect(True, 5)
+    assert preview["candidate_count"] == 1 and payload.exists()
+    result = collector.collect(False, 5)
+    assert result["released_bytes"] >= 8192 and result["items"][0]["deleted"]
+    assert not payload.exists() and marker.exists() and source.read_text() == "keep"
+
+
+@pytest.mark.parametrize("directory", ["objects", "commondir"])
+def test_temporary_bare_or_linked_git_metadata_is_preserved(scratch, directory):
+    collector, _, payload, _ = scratch
+    repository = payload / "repository"
+    repository.mkdir()
+    (repository / "HEAD").write_text("ref: refs/heads/main")
+    (repository / directory).mkdir()
+    result = collector.collect(False, 5)
+    assert not result["released_bytes"] and payload.exists()
+    assert "git_metadata" in result["items"][0]["reasons"]
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "git", "database", "source", "keep", "active", "pending", "review", "owner", "unknown_process", "live_process", "disabled"])
+def test_temp_collection_protects_unknown_or_in_use_data(scratch, tmp_path, kind):
+    collector, db, payload, marker = scratch
+    external = tmp_path / "valuable"
+    external.write_text("keep")
+    if kind == "symlink":
+        (payload / "linked").symlink_to(external)
+    elif kind == "hardlink":
+        os.link(external, payload / "linked")
+    elif kind == "git":
+        (payload / ".git").write_text("gitdir: ../repo")
+    elif kind == "database":
+        (payload / "task.db").write_text("db")
+    elif kind == "source":
+        (payload / "Cargo.toml").write_text("[package]")
+    elif kind == "keep":
+        (payload / ".codex-gui-keep").touch()
+    elif kind == "active":
+        db.task["status"] = "running"
+    elif kind == "pending":
+        db.task["gc_pending_work"] = True
+    elif kind == "review":
+        db.task["task_outcome"] = "needs_review"
+    elif kind == "owner":
+        owner = json.loads(marker.read_text())
+        owner["inode"] += 1
+        marker.write_text(json.dumps(owner))
+    elif kind == "unknown_process":
+        collector.probe = lambda roots: (set(), True)
+    elif kind == "live_process":
+        collector.probe = lambda roots: ({payload}, False)
+    elif kind == "disabled":
+        db.settings["artifact_gc.auto_delete"] = "false"
+    result = collector.collect(False, 5)
+    assert result["candidate_count"] == 0 and not result["released_bytes"]
+    assert payload.exists() and external.read_text() == "keep"
+
+
+def test_temp_symlink_swap_immediately_before_delete_is_rejected(scratch, tmp_path, monkeypatch):
+    collector, _, payload, _ = scratch
+    outside = tmp_path / "external"
+    outside.mkdir()
+    (outside / "valuable").write_text("keep")
+    original = storage.remove_verified
+
+    def swap(path, root, identity):
+        path.rename(path.with_name("saved"))
+        path.symlink_to(outside, target_is_directory=True)
+        original(path, root, identity)
+
+    monkeypatch.setattr(storage, "remove_verified", swap)
+    result = collector.collect(False, 5)
+    assert result["status"] == "partial" and not result["released_bytes"]
+    assert (outside / "valuable").read_text() == "keep"
+
+
+def test_task_reactivation_during_gc_prevents_removal(scratch, monkeypatch):
+    collector, db, payload, _ = scratch
+    original = db.gc_tasks
+    calls = []
+
+    def snapshot():
+        calls.append(1)
+        if len(calls) > 1:
+            db.task["status"] = "queued"
+        return original()
+
+    monkeypatch.setattr(db, "gc_tasks", snapshot)
+    assert collector.collect(False, 5)["candidate_count"] == 0
+    assert payload.exists()
+
+
+@pytest.mark.parametrize("reference", ["file", "directory"])
+@pytest.mark.parametrize("location", ["owner", "other", "nested_worktree", "target"])
+def test_temp_referenced_from_worktrees_is_preserved(scratch, monkeypatch, reference, location):
+    import subprocess
+
+    collector, db, payload, _ = scratch
+    worktree = Path(db.task["worktree"])
+    if location == "other":
+        worktree = worktree.parent / "task-2"
+        worktree.mkdir()
+        other = {**db.task, "id": "task-2", "worktree": str(worktree)}
+        monkeypatch.setattr(db, "gc_tasks", lambda: [dict(db.task), dict(other)])
+    elif location == "nested_worktree":
+        subprocess.run(["git", "init", "-q", "-b", "main", str(worktree)], check=True)
+        subprocess.run(["git", "-C", str(worktree), "commit", "--allow-empty", "-qm", "base"], check=True)
+        nested = worktree / "agents" / "nested"
+        nested.parent.mkdir()
+        subprocess.run(["git", "-C", str(worktree), "worktree", "add", "-q", "-b", "nested", str(nested)], check=True)
+        worktree = nested
+    elif location == "target":
+        worktree = worktree / "target" / "generated"
+        worktree.mkdir(parents=True)
+    destination = payload if reference == "directory" else payload / "temporary.bin"
+    source = worktree / "source-link"
+    source.symlink_to(destination, target_is_directory=reference == "directory")
+    report = collector.collect(False, 5)
+    assert report["candidate_count"] == 0 and report["released_bytes"] == 0
+    assert "referenced_by_worktree" in report["items"][0]["reasons"]
+    assert payload.is_dir() and source.exists()
+
+
+@pytest.mark.parametrize("state", ["missing_owner", "missing_other", "symlink_owner", "unreadable", "unresolved_link"])
+def test_unknown_worktree_reference_state_protects_temp(scratch, tmp_path, monkeypatch, state):
+    collector, db, payload, _ = scratch
+    worktree = Path(db.task["worktree"])
+    if state == "missing_owner":
+        worktree.rmdir()
+    elif state == "missing_other":
+        other = {**db.task, "id": "task-2", "worktree": str(worktree.parent / "missing-task")}
+        monkeypatch.setattr(db, "gc_tasks", lambda: [dict(db.task), dict(other)])
+    elif state == "symlink_owner":
+        moved = worktree.with_name("moved")
+        worktree.rename(moved)
+        worktree.symlink_to(moved, target_is_directory=True)
+    elif state == "unreadable":
+        original = storage.os.scandir
+        def denied(path):
+            if Path(path) == worktree:
+                raise PermissionError("source inspection denied")
+            return original(path)
+        monkeypatch.setattr(storage.os, "scandir", denied)
+    else:
+        (worktree / "unknown-target").symlink_to(tmp_path / "missing")
+    report = collector.collect(False, 5)
+    assert report["candidate_count"] == 0 and report["released_bytes"] == 0
+    assert report["items"][0]["reasons"] and not report["size_complete"]
+    assert payload.is_dir()
+
+
+@pytest.mark.parametrize("expected_absence", ["worktree_pending", "worktree_removed"])
+def test_expected_absent_other_worktree_does_not_block_temp_reclamation(scratch, monkeypatch, expected_absence):
+    collector, db, payload, _ = scratch
+    other = {**db.task, "id": "task-2", "worktree": str(Path(db.task["worktree"]).parent / "missing-task"),
+             expected_absence: True}
+    monkeypatch.setattr(db, "gc_tasks", lambda: [dict(db.task), dict(other)])
+    report = collector.collect(False, 5)
+    assert report["released_bytes"] >= 8192 and not payload.exists()
+
+
+def test_new_reference_after_scan_is_rechecked_before_temp_deletion(scratch):
+    collector, db, payload, _ = scratch
+    source = Path(db.task["worktree"]) / "new-source"
+    def probe(roots):
+        if not source.is_symlink():
+            source.symlink_to(payload / "temporary.bin")
+        return set(), False
+    collector.probe = probe
+    report = collector.collect(False, 5)
+    assert report["released_bytes"] == 0 and payload.is_dir()
+    assert source.exists() and "referenced_by_worktree" in report["items"][0]["reasons"]
+
+
+def test_reactivation_during_final_reference_inventory_protects_temp(scratch, monkeypatch):
+    collector, db, payload, _ = scratch
+    original = collector._worktree_refers_to
+    calls = []
+    def reactivate(path, owner):
+        result = original(path, owner)
+        calls.append(1)
+        if len(calls) == 2:
+            db.task["status"] = "queued"
+        return result
+    monkeypatch.setattr(collector, "_worktree_refers_to", reactivate)
+    report = collector.collect(False, 5)
+    assert len(calls) == 2 and report["released_bytes"] == 0
+    assert payload.is_dir() and "changed_before_delete" in report["items"][0]["reasons"]

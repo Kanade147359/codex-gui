@@ -1,6 +1,6 @@
 (() => {
   const $ = id => document.getElementById(id);
-  const size = bytes => `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  const size = bytes => Number.isFinite(bytes) ? `${(bytes / 1024 ** 3).toFixed(2)} GiB` : '不明';
   const date = value => value ? new Date(value).toLocaleString() : '不明';
   async function request(url, method = 'GET', data) {
     const r = await fetch(url, {method, headers: {'Content-Type': 'application/json'}, body: data === undefined ? undefined : JSON.stringify(data)});
@@ -12,6 +12,38 @@
     const node = document.createElement('td');
     node.textContent = text;
     row.append(node);
+  }
+  function storage(data) {
+    $('storage-admission').textContent = data.can_start
+      ? `新規タスクを開始できます。容量待ち: ${data.waiting_tasks} 件`
+      : `新規タスクは容量回復まで待機します（${data.waiting_tasks} 件）。${data.reason}`;
+    $('storage-volumes').replaceChildren();
+    for (const volume of data.volumes || []) {
+      const tr = document.createElement('tr');
+      cell(tr, `${volume.label}: ${volume.path}`);
+      cell(tr, size(volume.free_bytes));
+      cell(tr, size(volume.required_bytes));
+      cell(tr, volume.available ? '利用可能' : volume.error || (volume.free_inodes === 0 ? 'inode不足' : '空き容量不足'));
+      $('storage-volumes').append(tr);
+    }
+    $('storage-system-tmp').textContent = (data.system_temporary || []).map(row => `${row.path}: 空き ${size(row.free_bytes)}`).join(' / ')
+      + '。タスクには別の専用TMPDIRを用意します。';
+    const cache = data.build_cache || {};
+    $('storage-cache-summary').textContent = `${cache.enabled ? '有効' : '無効'} / 各キャッシュの設定上限 ${cache.max_gib ?? '不明'} GiB / ${cache.root || ''}`;
+    $('storage-cache-tools').replaceChildren();
+    for (const name of ['sccache', 'ccache']) {
+      const tool = cache[name] || {};
+      const p = document.createElement('p');
+      const reasons = {not_installed: '未インストール', disabled: '無効', ready: '利用可能',
+        user_configured: '既存の設定を使用', user_cargo_wrapper: '既存のRustラッパーを使用',
+        user_incremental_configuration: '既存のインクリメンタルビルド設定を優先',
+        requires_sccache_0_20_client_side: 'sccache 0.20以降が必要',
+        'requires_sccache_0.20_client_side': 'sccache 0.20以降が必要',
+        managed_socket_path_too_long: '保存先パスが長いため自動設定を省略',
+        no_path_compilers: '対象コンパイラが見つかりません'};
+      p.textContent = `${name}: ${tool.enabled ? '利用可能' : '自動設定なし'}${tool.reason ? ' — ' + (reasons[tool.reason] || tool.reason) : ''}`;
+      $('storage-cache-tools').append(p);
+    }
   }
   function report(data) {
     if (!data.items) return;
@@ -29,7 +61,8 @@
     }
   }
   async function refresh(loadSettings = false) {
-    const state = await request('/api/artifact-gc');
+    const [state, capacity] = await Promise.all([request('/api/artifact-gc'), request('/api/storage')]);
+    storage(capacity);
     if (loadSettings) {
       $('gc-days').value = state.settings.retention_days;
       $('gc-delete').checked = state.settings.auto_delete;
