@@ -474,6 +474,7 @@ def test_helper_timeout_on_deletion_recheck_keeps_artifact(environment, monkeypa
     monkeypatch.setattr(gc, 'process_usage', gc_processes.process_usage)
     monkeypatch.setattr(gc_processes, 'observe', lambda roots, uid: {
         'uid': uid, 'busy': [], 'unknown': True, 'permission_only': True,
+        'permission_denied': True,
         'errors': [{'pid': 42, 'reason': 'permission_denied'}],
     })
     monkeypatch.setattr(gc_processes, '_trusted_helper', lambda: True)
@@ -489,7 +490,8 @@ def test_helper_timeout_on_deletion_recheck_keeps_artifact(environment, monkeypa
         if len(requests) >= fail_on:
             raise subprocess.TimeoutExpired(command, kwargs['timeout'])
         reply = {key: request[key] for key in ('version', 'nonce', 'namespaces')}
-        reply.update(uid=os.getuid(), busy=[], unknown=False, errors=[])
+        reply.update(uid=os.getuid(), busy=[], unknown=False,
+                     permission_only=True, permission_denied=False, errors=[])
         return subprocess.CompletedProcess(command, 0, json.dumps(reply).encode(), b'')
 
     monkeypatch.setattr(subprocess, 'run', run)

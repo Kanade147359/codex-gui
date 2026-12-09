@@ -259,6 +259,9 @@ def test_opaque_host_mount_unrelated_to_gc_root_does_not_block(proc_tree):
     (process / "ns" / "mnt").symlink_to("mnt:[101]")
     with (proc / "self" / "mountinfo").open("a") as output:
         output.write("5 1 0:52 C: /mnt/c rw - 9p C: rw\n")
+    # A genuinely disjoint mount: the fixture's default mount exposes the
+    # worktree, so replace it rather than assuming the observer should ignore it.
+    (process / "mountinfo").write_text("3 1 100:999 / /container rw - overlay overlay rw\n")
     result = processes.observe([root], uid, proc_root=proc)
     assert result["unknown"] is False and result["busy"] == []
 
@@ -837,6 +840,7 @@ def test_helper_observer_never_stats_caller_roots(proc_tree, monkeypatch):
 
     monkeypatch.setattr(Path, "stat", deny_root_stat)
     result = processes.observe([root], uid, proc_root=proc)
-    assert result["busy"] == [] and result["unknown"] is False
+    # The fixture's foreign mount contains the managed path and is busy.
+    assert result["busy"] == [0] and result["unknown"] is False
 
 
