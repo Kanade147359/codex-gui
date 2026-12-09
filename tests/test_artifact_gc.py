@@ -836,8 +836,13 @@ def test_gc_lightweight_summary_and_lazy_paginated_items(settings, monkeypatch):
         old = client.get("/api/artifact-gc")
         assert old.status_code == 200
         assert old.json()["history"][0]["report"]["items"][0]["path"].endswith("task-0/target")
-    assert db.gc_history_metadata(2)[0]["id"] == second_id
-    assert "report_json" not in db.gc_history_metadata(2)[0]
+    # The application lifespan closes its DB on exit; reopen for audit checks.
+    verify = Database(settings.db_path)
+    try:
+        assert verify.gc_history_metadata(2)[0]["id"] == second_id
+        assert "report_json" not in verify.gc_history_metadata(2)[0]
+    finally:
+        verify.close()
 
 
 def test_gc_compact_run_does_not_transmit_all_items(settings, monkeypatch):
