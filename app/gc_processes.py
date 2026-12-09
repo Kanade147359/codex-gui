@@ -130,20 +130,52 @@ def _host_mount_roots(roots, proc_root):
     return mapped
 
 
-def _foreign_mount_roots(proc, identity, host_ns, mapped):
-    """Fail closed for any bind mount that can expose a managed root under an alias.
 
-    For a different mount namespace, string paths from cwd/fd are not comparable
-    with paths in our namespace. A mounted subtree overlapping a GC root therefore
-    protects that root whether or not the process currently has an open file.
+def _process_paths(proc):
+    """Snapshot only path references for one thread; no content is returned.
+
+    Mirrors same-namespace checks: cwd, executable, file descriptors, memory
+    mappings, and compiler output environment paths. The target process's
+    mountpoint names are not interchangeable with the host's path strings.
+    """
+    cwd = os.readlink(proc / "cwd").removesuffix(" (deleted)")
+    refs = {cwd, os.readlink(proc / "exe").removesuffix(" (deleted)")}
+    for fd in (proc / "fd").iterdir():
+        try:
+            refs.add(os.readlink(fd).removesuffix(" (deleted)"))
+        except FileNotFoundError:
+            continue
+    for line in _read(proc / "maps").splitlines():
+        fields = line.split(None, 5)
+        if len(fields) == 6 and fields[5].startswith(b"/"):
+            refs.add(os.fsdecode(fields[5]).removesuffix(" (deleted)"))
+    for value in _read(proc / "environ").split(b"\0"):
+        if value.startswith(ENV_PATHS):
+            ref = os.fsdecode(value.split(b"=", 1)[1])
+            if ref:
+                refs.add(os.path.normpath(os.path.join(cwd, ref)))
+    return {path for path in refs if path.startswith("/")}
+
+
+def _foreign_mount_roots(proc, identity, host_ns, mapped):
+    """Observe actual references across mount namespaces, not mount access.
+
+    A process can mount the same filesystem and still be completely idle with
+    respect to the managed target directory. Translate each *observed* path
+    through the owning namespace's mountinfo into a filesystem-relative path
+    before comparing against host roots. If translation is ambiguous or fails,
+    return an error to keep GC blocked (never assume that an unknown path is
+    unused). Inspect every live sibling thread, which may have separate files,
+    cwd or mount namespaces.
     """
     if identity[3] == 1:
         threads = [proc]
     else:
         taskdir = proc / "task"
         threads = [thread for thread in taskdir.iterdir() if thread.name.isdigit()]
-        if len(threads) != identity[3] or proc.name not in {thread.name for thread in threads}:
+        if len(threads) != identity[3] or proc.name not in {t.name for t in threads}:
             raise ValueError("incomplete_process_threads")
+
     busy = set()
     observed = {}
     mounts_by_namespace = {}
@@ -151,32 +183,41 @@ def _foreign_mount_roots(proc, identity, host_ns, mapped):
     for thread in threads:
         namespace = os.readlink(thread / "ns" / "mnt")
         observed[thread.name] = namespace
-        if namespace == host_ns:
-            # A sibling thread has the host namespace. Its references are not
-            # covered by the leader's cwd/fd inspection.
-            busy.update(range(len(mapped)))
-            continue
         if namespace not in mounts_by_namespace:
             mounts_by_namespace[namespace] = _mounts(thread)
             mount_readers[namespace] = thread
-        for index, (device, gc_root) in enumerate(mapped):
-            if any(mount_device == device
-                   and (mount_root is None
-                        or _inside(mount_root, gc_root)
-                        or _inside(gc_root, mount_root))
-                   for mount_device, mount_root, _ in mounts_by_namespace[namespace]):
-                busy.add(index)
+        mounts = mounts_by_namespace[namespace]
+        for ref in _process_paths(thread):
+            matches = [entry for entry in mounts if _inside(ref, entry[2])]
+            if not matches:
+                raise ValueError("unmapped_process_reference")
+            longest = max(len(entry[2]) for entry in matches)
+            top = [entry for entry in matches if len(entry[2]) == longest]
+            # Stacked mounts with identical destinations but distinct backing
+            # filesystems cannot be resolved safely using this path snapshot.
+            if len({(entry[0], entry[1]) for entry in top}) != 1:
+                raise ValueError("ambiguous_process_mount")
+            device, source, mountpoint = top[0]
+            if source is None:
+                if any(device == host_device for host_device, _ in mapped):
+                    raise ValueError("opaque_process_reference")
+                continue
+            relative = ref[len(mountpoint):].lstrip("/")
+            fs_path = os.path.normpath(os.path.join(source, relative))
+            for index, (host_device, host_root) in enumerate(mapped):
+                if device == host_device and _inside(fs_path, host_root):
+                    busy.add(index)
+
     if identity[3] > 1:
         current = {thread.name: os.readlink(thread / "ns" / "mnt")
                    for thread in (proc / "task").iterdir() if thread.name.isdigit()}
         if current != observed:
             raise ValueError("process_threads_changed")
-    # A mount table can change without changing its namespace inode.
+    # A mount table can change even though its namespace inode stays constant.
     for namespace, thread in mount_readers.items():
         if _mounts(thread) != mounts_by_namespace[namespace]:
             raise ValueError("process_mounts_changed")
     return busy
-
 
 
 # These are internal observation failure categories, never file or process data.
@@ -187,6 +228,8 @@ SAFE_FAILURE_CODES = {
     "missing_mountinfo", "invalid_mountinfo", "invalid_mountinfo_device",
     "unmapped_gc_root", "incomplete_process_threads",
     "process_threads_changed", "process_mounts_changed",
+    "unmapped_process_reference", "ambiguous_process_mount",
+    "opaque_process_reference",
 }
 
 
@@ -218,7 +261,6 @@ def observe(roots, uid, proc_root=Path("/proc")):
         if _read(proc_root / "1" / "comm", 4096).strip() not in {b"systemd", b"init", b"tini", b"dumb-init"}:
             error(1, "visibility_unknown")
         mount_namespace = os.readlink(proc_root / "self" / "ns" / "mnt")
-        pid_namespace = os.readlink(proc_root / "self" / "ns" / "pid")
         processes = list(proc_root.iterdir())
         # Resolve host mount roots lazily: processes in our namespace need no
         # mountinfo parsing and empty-root checks never authorize deletion.
@@ -245,17 +287,11 @@ def observe(roots, uid, proc_root=Path("/proc")):
             stage = "mount_namespace"
             process_namespace = os.readlink(proc / "ns" / "mnt")
             if process_namespace != mount_namespace and roots:
-                if os.readlink(proc / "ns" / "pid") == pid_namespace:
-                    # Processes sharing the host PID namespace can access
-                    # host paths through procfs magic links; do not infer
-                    # disjointness solely from their mount table.
-                    busy.update(range(len(roots)))
-                else:
-                    if host_roots is None:
-                        stage = "host_mountinfo"
-                        host_roots = _host_mount_roots(roots, proc_root)
-                    stage = "foreign_mountinfo"
-                    busy.update(_foreign_mount_roots(proc, before, mount_namespace, host_roots))
+                if host_roots is None:
+                    stage = "host_mountinfo"
+                    host_roots = _host_mount_roots(roots, proc_root)
+                stage = "foreign_mountinfo"
+                busy.update(_foreign_mount_roots(proc, before, mount_namespace, host_roots))
                 stage = "identity_recheck"
                 after = _identity(proc)
                 if (before[:2] != after[:2] or before[3] != after[3]

@@ -29,12 +29,13 @@ It does not change ptrace policy or process protections.
   failures even if other uncertainty also exists; it never clears independent
   uncertainty. A missing permission, timeout, invalid response or incomplete
   observation keeps candidates.
-- Different mount namespaces are checked against the process's full mountinfo
-  and the host's filesystem-relative managed paths. A mount exposing any part
-  of a managed root (including under an unrelated bind-mount alias) marks it
-  busy; a demonstrably disjoint mount does not globally block GC. Every
-  sibling thread's mount namespace is included. Missing or changing mount
-  information stays unknown, not idle.
+- Different mount namespaces are checked against both mountinfo inventories,
+  but **visibility of a mount alone never means a cache is in use**. The
+  observer translates actual cwd, executable, FD, mapped-file and build-output
+  environment references to filesystem-relative roots. A reference through
+  a bind-mount alias marks the matching managed root busy; simply mounting
+  the same filesystem does not. Every sibling thread is included. Missing,
+  changing, ambiguous or opaque references stay unknown, not idle.
 - GC makes another observation immediately before removal, under its existing
   launch gate. It does not reuse an earlier privileged snapshot as deletion
   authorization. Ownership, Git, task, retention and explicit-artifact checks
@@ -100,8 +101,10 @@ Run** to inspect the result. This flag does not change the saved GC deletion
 setting: an existing enabled setting is still enabled. Do not start another GUI
 against the same database just to test the helper.
 
-Different mount namespaces with an overlapping bind mount are marked busy, and
-inaccessible or changing namespace information still prevents collection.
+Different mount namespaces are checked using their actual path references.
+An overlapping bind mount does not block an unrelated cache unless the
+process has an observed reference to that cache. Inaccessible or changing
+namespace information still prevents collection.
 Mountinfo path fields are decoded and normalized before comparison, including
 repeated/trailing slashes on WSL. WSL can also report *nonabsolute mount roots*
 (e.g. drive-style roots): these remain in the mount inventory as opaque roots,
