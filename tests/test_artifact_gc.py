@@ -778,3 +778,77 @@ def test_concurrent_api_runs_return_conflict_and_worker_completes(settings, monk
         finally:
             release.set()
         assert future.result(timeout=10).status_code == 200
+
+def test_gc_lightweight_summary_and_lazy_paginated_items(settings, monkeypatch):
+    """A large history stays in SQLite; Storage only fetches a selected slice."""
+    app = create_app(settings, FakeRunner())
+    monkeypatch.setattr(app.state.manager.artifact_gc, "due", lambda: False)
+    db = app.state.manager.db
+    items = [
+        {"path": f"/managed/worktrees/repo/task-{index}/target",
+         "task_ids": [f"task-{index}"], "bytes": 8192, "last_used_at": None,
+         "candidate": index % 100 == 0,
+         "reasons": [] if index % 100 == 0 else ["within_retention"]}
+        for index in range(1474)
+    ]
+    report = {
+        "scanned_at": gc.iso(time.time()), "retention_days": 5, "status": "completed",
+        "dry_run": True, "candidate_count": 15, "candidate_bytes": 15 * 8192,
+        "total_bytes": len(items) * 8192, "released_bytes": 0,
+        "excluded_reasons": {"within_retention": len(items) - 15},
+        "discovery_errors": [], "size_complete": True, "items": items,
+    }
+    first_id = db.gc_start(True, "fixture_1")
+    db.gc_finish(first_id, report)
+    second_id = db.gc_start(True, "fixture_2")
+    db.gc_finish(second_id, {**report, "candidate_count": 0, "candidate_bytes": 0,
+                             "items": [{**item, "candidate": False, "reasons": ["within_retention"]}
+                                       for item in items]})
+    with TestClient(app) as client:
+        response = client.get("/api/artifact-gc/summary")
+        assert response.status_code == 200
+        state = response.json()
+        assert state["latest"]["id"] == second_id
+        assert state["latest"]["report"]["item_count"] == 1474
+        assert "items" not in state["latest"]["report"]
+        assert all("report_json" not in row and "report" not in row for row in state["history"])
+        assert len(response.content) < 10000
+        assert "helper_enabled" in state and "helper_installed" in state
+
+        previous = client.get(f"/api/artifact-gc/runs/{first_id}/summary").json()
+        assert previous["report"]["candidate_count"] == 15
+        assert "items" not in previous["report"]
+        page = client.get(f"/api/artifact-gc/runs/{first_id}/items?kind=all&offset=30&limit=30")
+        assert page.status_code == 200
+        assert page.json()["total"] == 1474
+        assert len(page.json()["items"]) == 30
+        assert page.json()["items"][0]["path"].endswith("task-30/target")
+        candidates = client.get(f"/api/artifact-gc/runs/{first_id}/items?kind=candidate&limit=30").json()
+        assert candidates["total"] == 15 and len(candidates["items"]) == 15
+        excluded = client.get(f"/api/artifact-gc/runs/{first_id}/items?kind=excluded&limit=30").json()
+        assert excluded["total"] == 1459 and len(excluded["items"]) == 30
+        assert client.get(f"/api/artifact-gc/runs/{first_id}/items?limit=101").status_code == 422
+        assert client.get(f"/api/artifact-gc/runs/{first_id}/items?offset=-1").status_code == 422
+        assert client.get(f"/api/artifact-gc/runs/{first_id}/items?kind=bad").status_code == 422
+        assert client.get("/api/artifact-gc/runs/999999/summary").status_code == 404
+        assert client.get("/api/artifact-gc/runs/999999/items").status_code == 404
+        # Legacy clients can still obtain the original complete JSON.
+        old = client.get("/api/artifact-gc")
+        assert old.status_code == 200
+        assert old.json()["history"][0]["report"]["items"][0]["path"].endswith("task-0/target")
+    assert db.gc_history_metadata(2)[0]["id"] == second_id
+    assert "report_json" not in db.gc_history_metadata(2)[0]
+
+
+def test_gc_compact_run_does_not_transmit_all_items(settings, monkeypatch):
+    app = create_app(settings, FakeRunner())
+    monkeypatch.setattr(app.state.manager.artifact_gc, "due", lambda: False)
+    with TestClient(app) as client:
+        result = client.post("/api/artifact-gc/run?compact=1", json={"dry_run": True})
+        assert result.status_code == 200
+        data = result.json()
+        assert data["run_id"] is not None
+        assert "items" not in data["report"]
+        assert "candidate_count" in data["report"]
+        saved = client.get(f"/api/artifact-gc/runs/{data['run_id']}/summary")
+        assert saved.status_code == 200

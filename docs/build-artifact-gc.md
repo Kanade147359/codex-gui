@@ -1,7 +1,10 @@
 # Build artifact GC (P0)
 
 Open **Storage** (`/storage`) to inspect build caches, change retention, run a Dry Run,
-or review previous runs. Retention defaults to **5 days** and deletion defaults to
+or review previous runs. The summary and excluded-reason counts load by default.
+Directory rows remain collapsed and are fetched on demand in pages of 30, 50 or
+100, optionally filtered to candidates or excluded entries. UI startup and
+refresh never fetch all item rows or all historical report JSON blobs. Retention defaults to **5 days** and deletion defaults to
 **disabled**. The existing scheduler runs a scan at startup if due, then at most
 once per 24 hours (a manual run also resets that interval). When deletion is off,
 these scheduled runs are Dry Runs. Enabling deletion explicitly allows scheduled
@@ -27,6 +30,17 @@ candidate flag and exclusion codes. The console prints the counts/capacities and
 exclusion totals when `--output` is supplied. Output must be outside the data
 home and cannot overwrite a symlink. The UI's Dry Run additionally saves its
 audit record in the normal DB; neither form modifies cache contents.
+
+The UI reads `GET /api/artifact-gc/summary`, then requests
+`/api/artifact-gc/runs/{id}/summary` when selecting a historical run and
+`/api/artifact-gc/runs/{id}/items?kind=candidate&offset=0&limit=30` only
+when the detail panel opens. The POST `/api/artifact-gc/run?compact=1` returns
+summary metadata and a run ID without transmitting every discovered path.
+The legacy `GET /api/artifact-gc` and full POST response remain available
+for existing clients. Saved audit reports and GC decisions are unchanged.
+The Storage page identifies the GUI process's helper opt-in and distinguishes
+`更新` (reload the latest saved result) from `Dry Run` (start a new scan).
+A successful shell `--check` does not change the already-running GUI process.
 
 Run analysis in the host PID namespace. Inside a Codex sandbox or a container
 without a recognizable init process, process visibility is incomplete and

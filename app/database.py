@@ -1118,6 +1118,32 @@ class Database:
             rows = self._conn.execute("SELECT * FROM artifact_gc_runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [dict(row) for row in rows]
 
+    def gc_history_metadata(self, limit: int = 20) -> list[dict]:
+        """History without loading megabytes of item-level audit data."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, started_at, finished_at, dry_run, trigger, status, released_bytes "
+                "FROM artifact_gc_runs ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def gc_report(self, run_id: int) -> dict | None:
+        """Load exactly one audited GC report, on explicit request."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, report_json FROM artifact_gc_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def gc_latest_report(self) -> dict | None:
+        """Ignore the empty placeholder of an in-progress scan."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, report_json FROM artifact_gc_runs "
+                "WHERE report_json != '{}' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
     # ---------- rate-limit history ----------
 
     def add_rate_limits(self, **fields) -> None:
