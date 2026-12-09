@@ -59,21 +59,25 @@ def _namespaces(proc_root=Path("/proc")):
 
 
 
-def _mount_path(raw):
-    """Decode kernel mountinfo path fields into comparable, canonical Linux paths.
+def _mount_path(raw, *, allow_opaque_root=False):
+    """Decode Linux mountinfo paths without dropping unresolvable mount roots.
 
-    Kernel mountinfo is authoritative mount metadata, not a user-supplied path
-    to open. Reject invalid escapes and traversal, but tolerate repeated or
-    trailing separators found in some WSL/DrvFs mount records. Every mount
-    remains in the inventory after normalization, so a bind mount cannot
-    disappear from the safety check.
+    WSL may expose a mount root that is not a Linux absolute path. Preserve
+    that record with a None root, but only for the root field: a caller whose
+    GC root maps to that mount cannot be cleared; foreign mounts with the
+    same filesystem device are treated as busy. Invalid escapes, traversal,
+    NULs and relative mountpoints remain errors.
     """
     if re.search(rb"\\(?![0-7]{3})", raw):
         raise ValueError("invalid_mountinfo_escape")
     decoded = re.sub(rb"\\([0-7]{3})",
                      lambda match: bytes((int(match[1], 8),)), raw)
     path = os.fsdecode(decoded)
-    if not path.startswith("/") or "\x00" in path or ".." in path.split("/"):
+    if "\x00" in path or ".." in path.split("/"):
+        raise ValueError("invalid_mountinfo_path")
+    if not path.startswith("/"):
+        if allow_opaque_root:
+            return None
         raise ValueError("invalid_mountinfo_path")
     # POSIX normpath deliberately retains precisely two leading slashes;
     # Linux treats them identically to one. Normalize before overlap tests.
@@ -95,7 +99,8 @@ def _mounts(proc):
         if len(major_minor) != 2 or any(not part.isdigit() for part in major_minor):
             raise ValueError("invalid_mountinfo_device")
         result.append(((int(major_minor[0]), int(major_minor[1])),
-                       _mount_path(fields[3]), _mount_path(fields[4])))
+                       _mount_path(fields[3], allow_opaque_root=True),
+                       _mount_path(fields[4])))
     return result
 
 
@@ -116,6 +121,10 @@ def _host_mount_roots(roots, proc_root):
         if not matches:
             raise ValueError("unmapped_gc_root")
         entry = max(matches, key=lambda m: len(m[2]))
+        if entry[1] is None:
+            # Host path lies on a mount whose filesystem-relative root is
+            # opaque. Do not invent a mapping that could authorize deletion.
+            raise ValueError("unmapped_gc_root")
         suffix = path[len(entry[2]):].lstrip("/")
         mapped.append((entry[0], os.path.normpath(os.path.join(entry[1], suffix))))
     return mapped
@@ -152,7 +161,9 @@ def _foreign_mount_roots(proc, identity, host_ns, mapped):
             mount_readers[namespace] = thread
         for index, (device, gc_root) in enumerate(mapped):
             if any(mount_device == device
-                   and (_inside(mount_root, gc_root) or _inside(gc_root, mount_root))
+                   and (mount_root is None
+                        or _inside(mount_root, gc_root)
+                        or _inside(gc_root, mount_root))
                    for mount_device, mount_root, _ in mounts_by_namespace[namespace]):
                 busy.add(index)
     if identity[3] > 1:

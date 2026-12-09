@@ -226,6 +226,89 @@ def test_noncanonical_foreign_bind_mount_still_protects_managed_root(proc_tree):
     assert report["unknown"] is False and report["busy"] == [0]
 
 
+
+def test_mountinfo_relative_wsl_root_is_preserved_as_opaque():
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        mountinfo = Path(directory) / "mountinfo"
+        mountinfo.write_bytes(
+            b"1 0 8:1 / / rw - ext4 /dev/sda rw\n"
+            b"2 1 0:52 C: /mnt/c rw - 9p C: rw\n"
+        )
+        assert processes._mounts(Path(directory)) == [
+            ((8, 1), "/", "/"),
+            ((0, 52), None, "/mnt/c"),
+        ]
+
+
+def test_mountinfo_relative_mountpoint_is_not_accepted():
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        mountinfo = Path(directory) / "mountinfo"
+        mountinfo.write_bytes(b"2 1 0:52 C: mnt/c rw - 9p C: rw\n")
+        with pytest.raises(ValueError, match="invalid_mountinfo_path"):
+            processes._mounts(Path(directory))
+
+
+def test_opaque_host_mount_unrelated_to_gc_root_does_not_block(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    with (proc / "self" / "mountinfo").open("a") as output:
+        output.write("5 1 0:52 C: /mnt/c rw - 9p C: rw\n")
+    result = processes.observe([root], uid, proc_root=proc)
+    assert result["unknown"] is False and result["busy"] == []
+
+
+def test_opaque_host_mount_covering_gc_root_fails_closed(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    # This nested mountpoint covers a caller-supplied target root.
+    with (proc / "self" / "mountinfo").open("a") as output:
+        output.write(f"5 1 0:52 C: {root} rw - 9p C: rw\n")
+    result = processes.observe([root], uid, proc_root=proc)
+    assert result["unknown"] is True
+    assert result["errors"] == [
+        {"pid": 42, "reason": "host_mountinfo_unmapped_gc_root"}
+    ]
+
+
+def test_opaque_foreign_mount_same_device_marks_gc_root_busy(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    device = (proc / "self" / "mountinfo").read_text().split()[2]
+    (process / "mountinfo").write_text(
+        f"3 1 {device} C: /somewhere rw - 9p C: rw\n"
+    )
+    result = processes.observe([root], uid, proc_root=proc)
+    assert result["unknown"] is False and result["busy"] == [0]
+
+
+def test_opaque_foreign_mount_different_device_is_not_global_unknown(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns" / "mnt").unlink()
+    (process / "ns" / "mnt").symlink_to("mnt:[101]")
+    (process / "mountinfo").write_text(
+        "3 1 0:52 C: /somewhere rw - 9p C: rw\n"
+    )
+    result = processes.observe([root], uid, proc_root=proc)
+    assert result["unknown"] is False and result["busy"] == []
+
+
+@pytest.mark.parametrize("bad_root", [b"relative/../dir", b"relative\\nonnumeric", b"relative\\000nul"])
+def test_opaque_mount_root_invalid_escape_traversal_or_nul_still_fails(bad_root):
+    with pytest.raises(ValueError):
+        processes._mount_path(bad_root, allow_opaque_root=True)
+
+
 def test_foreign_mount_exposing_gc_root_is_busy_even_without_open_files(proc_tree):
     proc, uid, root, add = proc_tree
     process = add()
