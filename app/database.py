@@ -68,6 +68,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     codex_thread_id TEXT,
     last_turn_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_repo_created ON tasks(repository, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_name ON tasks(name COLLATE NOCASE);
 -- One row per completed Codex turn. The *_tokens columns are that turn's own usage;
 -- total_json is the thread total exactly as the CLI reported it (the baseline for the next turn).
 CREATE TABLE IF NOT EXISTS turns (
@@ -220,6 +224,31 @@ TASK_COLUMNS = (
     "completion_contract completion_checks semantic_result completion_pending "
     "evidence_result evidence_reason approval_source approved_at"
 ).split()
+
+# Deliberately omit prompts, completion artifacts, tool configuration and process/session state.
+TASK_LIST_COLUMNS = (
+    "id name repository branch model reasoning_effort service_tier status git_summary branch_deleted "
+    "created_at started_at finished_at last_turn_at context_tokens context_window context_guard compactions "
+    "status_detail task_outcome outcome_reason retry_count max_retries next_retry_at last_failure_message"
+).split()
+TASK_LIST_SORTS = {
+    "created_desc": "created_at DESC, rowid DESC", "created_asc": "created_at, rowid",
+    "name_asc": "name COLLATE NOCASE, rowid", "name_desc": "name COLLATE NOCASE DESC, rowid DESC",
+    "status": "status, created_at DESC, rowid DESC",
+}
+
+
+def _task_list_filter(repository: str, status: str, q: str) -> tuple[str, list]:
+    clauses, params = [], []
+    for column, value in (("repository", repository), ("status", status)):
+        if value:
+            clauses.append(f"{column} = ?")
+            params.append(value)
+    if q.strip():
+        pattern = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        clauses.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in ("id", "name", "repository", "branch")) + ")")
+        params.extend([pattern] * 4)
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
 
 # Columns added after the first release: (name, definition) applied to databases that lack them.
 # service_tier holds Codex's own id: "default" is Standard speed, "priority" is Fast.
@@ -800,6 +829,53 @@ class Database:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM tasks ORDER BY created_at DESC, rowid DESC").fetchall()
         return [dict(r) for r in rows]
+
+    def task_page(self, *, page: int = 1, page_size: int = 10, repository: str = "", status: str = "",
+                  q: str = "", sort: str = "created_desc") -> dict:
+        """A read snapshot: filter/count in SQL, then materialize only this page and its prerequisites.
+
+        Internal execution and legacy API callers intentionally keep using list_tasks().
+        """
+        if page < 1 or page_size not in (10, 30, 50) or sort not in TASK_LIST_SORTS or (status and status not in STATUSES):
+            raise ValueError("invalid task pagination parameters")
+        where, params = _task_list_filter(repository, status, q)
+        # BEGIN also pins a snapshot against writers using a separate Database connection.
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN")
+            counts = {r["status"]: r["n"] for r in self._conn.execute(
+                f"SELECT status, COUNT(*) AS n FROM tasks{where} GROUP BY status", params)}
+            total = sum(counts.values())
+            pages = max(1, (total + page_size - 1) // page_size)
+            page = min(page, pages)
+            tasks = [dict(r) for r in self._conn.execute(
+                f"SELECT {', '.join(TASK_LIST_COLUMNS)} FROM tasks{where} ORDER BY {TASK_LIST_SORTS[sort]} LIMIT ? OFFSET ?",
+                [*params, page_size, (page - 1) * page_size])]
+            repos = [r[0] for r in self._conn.execute("SELECT DISTINCT repository FROM tasks ORDER BY repository")]
+            ids = [t["id"] for t in tasks]
+            latest, edges, by_id, scheduled = {}, {}, {}, {}
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                # The UNIQUE(task_id, turn) index makes each latest-turn lookup bounded to that task.
+                for tid in ids:
+                    row = self._conn.execute("SELECT * FROM turns WHERE task_id = ? ORDER BY turn DESC LIMIT 1", (tid,)).fetchone()
+                    if row:
+                        latest[tid] = dict(row)
+                for row in self._conn.execute(
+                    "SELECT d.task_id, p.id, p.name, p.status, p.task_outcome, p.outcome_reason "
+                    "FROM task_dependencies d JOIN tasks p ON p.id = d.depends_on_task_id "
+                    f"WHERE d.task_id IN ({placeholders}) ORDER BY d.id", ids):
+                    edges.setdefault(row["task_id"], []).append(row["id"])
+                    by_id[row["id"]] = dict(row)
+                scheduled = {r["task_id"]: dict(r) for r in self._conn.execute(
+                    "SELECT task_id, COUNT(*) AS pending, SUM(status = 'ready') AS ready FROM scheduled_instructions "
+                    f"WHERE task_id IN ({placeholders}) AND status IN ({_in(SCHEDULED_WAITING)}) GROUP BY task_id", ids)}
+        return dict(tasks=tasks, counts=counts, total=total, page=page, page_size=page_size, total_pages=pages,
+                    repositories=repos, latest=latest, edges=edges, by_id=by_id, scheduled=scheduled)
+
+    def interrupted_task_ids(self, repository: str = "", q: str = "") -> list[str]:
+        where, params = _task_list_filter(repository, "interrupted", q)
+        with self._lock:
+            return [r[0] for r in self._conn.execute(f"SELECT id FROM tasks{where}", params)]
 
     def update_task(self, task_id: str, **fields) -> dict:
         if "status" in fields:

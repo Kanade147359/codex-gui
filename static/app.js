@@ -155,7 +155,9 @@ function initDashboard() {
   const formError = $("#form-error");
   const formOk = $("#form-ok");
   const filterEl = $("#repo-filter");
-  let allTasks = [];
+  let pageTasks = [], taskCounts = {}, repositories = [], taskPage = 1, totalPages = 1, taskTotal = 0;
+  let requestVersion = 0, activeRequest = null, pollTimer = null, searchTimer = null;
+  let lastTableHtml = "", pageClosed = false;
   let options = { models: [], default_model: "", default_effort: "", recommended_model: "", repos: [] };
 
   const store = {
@@ -163,19 +165,22 @@ function initDashboard() {
     set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
   };
   filterEl.dataset.want = store.get("repoFilter");
+  const pageSizeEl = $("#task-page-size"), searchEl = $("#task-search"), statusEl = $("#task-status"), sortEl = $("#task-sort");
+  pageSizeEl.value = ["10", "30", "50"].includes(store.get("taskPageSize")) ? store.get("taskPageSize") : "10";
 
   // ----- task table -----
 
   function renderTasks() {
-    const repos = [...new Set(allTasks.map((t) => t.repository))].sort();
+    const repos = repositories;
     const want = filterEl.dataset.want;
-    filterEl.innerHTML = `<option value="">All repositories</option>` +
+    const repoHtml = `<option value="">All repositories</option>` +
+      (want && !repos.includes(want) ? `<option value="${esc(want)}" selected>${esc(repoName(want))} — ${esc(want)}</option>` : "") +
       repos.map((r) => `<option value="${esc(r)}" ${r === want ? "selected" : ""}>${esc(repoName(r))} — ${esc(r)}</option>`).join("");
-    if (!repos.includes(want)) filterEl.dataset.want = "";
-    const tasks = filterEl.dataset.want ? allTasks.filter((t) => t.repository === filterEl.dataset.want) : allTasks;
+    if (filterEl.innerHTML !== repoHtml) filterEl.innerHTML = repoHtml;
+    const tasks = pageTasks;
     window.MobileUI?.renderTasks(tasks);
 
-    $("#tasks-body").innerHTML = tasks.length
+    const tableHtml = tasks.length
       ? tasks.map((t) => `
         <tr data-id="${esc(t.id)}">
           <td class="wrap task-name"><a href="/tasks/${esc(t.id)}">${esc(t.name)}</a>${scheduledBadge(t)}</td>
@@ -189,8 +194,9 @@ function initDashboard() {
           <td data-label="Branch"><div class="task-value">${esc(t.branch)}${t.branch_deleted ? " (deleted)" : ""}</div></td>
           <td data-label="Created"><div class="task-value">${esc(dt(t.created_at))}</div></td>
         </tr>`).join("")
-      : `<tr><td colspan="10" class="muted">No tasks yet. Click "+ New Task".</td></tr>`;
-    const n = (k) => tasks.filter((t) => t.status === k).length;
+      : `<tr><td colspan="10" class="muted">No matching tasks. Adjust filters or click "+ New Task".</td></tr>`;
+    if (lastTableHtml !== tableHtml) { $("#tasks-body").innerHTML = tableHtml; lastTableHtml = tableHtml; }
+    const n = (k) => taskCounts[k] || 0;
     const active = n("queued") + n("starting") + n("running");
     $("#running-count").textContent = active;
     const nInt = n("interrupted");
@@ -200,7 +206,10 @@ function initDashboard() {
       `Running: <b>${active}</b> &nbsp; Completed: <b>${n("completed")}</b> &nbsp; Failed: <b>${n("failed")}</b>` +
       ` &nbsp; Waiting for quota: <b>${n("waiting-for-quota")}</b>` +
       ` &nbsp; Waiting: <b>${n("waiting_dependencies") + n("retry_wait")}</b> &nbsp; Blocked: <b>${n("blocked")}</b>` +
-      ` &nbsp; Stopped: <b>${n("stopped") + n("interrupted")}</b> &nbsp; Total: <b>${tasks.length}</b>`;
+      ` &nbsp; Stopped: <b>${n("stopped") + n("interrupted")}</b> &nbsp; Total: <b>${taskTotal}</b>`;
+    $("#task-page-info").textContent = `Page ${taskPage} / ${totalPages} · ${taskTotal} tasks`;
+    $("#task-prev").disabled = taskPage <= 1;
+    $("#task-next").disabled = taskPage >= totalPages;
   }
 
   // "Scheduled: 3 · Ready: 1" under the name: only a hint, the details are in Task Detail.
@@ -339,29 +348,61 @@ function initDashboard() {
     $("#repo-agents").textContent = !a ? "unknown" : (a.found ? "found" : "not found") + (a.nested.length ? ` (+${a.nested.length} nested)` : "");
   }
   $("#resume-all-btn").addEventListener("click", async () => {
-    const ids = allTasks.filter((t) => t.status === "interrupted" && (!filterEl.dataset.want || t.repository === filterEl.dataset.want)).map((t) => t.id);
-    if (!ids.length || !confirm(`Resume ${ids.length} interrupted task(s) in their existing Codex threads?\n\nTasks without a recorded session need Start New Session and are skipped.`)) return;
+    const count = taskCounts.interrupted || 0;
+    if (!count || !confirm(`Resume ${count} interrupted task(s) matching the current filters in their existing Codex threads?\n\nTasks without a recorded session need Start New Session and are skipped.`)) return;
     try {
-      const r = await api("POST", "/api/tasks/resume-interrupted", { task_ids: ids });
+      const r = await api("POST", "/api/tasks/resume-interrupted", { repository: filterEl.dataset.want, q: searchEl.value });
       if (r.skipped.length) alert(`Resumed ${r.resumed.length}. Skipped ${r.skipped.length}:\n` + r.skipped.map((x) => `${x.id}: ${x.reason}`).join("\n"));
     } catch (e) { alert(e.message); }
     refresh();
   });
   $("#repo-new-btn").addEventListener("click", () => $("#new-task-btn").click());
 
+  function pageQuery() {
+    return new URLSearchParams({page: taskPage, page_size: pageSizeEl.value,
+      repository: filterEl.dataset.want, status: statusEl.value, q: searchEl.value, sort: sortEl.value}).toString();
+  }
   async function refresh() {
+    clearTimeout(pollTimer);
+    const version = ++requestVersion, query = pageQuery();
+    activeRequest?.abort();
+    const controller = new AbortController();
+    activeRequest = controller;
     try {
-      allTasks = (await api("GET", "/api/tasks")).tasks;
+      const response = await fetch("/api/tasks/page?" + query, {signal: controller.signal});
+      const data = await response.json();
+      if (!response.ok) throw new Error(errText(data));
+      if (version !== requestVersion || query !== pageQuery()) return;
+      pageTasks = data.tasks; taskCounts = data.counts; repositories = data.repositories;
+      taskPage = data.page; totalPages = data.total_pages; taskTotal = data.total;
+      $("#task-list-error").textContent = "";
       renderTasks();
     } catch (e) {
-      $("#summary").textContent = "cannot reach server: " + e.message;
+      if (e.name !== "AbortError" && version === requestVersion) $("#task-list-error").textContent = "Cannot update tasks: " + e.message;
+    } finally {
+      if (version === requestVersion && !pageClosed) pollTimer = setTimeout(refresh, 2000);
     }
   }
+
+  function resetPage() { taskPage = 1; refresh(); }
+  pageSizeEl.addEventListener("change", () => { store.set("taskPageSize", pageSizeEl.value); resetPage(); });
+  statusEl.addEventListener("change", resetPage);
+  sortEl.addEventListener("change", resetPage);
+  searchEl.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    taskPage = 1;
+    activeRequest?.abort();
+    searchTimer = setTimeout(refresh, 250);
+  });
+  $("#task-prev").addEventListener("click", () => { if (taskPage > 1) { taskPage--; refresh(); } });
+  $("#task-next").addEventListener("click", () => { if (taskPage < totalPages) { taskPage++; refresh(); } });
+  window.addEventListener("pagehide", () => { pageClosed = true; clearTimeout(pollTimer); clearTimeout(searchTimer); activeRequest?.abort(); });
+  window.addEventListener("pageshow", (event) => { if (event.persisted) { pageClosed = false; refresh(); } });
 
   filterEl.addEventListener("change", () => {
     filterEl.dataset.want = filterEl.value;
     store.set("repoFilter", filterEl.value);
-    renderTasks();
+    resetPage();
     renderRepoBar();
   });
   $("#tasks-body").addEventListener("click", (ev) => {
@@ -590,14 +631,21 @@ function initDashboard() {
   }
   // ----- run after other tasks -----
 
-  function renderDepChoices() {
-    $("#deps-list").innerHTML = allTasks.map((t) =>
+  async function renderDepChoices() {
+    if (f.run_mode.value !== "after") return;
+    const host = $("#deps-list");
+    host.textContent = "Loading dependencies…";
+    try {
+      const tasks = (await api("GET", "/api/tasks")).tasks;
+      host.innerHTML = tasks.map((t) =>
       `<label class="check"><input type="checkbox" name="dep" value="${esc(t.id)}"> ${esc(t.name)} ` +
       `<span class="muted">${esc(repoName(t.repository))} · ${esc(taskStatusText(t))}</span></label>`).join("") ||
       `<span class="muted">No tasks yet.</span>`;
+    } catch (e) { host.textContent = "Cannot load dependencies: " + e.message; }
   }
   form.querySelectorAll('input[name="run_mode"]').forEach((r) => r.addEventListener("change", () => {
     $("#deps-box").hidden = f.run_mode.value !== "after";
+    if (f.run_mode.value === "after") renderDepChoices();
   }));
 
   f.repository.addEventListener("change", loadRefs);
@@ -700,7 +748,6 @@ function initDashboard() {
 
   loadOptions().then(() => { renderTasks(); });
   refresh();
-  setInterval(refresh, 2000);
   refreshLimits();
   setInterval(refreshLimits, 15000);
   refreshAccount();

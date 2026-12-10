@@ -26,7 +26,7 @@ def task_responses(c, task_id):
     return {
         f"/api/tasks/{task_id}": c.get(f"/api/tasks/{task_id}").json(), f"/api/tasks/{task_id}/log": {"entries": [], "offset": 0},
         f"/api/tasks/{task_id}/usage": c.get(f"/api/tasks/{task_id}/usage").json(), f"/api/tasks/{task_id}/git": c.get(f"/api/tasks/{task_id}/git").json(),
-        f"/api/tasks/{task_id}/attempts": c.get(f"/api/tasks/{task_id}/attempts").json(), "/api/tasks": c.get("/api/tasks").json(),
+        f"/api/tasks/{task_id}/attempts": c.get(f"/api/tasks/{task_id}/attempts").json(), "/api/tasks": c.get("/api/tasks").json(), "/api/tasks/page": c.get("/api/tasks/page").json(),
         "/api/options": c.get("/api/options").json(), "/api/limits": {"available": False}}
 
 
@@ -61,7 +61,7 @@ def test_task_detail_and_dashboard_show_scheduled_instructions(git_repo, setting
             assert bad not in items
 
         dash = run_page(tmp_path, "dashboard", "", {
-            "/api/tasks": c.get("/api/tasks").json(), "/api/options": c.get("/api/options").json(), "/api/limits": {"available": False},
+            "/api/tasks": c.get("/api/tasks").json(), "/api/tasks/page": c.get("/api/tasks/page").json(), "/api/options": c.get("/api/options").json(), "/api/limits": {"available": False},
             "/api/efficiency": c.get("/api/efficiency").json(), "/api/repos": {"repos": []},
             "/api/repo-info": {"git": {"label": "clean"}, "agents_md": {"found": False, "nested": []}}})
         rows = dash["html"]["#tasks-body"]

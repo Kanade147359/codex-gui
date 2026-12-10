@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Literal, Optional, Union
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -133,6 +133,8 @@ class LoginRequest(BaseModel):
 
 class ResumeRequest(BaseModel):
     task_ids: Optional[list[str]] = None
+    repository: str = ""
+    q: str = ""
 
 
 class Instruction(BaseModel):
@@ -274,6 +276,17 @@ async def create_task(request: Request, body: NewTask):
         raise api_error(e)
 
 
+@router.get("/api/tasks/page")
+async def task_page_data(request: Request, page: int = Query(1, ge=1), page_size: int = 10,
+                         repository: str = "", status: str = "", q: str = Query("", max_length=200),
+                         sort: str = "created_desc"):
+    try:
+        return await run_in_threadpool(manager(request).task_page_view, page=page, page_size=page_size,
+                                      repository=repository, status=status, q=q, sort=sort)
+    except ValueError as e:
+        raise HTTPException(422, detail=str(e)) from e
+
+
 @router.get('/dependencies', response_class=HTMLResponse)
 async def graph_page(request: Request):
     return TEMPLATES.TemplateResponse(request, 'graph.html', {})
@@ -406,7 +419,11 @@ async def get_efficiency(request: Request, period: Literal["today", "7d", "lifet
 @router.post("/api/tasks/resume-interrupted")
 async def resume_interrupted(request: Request, body: ResumeRequest):
     """Continue interrupted tasks in their existing Codex threads (all of them unless task_ids is given)."""
-    return await manager(request).resume_interrupted(body.task_ids)
+    m = manager(request)
+    ids = body.task_ids
+    if ids is None and (body.repository or body.q):
+        ids = m.db.interrupted_task_ids(body.repository, body.q)
+    return await m.resume_interrupted(ids)
 
 
 @router.post("/api/tasks/{task_id}/messages")
