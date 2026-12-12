@@ -216,3 +216,9 @@ print("started", flush=True)
             release.touch()
 
     asyncio.run(scenario())
+
+
+def test_bounded_cleanup_preserves_success_after_flushing_stdin():
+    cmd = [sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"]
+    result = asyncio.run(run_bounded(cmd, stdin="x" * 2_000_000, json_stdout=True, timeout=5))
+    assert result == (0, "2000000\n", False)
