@@ -732,6 +732,24 @@ def test_pending_scheduled_instruction_protects_completed_task(environment):
     assert 'task_active_or_waiting' in report['items'][0]['reasons']
 
 
+def test_no_payload_read_for_unobservable_cache(environment, monkeypatch):
+    _, _, root, now, _ = environment
+    output = cache(root, now) / "debug/deps/libdemo.rlib"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delattr(os, "O_NOATIME", raising=False)
+    opened = []
+    original = os.open
+    def record(path, *args, **kwargs):
+        if path == output:
+            opened.append(path)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(os, "open", record)
+    before = output.stat().st_atime_ns
+    report = scan(environment, probe=lambda roots: (set(), True))
+    assert report["candidate_count"] == 0 and report["excluded_reasons"]["process_inspection_unavailable"]
+    assert not opened and output.stat().st_atime_ns == before
+
+
 def test_unknown_process_visibility_protects_artifacts(environment, monkeypatch):
     _, _, root, now, _ = environment
     cache(root, now)

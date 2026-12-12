@@ -528,6 +528,28 @@ def test_dangling_storage_link_does_not_substitute_parent_capacity(tmp_path):
     assert storage.disk_state(link / "scratch")["error"]
 
 
+def test_no_payload_read_on_unsupported_process_host(scratch, monkeypatch):
+    import sys
+    collector, _, payload, _ = scratch
+    output = payload / "temporary.bin"
+    old = output.stat().st_mtime_ns - 3600 * 10**9
+    os.utime(output, ns=(old, old))
+    collector.probe = lambda roots: (set(), True)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delattr(os, "O_NOATIME", raising=False)
+    opened = []
+    original = os.open
+    def record(path, *args, **kwargs):
+        if path == output:
+            opened.append(path)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(os, "open", record)
+    for _ in range(2):
+        report = collector.collect(True, 5)
+        assert report["candidate_count"] == 0 and report["excluded_reasons"]["process_inspection_unavailable"]
+    assert not opened and output.stat().st_atime_ns == old
+
+
 def test_missing_proc_keeps_owned_scratch(scratch, tmp_path, monkeypatch):
     from app import gc_processes
 

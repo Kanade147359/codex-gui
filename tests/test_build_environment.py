@@ -286,6 +286,21 @@ def test_ccache_shims_cover_cross_compilers_without_changing_compiler_arguments(
     assert env["PATH"].endswith(os.pathsep + str(binaries))
 
 
+def test_ccache_shims_track_compiler_set(build_setup):
+    base, binaries, settings = build_setup
+    native_cache(binaries)
+    build = BuildEnvironment(settings)
+    def shims(tid):
+        return Path(build.prepare(task(base, tid))["build_env"]["PATH"].split(os.pathsep)[0])
+    original = shims("one")
+    (binaries / "clang-18").rename(base / "removed")
+    reduced = shims("two")
+    assert not (reduced / "clang-18").exists() and (reduced / "gcc").is_symlink()
+    assert (original / "clang-18").is_symlink()
+    (base / "removed").rename(binaries / "clang-18")
+    assert shims("three") == original
+
+
 def test_relocated_ccache_gets_new_shims_without_breaking_old_tasks(build_setup, monkeypatch):
     base, binaries, settings = build_setup
     native_cache(binaries)

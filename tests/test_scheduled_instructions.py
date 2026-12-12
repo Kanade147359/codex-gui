@@ -255,6 +255,69 @@ def test_legacy_scheduled_retry_respects_reservation(db, make_manager, tmp_path,
     go(scenario())
 
 
+def test_ambiguous_legacy_claim_requires_owner(db, make_manager, tmp_path, monkeypatch):
+    from app import database
+    monkeypatch.setattr(database, "now_iso", lambda: "2026-12-01T00:00:00Z")
+    manager = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    for _ in range(2):
+        sid = sched(db, prompt="duplicate")
+        manager.tick()
+        assert st(db, sid) == "running"
+        db.set_status("x", "starting")
+        db.set_status("x", "failed", pending_turn=json.dumps(
+            dict(prompt="duplicate", resume_thread=THREAD, trigger="manual_retry")))
+        manager._tick_scheduled()
+        assert st(db, sid) == "failed"
+        if _ == 0:
+            settle(db, "x", "completed")
+    calls = []
+    manager._launch = lambda tid, turn: calls.append(turn)
+    with pytest.raises(TaskError):
+        go(manager.retry_task("x"))
+    assert not calls and st(db, sid) == "failed" and db.get_task("x")["status"] == "failed"
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_legacy_claim_order_uses_reservation_not_id(db, make_manager, settings, tmp_path, monkeypatch, released):
+    from app import database
+    monkeypatch.setattr(database, "now_iso", lambda: "2026-12-01T00:00:00Z")
+    first = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a", status="running")
+    earlier = sched(db, deps=["a"], prompt="delayed")
+    later = sched(db, prompt="immediate")
+    first.tick()
+    assert st(db, later) == "running"
+    settle(db, "x", "completed")
+    db.update_task("x", task_outcome="success")
+    db.set_status("a", "completed")
+    first.tick()
+    assert st(db, later) == "completed" and st(db, earlier) == "running"
+    assert db.get_scheduled(earlier)["started_at"] == db.get_scheduled(later)["started_at"]
+    db.set_status("x", "starting")
+    pending = json.dumps(dict(prompt="delayed", resume_thread=THREAD, trigger="auto_retry"))
+    db.set_status("x", "retry_wait", pending_turn=pending)
+    if released:
+        go(first.set_auto_retry("x", enabled=False))
+        first._tick_scheduled()
+        assert st(db, earlier) == "failed"
+    first.detach()
+    settle(db, "a", "running")
+    Database(settings.db_path).close()
+    second = make_manager()
+    launches = []
+    second._launch = lambda tid, turn: launches.append(turn)
+    async def scenario():
+        await second.retry_task("x")
+        assert not launches
+        settle(db, "a", "completed")
+        second._tick_queue()
+        assert len(launches) == 1 and launches[0].scheduled_id == earlier
+        await second.shutdown()
+    go(scenario())
+
+
 @pytest.mark.parametrize("status", ["queued", "retry_wait"])
 def test_upgrade_restores_previously_requeued_scheduled_retry(db, make_manager, tmp_path, settings, status):
     first = make_manager()
