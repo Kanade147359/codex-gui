@@ -1699,6 +1699,67 @@ def test_relative_cargo_home_is_task_local(environment, monkeypatch, kind):
     assert path.exists() and result["released_bytes"] == 0
 
 
+@pytest.mark.parametrize("kind", ["target", "scratch"])
+def test_unrelated_telemetry_during_claim_preserves_gc_progress(environment, monkeypatch, kind):
+    settings, db, root, now, _ = environment
+    _other_task(environment)
+    if kind == "target":
+        path = cache(root, now)
+    else:
+        path = _scratch(settings, root)
+        (path / "scratch.bin").write_bytes(b"x" * 8192)
+    updates = []
+
+    def probe(roots):
+        if not path.exists():
+            updates.append(len(updates) + 1)
+            db.update_task("other", context_tokens=updates[-1], context_window=10000)
+        return set(), False
+
+    monkeypatch.setattr(gc, "process_usage", probe)
+    report = _collection(environment).run(False, "storage_pressure")
+    assert updates and db.get_task("other")["context_tokens"] == updates[-1]
+    assert report["released_bytes"] >= 8192 and not path.exists()
+    assert report["status"] == "completed"
+
+
+@pytest.mark.parametrize("kind", ["target", "scratch"])
+def test_deletion_backlog_bounds_full_inventories(environment, monkeypatch, kind):
+    settings, db, root, now, task = environment
+    paths = []
+    for index in range(10):
+        parent = (root if kind == "target" else root.parent) / f"crate-{index}"
+        parent.mkdir()
+        if kind == "target":
+            (parent / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\n')
+            paths.append(cache(parent, now))
+        else:
+            db.create_task(id=parent.name, name=parent.name, repository=task["repository"],
+                           worktree=str(parent), branch=parent.name, base_ref="main", base_sha="abc",
+                           prompt="ok", created_at=gc.iso(now - 9 * gc.DAY), status="completed",
+                           task_outcome="success", finished_at=gc.iso(now - 6 * gc.DAY))
+            paths.append(_scratch(settings, parent))
+            (paths[-1] / "payload").write_bytes(b"x" * 8192)
+    service = _collection(environment)
+    calls = []
+    original = gc.Scanner.discover
+    monkeypatch.setattr(gc.Scanner, "discover", lambda scanner: calls.append(1) or original(scanner))
+    assert service.run(True)["candidate_count"] == 10
+    calls.clear()
+    first = service.run(False)
+    assert len(calls) <= 2 + 2 * 8
+    assert first["status"] == "partial" and first["excluded_reasons"]["deferred_to_next_run"] == 2
+    remaining = [path for path in paths if path.exists()]
+    assert len(remaining) == 2 and sum(bool(row.get("deleted")) for row in first["items"]) == 8
+    # Every later pass must still refresh reverse references.
+    link = root / "consumer"
+    link.symlink_to(remaining[0])
+    second = service.run(False)
+    assert second["status"] == "completed" and remaining[0].exists() and not remaining[1].exists()
+    link.unlink()
+    assert service.run(False)["released_bytes"] >= 8192 and not remaining[0].exists()
+
+
 def test_pending_inputs_snapshot_uses_source_index(environment):
     _, db, *_ = environment
     with db._conn:
