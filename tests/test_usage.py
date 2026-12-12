@@ -1,6 +1,17 @@
 import pytest
 
-from app.usage import cache_hit_rate, extract_usage, turn_delta
+from app.usage import (
+    cache_hit_rate,
+    context_status,
+    extract_usage,
+    is_quota_error,
+    parse_rate_limits,
+    parse_token_usage,
+    quota_exhausted,
+    turn_delta,
+    window_kind,
+    window_label,
+)
 
 FULL = {"input_tokens": 14240, "cached_input_tokens": 11776, "cache_write_input_tokens": 0,
         "output_tokens": 5, "reasoning_output_tokens": 0}
@@ -64,6 +75,41 @@ def test_optional_counter_returning_after_a_gap_is_not_a_turn_delta():
         "reasoning_output_tokens"] == 1
 
 
+def snapshot(inp, out, cached, reasoning):
+    return {"input_tokens": inp, "output_tokens": out, "cached_input_tokens": cached,
+            "reasoning_output_tokens": reasoning}
+
+
+def test_subset_recovery_never_exceeds_this_turn_or_dirties_the_next_baseline():
+    original = snapshot(100, 15, 80, 10)
+    missing = snapshot(110, 16, 0, 0)
+    restored = snapshot(120, 17, 90, 12)
+    for before, after in [(original, missing), (missing, restored)]:
+        assert turn_delta(after, before) == ({"input_tokens": 10, "output_tokens": 1,
+                                               "cached_input_tokens": 0}, False)
+    assert turn_delta(snapshot(130, 20, 95, 13), restored) == (snapshot(10, 3, 5, 1), False)
+
+
+def test_single_counter_reset_does_not_recount_the_other_counter():
+    previous = snapshot(10000, 50, 8000, 10)
+    output_reset = snapshot(10050, 8, 8010, 3)
+    assert turn_delta(output_reset, previous) == (snapshot(50, 8, 10, 3), True)
+    input_reset = snapshot(30, 55, 5, 12)
+    assert turn_delta(input_reset, previous) == (snapshot(30, 5, 5, 2), True)
+
+
+def test_legacy_row_does_not_display_impossible_subsets():
+    from collections import defaultdict
+
+    from app.task_manager import TaskManager
+
+    row = defaultdict(lambda: None, input_tokens=10, output_tokens=1, cached_input_tokens=90, reasoning_output_tokens=12)
+    view = TaskManager.present_turn(row)
+    assert all(view[key] is None for key in ("uncached_input_tokens", "cached_input_tokens",
+                                             "cache_hit_rate", "reasoning_output_tokens"))
+    assert row["cached_input_tokens"] == 90 and row["reasoning_output_tokens"] == 12
+
+
 def test_cache_hit_rate():
     assert cache_hit_rate(42531, 39872) == pytest.approx(93.748, abs=0.001)
     assert cache_hit_rate(100, 0) == 0
@@ -72,10 +118,6 @@ def test_cache_hit_rate():
 
 
 # ---------- app-server token usage ----------
-
-from app.usage import (  # noqa: E402
-    context_status, is_quota_error, parse_rate_limits, parse_token_usage, quota_exhausted, window_kind, window_label,
-)
 
 # shape of a real thread/tokenUsage/updated of codex-cli 0.159.2 (gpt-6.1-sol)
 TOKEN_USAGE = {
@@ -181,38 +223,3 @@ def test_quota_exhaustion_is_only_what_codex_says():
 def test_quota_error_kinds():
     assert is_quota_error("usageLimitExceeded") and is_quota_error("rateLimitExceeded")
     assert not is_quota_error("contextWindowExceeded") and not is_quota_error("other") and not is_quota_error(None)
-
-
-def test_subset_recovery_never_exceeds_this_turn_or_dirties_the_next_baseline():
-    def snapshot(inp, out, cached, reasoning):
-        return dict(input_tokens=inp, output_tokens=out, cached_input_tokens=cached,
-                    reasoning_output_tokens=reasoning)
-
-    original = snapshot(100, 15, 80, 10)
-    missing = snapshot(110, 16, 0, 0)
-    restored = snapshot(120, 17, 90, 12)
-    for before, after in [(original, missing), (missing, restored)]:
-        assert turn_delta(after, before) == ({"input_tokens": 10, "output_tokens": 1,
-                                               "cached_input_tokens": 0}, False)
-    assert turn_delta(snapshot(130, 20, 95, 13), restored) == (snapshot(10, 3, 5, 1), False)
-
-
-def test_single_counter_reset_does_not_recount_the_other_counter():
-    previous = dict(input_tokens=10000, cached_input_tokens=8000, output_tokens=50, reasoning_output_tokens=10)
-    output_reset = dict(input_tokens=10050, cached_input_tokens=8010, output_tokens=8, reasoning_output_tokens=3)
-    assert turn_delta(output_reset, previous) == (dict(input_tokens=50, cached_input_tokens=10,
-                                                       output_tokens=8, reasoning_output_tokens=3), True)
-    input_reset = dict(input_tokens=30, cached_input_tokens=5, output_tokens=55, reasoning_output_tokens=12)
-    assert turn_delta(input_reset, previous) == (dict(input_tokens=30, cached_input_tokens=5,
-                                                      output_tokens=5, reasoning_output_tokens=2), True)
-
-
-def test_legacy_row_does_not_display_impossible_subsets():
-    from collections import defaultdict
-    from app.task_manager import TaskManager
-
-    row = defaultdict(lambda: None, input_tokens=10, output_tokens=1, cached_input_tokens=90, reasoning_output_tokens=12)
-    view = TaskManager.present_turn(row)
-    assert all(view[key] is None for key in ("uncached_input_tokens", "cached_input_tokens",
-                                             "cache_hit_rate", "reasoning_output_tokens"))
-    assert row["cached_input_tokens"] == 90 and row["reasoning_output_tokens"] == 12
