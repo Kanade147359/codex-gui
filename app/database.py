@@ -1143,7 +1143,7 @@ class Database:
                 raise InvalidTransition("task changed during scheduled retry")
         self._notify(task_id, task["status"], "queued")
 
-    def block_unstarted_scheduled(self, sid, task):
+    def block_unstarted_scheduled(self, sid, task, on_block):
         """A final dependency failure releases the thread without reporting success."""
         reason = "Scheduled instruction blocked before launch by a failed prerequisite."
         try:
@@ -1159,6 +1159,14 @@ class Database:
                     (now_iso(), reason, reason, task["id"], task["pending_turn"]))
                 if not idle.rowcount:
                     raise _Rollback()
+                # Keep the record for history, but an unsent instruction must
+                # not appear in a future implementation's acceptance criteria.
+                self._conn.execute("""UPDATE task_messages SET kind = 'blocked_scheduled_instruction'
+                    WHERE id = (SELECT max(id) FROM task_messages WHERE task_id = ?
+                        AND kind = 'scheduled_instruction'
+                        AND prompt = (SELECT prompt FROM scheduled_instructions WHERE id = ?))""",
+                    (task["id"], sid))
+                on_block(self._conn, task["id"], reason)
         except _Rollback:
             return
         self._notify(task["id"], "queued", "completed")

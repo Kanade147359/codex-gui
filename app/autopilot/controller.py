@@ -328,6 +328,20 @@ class Autopilot:
             self.finish_owner_turn(task, scheduled=_scheduled)
         return True
 
+    @staticmethod
+    def block_scheduled_owner_turn(connection, task_id, reason):
+        """Cancel an unsent owner turn in the transaction that releases its thread."""
+        node = connection.execute("SELECT id, generation FROM ap_nodes WHERE task_id=?", (task_id,)).fetchone()
+        if node is None:
+            return
+        connection.execute("""UPDATE ap_operations SET state='cancelled'
+            WHERE node_id=? AND generation=? AND kind='owner_turn' AND state='reserved'""",
+            (node["id"], node["generation"]))
+        # The prior acceptance cannot certify new requirements. Wait for
+        # an explicit owner turn instead of submitting an empty result.
+        connection.execute("""UPDATE ap_nodes SET state='blocked_scope', reason=?
+            WHERE id=? AND state='implementing'""", (reason, node["id"]))
+
     def finish_owner_turn(self, task, *, scheduled=False):
         """Notify dispatch only after the caller's surrounding transaction has committed."""
         node = self.ledger.node_for_task(task["id"])

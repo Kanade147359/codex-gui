@@ -129,8 +129,10 @@ Cargo metadata reads require no-atime support so a preview cannot extend
 retention. On Linux, reverse links and configured paths are compared by
 device and filesystem-relative path as well as by resolved name. This covers
 external bind aliases in the observer's mount namespace, including mounts
-below referenced directories. A change to the mapping during verification
-invalidates the plan.
+below referenced directories. A newer parent mount can hide an older child
+mount without removing it from mountinfo. The observer considers all covering
+mounts, so an ambiguous alias can retain extra data. A change to the mapping
+during verification invalidates the plan.
 
 The collector binds the file list, device and inode, ownership, times, keep
 locations, Git index and reference sources to an in-memory plan. Git inputs

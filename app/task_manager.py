@@ -932,6 +932,16 @@ class TaskManager:
                             await git.create_worktree(repo, wt, task["branch"], sha)
                 except git.GitError as e:
                     return recovery.classify_git_error(str(e))
+        elif task["checkout_pinned"] and self._pending_turn(task).first_launch:
+            # Shutdown or a dependency wait can leave a completed checkout
+            # queued without ever starting Codex. Its original pin still applies.
+            repo, wt = task["repository"], Path(task["worktree"])
+            try:
+                if (wt != worktree_path(self.settings.worktrees_dir, repo, task["id"])
+                        or not await git.matches_checkout(repo, wt, task["branch"], task["base_sha"])):
+                    return Failure("git_invalid", recovery.NON_RETRYABLE, "queued checkout no longer matches its pin")
+            except git.GitError as e:
+                return recovery.classify_git_error(str(e))
         if task["worktree_removed"] or not os.path.isdir(task["worktree"]):
             return Failure("worktree_missing", recovery.NON_RETRYABLE,
                            "the worktree no longer exists; it is not recreated automatically")
@@ -2143,7 +2153,7 @@ class TaskManager:
         elif task["status"] == "queued" and not task["claimed_by"]:
             turn = self._pending_turn(task)
             if turn.scheduled_launch and turn.scheduled_id in (None, row["id"]):
-                self.db.block_unstarted_scheduled(row["id"], task)
+                self.db.block_unstarted_scheduled(row["id"], task, self.autopilot.block_scheduled_owner_turn)
         elif task["status"] == "completed":
             self.db.finish_scheduled(row["id"], "completed" if task["task_outcome"] == "success" else "failed",
                                     "" if task["task_outcome"] == "success" else task["outcome_reason"])

@@ -132,14 +132,18 @@ def _host_mount_roots(roots, mounts):
     mapped = {}
     for index, root in enumerate(roots):
         path = str(root)
-        entry = _covering_mount(path, mounts, "unmapped_gc_root")
-        if entry[1] is None:
-            # Host path lies on a mount whose filesystem-relative root is
-            # opaque. Do not invent a mapping that could authorize deletion.
-            raise ValueError("unmapped_gc_root")
-        suffix = path[len(entry[2]):].lstrip("/")
-        key = os.path.normpath(os.path.join(entry[1], suffix))
-        mapped.setdefault(entry[0], {}).setdefault(key, []).append(index)
+        _covering_mount(path, mounts, "unmapped_gc_root")
+        # An older child mount can be hidden by a later overmount of
+        # its parent. Include every possible translation of the host
+        # name, including for references whose leaf does not yet exist.
+        for device, source, mountpoint in mounts:
+            if not _inside(path, mountpoint):
+                continue
+            if source is None:
+                raise ValueError("unmapped_gc_root")
+            suffix = path[len(mountpoint):].lstrip("/")
+            key = os.path.normpath(os.path.join(source, suffix))
+            mapped.setdefault(device, {}).setdefault(key, []).append(index)
     return mapped
 
 

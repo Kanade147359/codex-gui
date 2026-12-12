@@ -226,6 +226,21 @@ python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py \
   -k 'git_exclusion_inputs or stop_during_git_add or completed_deferred_checkout'
 ```
 
+## Independent review of 3af0922
+
+Six cases in `8ebd5c6` reproduced three P1 findings. A requeued first
+launch must still match its pinned Git registration, branch and commit.
+Ordinary untracked changes survive. Mount translation includes ancestors
+that may obscure a descendant mount in both collectors. If a prerequisite
+fails before a scheduled instruction launches, the transaction also cancels
+its Autopilot operation and blocks the node for owner action. Its unsent
+prompt remains in history outside the acceptance criteria.
+
+```sh
+python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py tests/test_autopilot.py \
+  -k 'external_bind_reverse or stop_during_git_add or revoked_scheduled_owner or T11_scheduled'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed
