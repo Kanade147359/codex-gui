@@ -146,8 +146,8 @@ async def run_bounded(argv, *, cwd=None, env=None, timeout=300, stdin=None, on_s
         if transport:
             for fd in (0, 1, 2):
                 pipe = transport.get_pipe_transport(fd)
-                if pipe is not None and not pipe.is_closing():
-                    if fd == 0:
+                if pipe is not None:
+                    if fd == 0 and pipe.get_write_buffer_size():
                         pipe.abort()  # Do not flush to a helper that stopped reading.
                     else:
                         pipe.close()
