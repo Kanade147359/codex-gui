@@ -621,12 +621,14 @@ class Scanner:
                     plan.inventory.git_sources[repository] = inputs
                     for source in inputs:
                         plan.inventory.watch(source)  # absence is evidence too
-            repository = Path(row["worktrees"][-1]["path"])
-            # Ignore rules are necessary, never sufficient, evidence. Never delete tracked/modified source.
-            relative = str(path.relative_to(repository))
-            if git(repository, "ls-files", "-z", "--", relative):
-                reasons.append("git_tracked_artifact")
-            if git(repository, "ls-files", "--others", "--exclude-standard", "-z", "--", relative):
+            # A linked checkout can obscure tracked files in an enclosing
+            # index. Only the innermost worktree supplies the ignore rules.
+            for worktree in row["worktrees"]:
+                repository = Path(worktree["path"])
+                relative = str(path.relative_to(repository))
+                if git(repository, "--literal-pathspecs", "ls-files", "-z", "--", relative):
+                    reasons.append("git_tracked_artifact")
+            if git(repository, "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", relative):
                 reasons.append("uncommitted_artifact_content")
             ignored = subprocess.run(["git", "--no-optional-locks", "-C", str(repository), "check-ignore", "-q", "--", relative],
                                      capture_output=True, timeout=30)
@@ -948,18 +950,18 @@ def _directory(path):
         os.close(fd)
 
 
-def _restore_tree(staging, parent, name):
+def exclusive_rename(staging, source, parent, name):
     # Renaming a directory with ordinary rename(2) could replace an empty
     # directory concurrently created by the user. Never emulate NOREPLACE.
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-        result = libc.renameat2(staging, b"tree", parent, os.fsencode(name), 1)  # RENAME_NOREPLACE
+        result = libc.renameat2(staging, os.fsencode(source), parent, os.fsencode(name), 1)  # RENAME_NOREPLACE
     elif sys.platform == "darwin" and hasattr(libc, "renameatx_np"):
-        result = libc.renameatx_np(staging, b"tree", parent, os.fsencode(name), 4)  # RENAME_EXCL
+        result = libc.renameatx_np(staging, os.fsencode(source), parent, os.fsencode(name), 4)  # RENAME_EXCL
     else:
-        raise ValueError("exclusive_restore_unavailable")
+        raise ValueError("exclusive_rename_unavailable")
     if result:
-        raise OSError(ctypes.get_errno(), "exclusive_restore_failed")
+        raise OSError(ctypes.get_errno(), "exclusive_rename_failed")
 
 
 @contextmanager
@@ -1083,7 +1085,7 @@ def collect_verified(db, tasks, days, plan, root, identity, claim):
             # only into its unchanged parent and only if the name is vacant.
             with _directory(path.parent) as parent:
                 if os.path.samestat(os.fstat(parent), parent_info):
-                    _restore_tree(staging, parent, path.name)
+                    exclusive_rename(staging, "tree", parent, path.name)
             raise
 
 

@@ -261,6 +261,24 @@ python -m pytest -q tests/test_gc_processes.py tests/test_scheduled_instructions
   -k 'padded_mapping or shutdown_before_scheduled'
 ```
 
+## Independent review of 9d8570b
+
+Test-only commits `7a8f34f` and `10282a4` cover three P1 and two P2
+findings with nine failing cases and two started-turn controls. An outer
+Git index now protects Kbuild and Cargo outputs in a nested worktree.
+The second commit isolates the index check from incidental access-time
+changes during Git status. Both kinds are collectible after untracking.
+Stop wins over dependency wait and shutdown marks pending submissions
+before awaiting GC. Legacy retries identify an unsent scheduled prompt
+by its running reservation. Scratch publication stages a new generation
+so a temporary owner write failure allows retry at the original path.
+
+```sh
+python -m pytest -q tests/test_scheduled_instructions.py tests/test_build_environment.py \
+  tests/test_dependencies.py tests/test_artifact_gc.py \
+  -k 'legacy_scheduled_retry or enclosing_index or stop_wins_over_dependency or shutdown_draining_gc or scratch_publication_failure'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

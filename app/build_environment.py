@@ -5,6 +5,7 @@ shared; their directory, the compiler shims and task ownership records are kept
 separate so a task never receives write access to another task's metadata.
 """
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from .artifact_gc import exclusive_rename
 from .ctx_config import task_cwd
 
 try:
@@ -122,6 +124,16 @@ class BuildEnvironment:
             raise ValueError("task worktree must be an absolute path")
         self._directory(self.tmp_root)
         self._directory(self.owner_root)
+        # Serialize the two publications across GUI processes. No task
+        # gets the metadata directory as a writable sandbox root.
+        owners = os.open(self.owner_root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(owners, fcntl.LOCK_EX)
+            return self._owned_tmp(task_id, worktree, owners)
+        finally:
+            os.close(owners)
+
+    def _owned_tmp(self, task_id, worktree, owners):
         path = self.tmp_root / task_id
         owner = self.owner_root / f"{task_id}.json"
         record = self._read_record(owner)
@@ -138,16 +150,19 @@ class BuildEnvironment:
                     or not matches_scratch_generation(path, record)):
                 raise ValueError("existing temporary directory has no matching ownership record")
             return path
-        path.mkdir(mode=0o700)
-        directory = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        # Stage on the destination filesystem under a name that cannot be
+        # a task ID. Failure before publication leaves the normal path free.
+        staged = Path(tempfile.mkdtemp(dir=self.tmp_root, prefix=".new-"))
+        directory = os.open(staged, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
         try:
             info = os.fstat(directory)
             token = secrets.token_hex(16)
             proof = os.open(".codex-gui-owner-" + token, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
                             0o600, dir_fd=directory)
             os.close(proof)
+            os.fsync(directory)
             expected.update(version=2, device=info.st_dev, inode=info.st_ino, generation=token)
-            if not os.path.samestat(info, path.lstat()) or not matches_scratch_generation(path, expected):
+            if not os.path.samestat(info, staged.lstat()) or not matches_scratch_generation(staged, expected):
                 raise ValueError("temporary directory ownership changed during creation")
         finally:
             os.close(directory)
@@ -158,7 +173,18 @@ class BuildEnvironment:
                 temporary = Path(stream.name)
                 json.dump(expected, stream)
                 stream.flush()
+                os.fsync(stream.fileno())
             os.replace(temporary, owner)
+            temporary = None
+            os.fsync(owners)
+            parent = os.open(self.tmp_root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                exclusive_rename(parent, staged.name, parent, path.name)
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+            if not os.path.samestat(info, path.lstat()) or not matches_scratch_generation(path, expected):
+                raise ValueError("temporary directory ownership changed during publication")
         except Exception:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

@@ -661,9 +661,23 @@ class TaskManager:
                     pending_turn=turn.to_json(), claimed_by=None, claimed_at=None, retry_count=0, next_retry_at=None,
                     last_failure_kind="", last_failure_message="", last_exit_code=None, last_retry_at=None, **fields)
 
+    def _saved_turn(self, task: dict) -> Optional[_Turn]:
+        raw = task["pending_turn"]
+        turn = _Turn.from_json(raw)
+        # Old retries stored only the retry trigger. A running reservation
+        # identifies an unsent scheduled instruction, even across restart.
+        if (turn and turn.trigger in RETRY_TRIGGERS and not turn.started and turn.prompt != RECOVERY_PROMPT
+                and "scheduled_launch" not in json.loads(raw)):
+            for row in self.db.list_scheduled(task["id"], statuses=("running",)):
+                if row["prompt"] == turn.prompt:
+                    turn.scheduled_launch = True
+                    turn.scheduled_id = row["id"]
+                    break
+        return turn
+
     def _pending_turn(self, task: dict) -> _Turn:
         """The turn a queued task is to run (rows from before pending_turn existed fall back to the last prompt)."""
-        return _Turn.from_json(task["pending_turn"]) or _Turn(task["last_prompt"] or task["prompt"], trigger="initial")
+        return self._saved_turn(task) or _Turn(task["last_prompt"] or task["prompt"], trigger="initial")
 
     def _dispatch(self, task_id: str) -> bool:
         # GC runs in a worker thread. A nonblocking interprocess gate keeps the event loop responsive;
@@ -799,6 +813,8 @@ class TaskManager:
                 self._attempts.pop(task_id, None)
 
     def _pause_for_dependencies(self, task_id: str, turn: _Turn, log: TaskLog) -> bool:
+        if self._cancel_before_launch(task_id, turn, log):
+            return True
         if turn.scheduled_launch and not self.db.scheduled_dependencies_ready(task_id):
             # Keep the running instruction's reservation on this thread. Its
             # prerequisites belong to the instruction, not the initial task.
@@ -1088,7 +1104,7 @@ class TaskManager:
     def _in_flight_turn(self, task: dict) -> _Turn:
         """The turn a task was running (or was to run) when it stopped, as stored on the task. A row from before
         pending_turn existed falls back to the task's own thread, else its last instruction."""
-        return _Turn.from_json(task["pending_turn"]) or _Turn(task["last_prompt"] or task["prompt"], thread_id=task["codex_thread_id"])
+        return self._saved_turn(task) or _Turn(task["last_prompt"] or task["prompt"], thread_id=task["codex_thread_id"])
 
     def _turn_of(self, task: dict, trigger: Optional[str] = None) -> _Turn:
         """The recovery turn for a task that is not running in this process (manual retry, a due timer). Without a
@@ -1111,8 +1127,6 @@ class TaskManager:
                 raise
             self._settle(task["id"], log, turn, "failed", failure=Failure(
                 "build_environment", recovery.NON_RETRYABLE, str(error)[:500]))
-            return None
-        if self._cancel_before_launch(task["id"], turn, log):
             return None
         if self._pause_for_dependencies(task["id"], turn, log):
             return None
@@ -1222,7 +1236,7 @@ class TaskManager:
 
         queue = client.subscribe(thread_id)
         observer = await self.ctx.observer(task, model)
-        if self._cancel_before_launch(task_id, turn, log) or self._pause_for_dependencies(task_id, turn, log):
+        if self._pause_for_dependencies(task_id, turn, log):
             client.unsubscribe(thread_id)
             return
         turn_tier = turn.service_tier or task["service_tier"]
@@ -1760,6 +1774,18 @@ class TaskManager:
     async def shutdown(self) -> None:
         """Called when the GUI exits: running turns are stopped. Threads stay on disk and can be resumed later."""
         self._shutting_down = True
+        # Mark unsubmitted turns before yielding to a scheduler or GC drain.
+        # After submission only the normal interrupt path may handle them.
+        for task_id, job in list(self._jobs.items()):
+            task = self.db.get_task(task_id)
+            if not task or task_id in self._stop_requested:
+                continue
+            if task["status"] == "queued":
+                job.cancel()
+                self.db.release_claim(task_id)
+            elif task["status"] == "starting":
+                self._shutdown_starts.add(task_id)
+                self._stop_requested.add(task_id)
         await self.autopilot.shutdown()
         await self.scheduler.stop()
         if self._gc_job is not None:
@@ -1768,15 +1794,7 @@ class TaskManager:
         self.db.remove_status_listener(self._status_changed)
         for task_id in list(self._jobs):
             task = self.db.get_task(task_id)
-            if task and task["status"] in ACTIVE_STATUSES:
-                # Only the code before submission may requeue the pending
-                # turn. Once spawn or turn/start is in flight, never replay it.
-                if task_id not in self._stop_requested and task["status"] in ("queued", "starting"):
-                    if task["status"] == "queued":
-                        self._jobs[task_id].cancel()
-                        self.db.release_claim(task_id)
-                        continue
-                    self._shutdown_starts.add(task_id)
+            if task and task["status"] in ("starting", "running"):
                 try:
                     await self.stop(task_id)
                 except TaskError:

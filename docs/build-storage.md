@@ -129,6 +129,10 @@ An existing version 1 directory or missing proof requires manual review.
 After stopping all consumers, inspect and archive the entire directory
 outside the managed roots. A subsequent launch can create a new generation
 at the vacant path without adopting old contents.
+Creation stages the new directory as `tmp/tasks/.new-*`. It flushes
+the ownership record before publishing the directory with an exclusive
+rename. An interrupted creation can leave an unpublished directory.
+Preserve it for inspection. A new launch can retry at the vacant task path.
 Before purging scratch, GC marks the verified owner record as retired and
 flushes it to disk. Reusing the directory inode cannot reactivate a retired
 record. A later launch can create a fresh record only if the path is absent.
