@@ -19,7 +19,8 @@ from app.providers import session_id  # noqa: E402
 
 
 async def main(home: str, repo: str, prompt: str, provider="codex", binary="") -> None:
-    settings = Settings(home=Path(home), stop_grace_seconds=1.0, git_refresh_seconds=0.2, backend="exec")
+    settings = Settings(home=Path(home), stop_grace_seconds=1.0, git_refresh_seconds=0.2, backend="exec",
+                        storage_min_free_gib=0, storage_task_reserve_gib=0)
     settings.ensure_dirs()
     manager = TaskManager(settings, Database(settings.db_path), FakeRunner())
     options = {}

@@ -155,7 +155,9 @@ function initDashboard() {
   const formError = $("#form-error");
   const formOk = $("#form-ok");
   const filterEl = $("#repo-filter");
-  let allTasks = [];
+  let pageTasks = [], taskCounts = {}, repositories = [], taskPage = 1, totalPages = 1, taskTotal = 0;
+  let requestVersion = 0, activeRequest = null, pollTimer = null, searchTimer = null;
+  let lastTableHtml = "", pageClosed = false;
   let options = { models: [], default_model: "", default_effort: "", recommended_model: "", repos: [] };
 
   const store = {
@@ -163,19 +165,22 @@ function initDashboard() {
     set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
   };
   filterEl.dataset.want = store.get("repoFilter");
+  const pageSizeEl = $("#task-page-size"), searchEl = $("#task-search"), statusEl = $("#task-status"), sortEl = $("#task-sort");
+  pageSizeEl.value = ["10", "30", "50"].includes(store.get("taskPageSize")) ? store.get("taskPageSize") : "10";
 
   // ----- task table -----
 
   function renderTasks() {
-    const repos = [...new Set(allTasks.map((t) => t.repository))].sort();
+    const repos = repositories;
     const want = filterEl.dataset.want;
-    filterEl.innerHTML = `<option value="">All repositories</option>` +
+    const repoHtml = `<option value="">All repositories</option>` +
+      (want && !repos.includes(want) ? `<option value="${esc(want)}" selected>${esc(repoName(want))} — ${esc(want)}</option>` : "") +
       repos.map((r) => `<option value="${esc(r)}" ${r === want ? "selected" : ""}>${esc(repoName(r))} — ${esc(r)}</option>`).join("");
-    if (!repos.includes(want)) filterEl.dataset.want = "";
-    const tasks = filterEl.dataset.want ? allTasks.filter((t) => t.repository === filterEl.dataset.want) : allTasks;
+    if (filterEl.innerHTML !== repoHtml) filterEl.innerHTML = repoHtml;
+    const tasks = pageTasks;
     window.MobileUI?.renderTasks(tasks);
 
-    $("#tasks-body").innerHTML = tasks.length
+    const tableHtml = tasks.length
       ? tasks.map((t) => `
         <tr data-id="${esc(t.id)}">
           <td class="wrap task-name"><a href="/tasks/${esc(t.id)}">${esc(t.name)}</a>${scheduledBadge(t)}</td>
@@ -189,8 +194,9 @@ function initDashboard() {
           <td data-label="Branch"><div class="task-value">${esc(t.branch)}${t.branch_deleted ? " (deleted)" : ""}</div></td>
           <td data-label="Created"><div class="task-value">${esc(dt(t.created_at))}</div></td>
         </tr>`).join("")
-      : `<tr><td colspan="10" class="muted">No tasks yet. Click "+ New Task".</td></tr>`;
-    const n = (k) => tasks.filter((t) => t.status === k).length;
+      : `<tr><td colspan="10" class="muted">No matching tasks. Adjust filters or click "+ New Task".</td></tr>`;
+    if (lastTableHtml !== tableHtml) { $("#tasks-body").innerHTML = tableHtml; lastTableHtml = tableHtml; }
+    const n = (k) => taskCounts[k] || 0;
     const active = n("queued") + n("starting") + n("running");
     $("#running-count").textContent = active;
     const nInt = n("interrupted");
@@ -200,7 +206,10 @@ function initDashboard() {
       `Running: <b>${active}</b> &nbsp; Completed: <b>${n("completed")}</b> &nbsp; Failed: <b>${n("failed")}</b>` +
       ` &nbsp; Waiting for quota: <b>${n("waiting-for-quota")}</b>` +
       ` &nbsp; Waiting: <b>${n("waiting_dependencies") + n("retry_wait")}</b> &nbsp; Blocked: <b>${n("blocked")}</b>` +
-      ` &nbsp; Stopped: <b>${n("stopped") + n("interrupted")}</b> &nbsp; Total: <b>${tasks.length}</b>`;
+      ` &nbsp; Stopped: <b>${n("stopped") + n("interrupted")}</b> &nbsp; Total: <b>${taskTotal}</b>`;
+    $("#task-page-info").textContent = `Page ${taskPage} / ${totalPages} · ${taskTotal} tasks`;
+    $("#task-prev").disabled = taskPage <= 1;
+    $("#task-next").disabled = taskPage >= totalPages;
   }
 
   // "Scheduled: 3 · Ready: 1" under the name: only a hint, the details are in Task Detail.
@@ -339,29 +348,61 @@ function initDashboard() {
     $("#repo-agents").textContent = !a ? "unknown" : (a.found ? "found" : "not found") + (a.nested.length ? ` (+${a.nested.length} nested)` : "");
   }
   $("#resume-all-btn").addEventListener("click", async () => {
-    const ids = allTasks.filter((t) => t.status === "interrupted" && (!filterEl.dataset.want || t.repository === filterEl.dataset.want)).map((t) => t.id);
-    if (!ids.length || !confirm(`Resume ${ids.length} interrupted task(s) in their existing Codex threads?\n\nTasks without a recorded session need Start New Session and are skipped.`)) return;
+    const count = taskCounts.interrupted || 0;
+    if (!count || !confirm(`Resume ${count} interrupted task(s) matching the current filters in their existing Codex threads?\n\nTasks without a recorded session need Start New Session and are skipped.`)) return;
     try {
-      const r = await api("POST", "/api/tasks/resume-interrupted", { task_ids: ids });
+      const r = await api("POST", "/api/tasks/resume-interrupted", { repository: filterEl.dataset.want, q: searchEl.value });
       if (r.skipped.length) alert(`Resumed ${r.resumed.length}. Skipped ${r.skipped.length}:\n` + r.skipped.map((x) => `${x.id}: ${x.reason}`).join("\n"));
     } catch (e) { alert(e.message); }
     refresh();
   });
   $("#repo-new-btn").addEventListener("click", () => $("#new-task-btn").click());
 
+  function pageQuery() {
+    return new URLSearchParams({page: taskPage, page_size: pageSizeEl.value,
+      repository: filterEl.dataset.want, status: statusEl.value, q: searchEl.value, sort: sortEl.value}).toString();
+  }
   async function refresh() {
+    clearTimeout(pollTimer);
+    const version = ++requestVersion, query = pageQuery();
+    activeRequest?.abort();
+    const controller = new AbortController();
+    activeRequest = controller;
     try {
-      allTasks = (await api("GET", "/api/tasks")).tasks;
+      const response = await fetch("/api/tasks/page?" + query, {signal: controller.signal});
+      const data = await response.json();
+      if (!response.ok) throw new Error(errText(data));
+      if (version !== requestVersion || query !== pageQuery()) return;
+      pageTasks = data.tasks; taskCounts = data.counts; repositories = data.repositories;
+      taskPage = data.page; totalPages = data.total_pages; taskTotal = data.total;
+      $("#task-list-error").textContent = "";
       renderTasks();
     } catch (e) {
-      $("#summary").textContent = "cannot reach server: " + e.message;
+      if (e.name !== "AbortError" && version === requestVersion) $("#task-list-error").textContent = "Cannot update tasks: " + e.message;
+    } finally {
+      if (version === requestVersion && !pageClosed) pollTimer = setTimeout(refresh, 2000);
     }
   }
+
+  function resetPage() { taskPage = 1; refresh(); }
+  pageSizeEl.addEventListener("change", () => { store.set("taskPageSize", pageSizeEl.value); resetPage(); });
+  statusEl.addEventListener("change", resetPage);
+  sortEl.addEventListener("change", resetPage);
+  searchEl.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    taskPage = 1;
+    activeRequest?.abort();
+    searchTimer = setTimeout(refresh, 250);
+  });
+  $("#task-prev").addEventListener("click", () => { if (taskPage > 1) { taskPage--; refresh(); } });
+  $("#task-next").addEventListener("click", () => { if (taskPage < totalPages) { taskPage++; refresh(); } });
+  window.addEventListener("pagehide", () => { pageClosed = true; clearTimeout(pollTimer); clearTimeout(searchTimer); activeRequest?.abort(); });
+  window.addEventListener("pageshow", (event) => { if (event.persisted) { pageClosed = false; refresh(); } });
 
   filterEl.addEventListener("change", () => {
     filterEl.dataset.want = filterEl.value;
     store.set("repoFilter", filterEl.value);
-    renderTasks();
+    resetPage();
     renderRepoBar();
   });
   $("#tasks-body").addEventListener("click", (ev) => {
@@ -624,14 +665,21 @@ function initDashboard() {
   }
   // ----- run after other tasks -----
 
-  function renderDepChoices() {
-    $("#deps-list").innerHTML = allTasks.map((t) =>
+  async function renderDepChoices() {
+    if (f.run_mode.value !== "after") return;
+    const host = $("#deps-list");
+    host.textContent = "Loading dependencies…";
+    try {
+      const tasks = (await api("GET", "/api/tasks")).tasks;
+      host.innerHTML = tasks.map((t) =>
       `<label class="check"><input type="checkbox" name="dep" value="${esc(t.id)}"> ${esc(t.name)} ` +
       `<span class="muted">${esc(repoName(t.repository))} · ${esc(taskStatusText(t))}</span></label>`).join("") ||
       `<span class="muted">No tasks yet.</span>`;
+    } catch (e) { host.textContent = "Cannot load dependencies: " + e.message; }
   }
   form.querySelectorAll('input[name="run_mode"]').forEach((r) => r.addEventListener("change", () => {
     $("#deps-box").hidden = f.run_mode.value !== "after";
+    if (f.run_mode.value === "after") renderDepChoices();
   }));
 
   f.repository.addEventListener("change", loadRefs);
@@ -739,7 +787,6 @@ function initDashboard() {
 
   loadOptions().then(() => { renderTasks(); });
   refresh();
-  setInterval(refresh, 2000);
   refreshLimits();
   setInterval(refreshLimits, 15000);
   refreshAccount();
@@ -778,15 +825,12 @@ function initTask() {
   const id = document.body.dataset.taskId;
   const images = window.ImageAttachments?.create($("#instruction"), $("#instruction-attachments"), "task:" + id);
   let task = null;
-  let offset = 0;
   let gitTab = "status";
-  let entryCount = 0;
   let stopping = false;
   let sending = false;
   let gateWorking = false;
   let contractLoaded = false;
   const logEl = $("#log");
-  const MAX_ROWS = 5000;
 
   function setMsg(text, isError) {
     const el = $("#action-msg");
@@ -1190,56 +1234,140 @@ function initTask() {
     try { renderUsage(await api("GET", `/api/tasks/${id}/usage`)); } catch (_) {}
   }
 
-  let followLog = true;
-  const latestBtn = $("#log-latest");
+  // One request at a time. The DOM is a contiguous byte range of this task's JSONL.
+  const latestBtn = $("#log-latest"), olderBtn = $("#log-older"), newerBtn = $("#log-newer");
+  const logError = $("#log-error");
+  const MAX_ROWS = 750;
+  let followLog = true, paused = false, reading = false, initialized = false;
+  let start = 0, offset = 0, logTimer;
+
+  function logControls() {
+    olderBtn.hidden = !start;
+    newerBtn.hidden = !paused;
+    latestBtn.hidden = followLog && !paused;
+    olderBtn.disabled = newerBtn.disabled = latestBtn.disabled = reading;
+  }
   logEl.addEventListener("scroll", () => {
-    followLog = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 30;
-    latestBtn.hidden = followLog;
+    followLog = !paused && logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 30;
+    logControls();
   });
-  latestBtn.addEventListener("click", () => {
-    followLog = true; logEl.scrollTop = logEl.scrollHeight; latestBtn.hidden = true;
-  });
-  function addEntries(entries) {
-    const oldTop = logEl.scrollTop;
-    const frag = document.createDocumentFragment();
-    for (const e of entries) {
-      const div = document.createElement("div");
-      const kind = e.stream === "stdout" ? (e.type === "raw" ? "raw" : "") : e.stream;
-      div.className = "entry " + kind + (/\/(agent_message|agentMessage)$/.test(e.type) ? " agent_message" : "") + (e.event ? " has-event" : "");
-      if (/commandExecution|command_execution|fileChange|file_change/.test(e.type)) div.classList.add("literal");
-      div.innerHTML = `<span class="ts">${esc(hms(e.ts))}</span><span class="type" title="${esc(e.type)}">${esc(e.type)}</span><span class="msg">${esc(e.message)}</span>`;
-      if (e.event) {
-        div.querySelector(".type").addEventListener("click", () => {
-          const next = div.querySelector("pre.raw-json");
-          if (next) { next.remove(); return; }
-          const pre = document.createElement("pre");
-          pre.className = "raw-json";
-          pre.textContent = JSON.stringify(e.event, null, 2);
-          div.querySelector(".msg").appendChild(pre);
-        });
-      }
-      frag.appendChild(div);
+
+  async function logRequest(view, cursor) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(`/api/tasks/${id}/log?view=${view}&offset=${cursor}`, { signal: controller.signal, cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
     }
-    logEl.appendChild(frag);
-    entryCount += entries.length;
-    let removedHeight = 0;
-    while (logEl.childElementCount > MAX_ROWS) {
-      removedHeight += logEl.firstElementChild.offsetHeight;
-      logEl.firstElementChild.remove();
-    }
-    $("#log-count").textContent = `(${entryCount} lines)`;
-    logEl.scrollTop = followLog ? logEl.scrollHeight : Math.max(0, oldTop - removedHeight);
-    latestBtn.hidden = followLog;
   }
 
-  async function pullLog() {
-    for (let i = 0; i < 20; i++) { // a burst may need several chunks
-      const data = await api("GET", `/api/tasks/${id}/log?offset=${offset}`);
-      if (data.offset === offset) return;
-      offset = data.offset;
-      addEntries(data.entries);
+  function logRow(e) {
+    const div = document.createElement("div");
+    div.dataset.start = e.start;
+    div.dataset.end = e.end;
+    const kind = e.stream === "stdout" ? (e.type === "raw" ? "raw" : "") : e.stream;
+    div.className = "entry " + kind + (/\/(agent_message|agentMessage)$/.test(e.type) ? " agent_message" : "") + (e.detail ? " has-event" : "");
+    if (/commandExecution|command_execution|fileChange|file_change/.test(e.type)) div.classList.add("literal");
+    div.innerHTML = `<span class="ts">${esc(hms(e.ts))}</span><span class="type" title="${esc(e.type)}">${esc(e.type)}</span><span class="msg">${esc(e.message)}</span>`;
+    if (e.detail) {
+      div.querySelector(".type").addEventListener("click", async () => {
+        const next = div.querySelector("pre.raw-json");
+        if (next) { next.remove(); return; }
+        const pre = document.createElement("pre");
+        pre.className = "raw-json";
+        pre.textContent = "Loading…";
+        div.querySelector(".msg").appendChild(pre);
+        try {
+          const data = await logRequest("entry", e.start);
+          const item = data.entries[0];
+          if (!item || data.offset !== e.end) throw new Error("Log entry changed");
+          if (pre.isConnected) pre.textContent = item.event == null ? item.message : JSON.stringify(item.event, null, 2);
+        } catch (err) {
+          pre.textContent = err.message;
+        }
+      });
+    }
+    return div;
+  }
+
+  function displayLog(view, data) {
+    const older = view === "older", tail = view === "tail";
+    if (!tail && (older ? data.offset !== start : data.start !== offset)) throw new Error("Log position changed");
+    if (!tail && !data.entries.length) return;
+    // Don't evict what the user is reading when a burst arrives.
+    if (!tail && !older && !paused && !followLog && logEl.childElementCount + data.entries.length > MAX_ROWS) {
+      paused = true;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const e of data.entries) frag.appendChild(logRow(e));
+    const previous = logEl.firstElementChild;
+    if (tail) {
+      logEl.replaceChildren(frag);
+      paused = false;
+      followLog = true;
+    } else if (older) {
+      logEl.prepend(frag);
+      followLog = false;
+    } else {
+      logEl.appendChild(frag);
+      if (paused) paused = data.more;
+    }
+    while (logEl.childElementCount > MAX_ROWS) {
+      if (older) paused = true;
+      (older ? logEl.lastElementChild : logEl.firstElementChild).remove();
+    }
+    start = Number(logEl.firstElementChild?.dataset.start || 0);
+    offset = Number(logEl.lastElementChild?.dataset.end || 0);
+    $("#log-count").textContent = `(${logEl.childElementCount} shown)`;
+    if (followLog) logEl.scrollTop = logEl.scrollHeight;
+    else if (older && previous) {
+      const added = previous.getBoundingClientRect().top - logEl.firstElementChild.getBoundingClientRect().top;
+      logEl.scrollTop = Math.max(0, added - logEl.clientHeight);
     }
   }
+
+  async function pullLog(view = initialized ? "newer" : "tail") {
+    if (reading) return;
+    clearTimeout(logTimer);
+    reading = true;
+    logControls();
+    let delay = task && BUSY.includes(task.status) ? 1000 : 4000;
+    try {
+      let data = await logRequest(view, view === "older" ? start : view === "tail" ? 0 : offset);
+      if (data.reset) {
+        view = "tail";
+        data = await logRequest(view, 0);
+      }
+      displayLog(view, data);
+      initialized = true;
+      if (view === "newer" && data.more && data.entries.length) delay = 50;
+      logError.hidden = true;
+    } catch (err) {
+      logError.textContent = "ログ取得失敗 " + err.message;
+      logError.hidden = false;
+      delay = 1000;
+    } finally {
+      reading = false;
+      logControls();
+      if (!paused) logTimer = setTimeout(() => pullLog(), delay);
+    }
+  }
+  olderBtn.addEventListener("click", () => pullLog("older"));
+  newerBtn.addEventListener("click", async () => {
+    await pullLog("newer");
+    logEl.scrollTop = logEl.scrollHeight;
+  });
+  latestBtn.addEventListener("click", () => {
+    if (paused) return pullLog("tail");
+    followLog = true;
+    logEl.scrollTop = logEl.scrollHeight;
+    logControls();
+  });
+  pullLog();
 
   function colorDiff(text) {
     return text.split("\n").map((l) => {
@@ -1449,7 +1577,6 @@ function initTask() {
       task = await api("GET", `/api/tasks/${id}`);
       renderTask();
       await loadSchedTasks();
-      await pullLog();
       const active = ACTIVE.includes(task.status);
       const now = Date.now();
       if (forceGit || (active && now - lastUsage > 3000) || (wasActive && !active) || lastUsage === 0) {

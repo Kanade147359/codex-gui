@@ -48,7 +48,7 @@ const sandbox = {
   document, console, fetch: fetchStub, setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout() {},
   setInterval: (fn) => { timers.push(fn); return timers.length; }, clearInterval() {},
   localStorage: { getItem: () => null, setItem() {} }, location: { search: "", href: "", pathname: "/" },
-  confirm: () => true, prompt: () => null, alert: (m) => errors.push("alert: " + m), URLSearchParams, Date, Math, JSON, Promise, Error,
+  confirm: () => true, prompt: () => null, alert: (m) => errors.push("alert: " + m), URLSearchParams, AbortController, Date, Math, JSON, Promise, Error,
   window: { addEventListener() {} }, FormData: class { forEach() {} },
 };
 sandbox.window.document = document;

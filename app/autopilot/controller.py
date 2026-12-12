@@ -13,6 +13,7 @@ from .roles import reader_policy
 from app import completion
 from app.models import now_iso, make_task_id, ACTIVE_STATUSES, WAITING_STATUSES
 from app.procinfo import process_identity, same_process, owned_process_alive
+from app.storage import CheckoutDeferred
 from . import git, inputs as fixed_inputs, decisions, planning, goals, replanning, mentoring, recovery as semantic_recovery
 from .ledger import Ledger, unpack
 from .policy import canonical, digest, manifest, input_digest
@@ -333,6 +334,20 @@ class Autopilot:
             self.finish_owner_turn(task, scheduled=_scheduled)
         return True
 
+    @staticmethod
+    def block_scheduled_owner_turn(connection, task_id, reason):
+        """Cancel an unsent owner turn in the transaction that releases its thread."""
+        node = connection.execute("SELECT id, generation FROM ap_nodes WHERE task_id=?", (task_id,)).fetchone()
+        if node is None:
+            return
+        connection.execute("""UPDATE ap_operations SET state='cancelled'
+            WHERE node_id=? AND generation=? AND kind='owner_turn' AND state='reserved'""",
+            (node["id"], node["generation"]))
+        # The prior acceptance cannot certify new requirements. Wait for
+        # an explicit owner turn instead of submitting an empty result.
+        connection.execute("""UPDATE ap_nodes SET state='blocked_scope', reason=?
+            WHERE id=? AND state='implementing'""", (reason, node["id"]))
+
     def finish_owner_turn(self, task, *, scheduled=False):
         """Notify dispatch only after the caller's surrounding transaction has committed."""
         node = self.ledger.node_for_task(task["id"])
@@ -369,13 +384,19 @@ class Autopilot:
         def done(j):
             if self.jobs.get(n["id"]) is j:
                 self.jobs.pop(n["id"], None)
-            self.manager.scheduler.wake()
+            # Retry storage admission on the regular tick, without a busy loop.
+            if j.cancelled() or j.exception() or j.result() is not False:
+                self.manager.scheduler.wake()
 
         job.add_done_callback(done)
 
     async def _guarded(self, nid, work):
         try:
             await work(self.ledger.get("nodes", nid))
+        except CheckoutDeferred as e:
+            # Only the intent exists. No task, branch or checkout was created.
+            self.ledger.transition(nid, "launching", "pending", task_id=None, reason=str(e))
+            return False
         except asyncio.CancelledError:
             # Durable pending operations are reconciled, never blindly relaunched.
             raise
@@ -451,6 +472,7 @@ class Autopilot:
             integrations = sum(
                 n["state"] in ("launching", "integrating") and n["spec"]["kind"] == "integration" for n in all_nodes
             )
+            checkout_available = None
             for n in nodes:
                 if (
                     n["state"] == "blocked_dependencies"
@@ -491,6 +513,11 @@ class Autopilot:
                         policy["integration_slots"], self.manager.settings.autopilot_integration_slots
                     ):
                         continue
+                    if not n["task_id"]:
+                        if checkout_available is None:
+                            checkout_available = self.manager.checkout_available(w["plan"]["repository"])
+                        if not checkout_available:
+                            continue
                     self._spawn(n, state, "launching", self._launch)
                     if n["spec"]["kind"] == "integration":
                         integrations += 1
@@ -604,7 +631,7 @@ class Autopilot:
         bundle = await fixed_inputs.requirements(self, pinned_node, w)
         task_id = make_task_id()
         # Persist the intended task before worktree/process side effects. Crash = reconcile, not a new task.
-        self.ledger.transition(n["id"], "launching", "launching", task_id=task_id, inputs=inputs)
+        self.ledger.transition(n["id"], "launching", "launching", task_id=task_id, inputs=inputs, reason="")
         prompt = (
             n["spec"]["prompt"]
             + "\nEdit ownership: "
@@ -626,6 +653,7 @@ class Autopilot:
             service_tier="default",
             **task_fields(n["spec"], w["plan"], creation=True),
             _defer_dispatch=True,
+            _require_checkout=True,
             _task_id=task_id,
             _branch=f"autopilot/{w['id']}/integration/{n['name']}" if n["spec"]["kind"] == "integration" else None,
         )

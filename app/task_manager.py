@@ -11,6 +11,7 @@ started exactly once however often the scheduler looks at it. An unexpected stop
 instruction in the same worktree and the same Codex thread (see recovery.py); the user's Stop never is.
 """
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -33,6 +34,8 @@ from .codex_login import CodexLogin
 from .codex_runner import WEB_SEARCH_MODES, CodexRunner, terminate_process
 from .attachments import AttachmentError, AttachmentStore
 from .artifact_gc import ArtifactGC, launch_guard
+from .build_environment import BuildEnvironment
+from .storage import CheckoutDeferred, StorageGuard, TemporaryCollector, WAIT_PREFIX
 from .config import Settings
 from .database import Database, DependencyError, ScheduledError
 from .instructions import load_instructions
@@ -41,7 +44,7 @@ from .procinfo import process_identity, owned_process_alive
 from .recovery import NO_THREAD_NOTE, RECOVERY_PROMPT, Failure
 from .scheduler import Scheduler
 from . import ctx_config, ctx_guard, efficiency, recovery
-from .ctx_manager import ContextFeatures, check_subdir_in_ref
+from .ctx_manager import ContextFeatures, check_subdir, check_subdir_in_ref
 from .usage import (
     REQUIRED_KEYS, cache_hit_rate, context_status, dumps, extract_usage, parse_rate_limits,
     turn_delta,
@@ -87,6 +90,17 @@ class _Turn:
     final_text: str = ""  # this turn's last completed assistant message; never tool output
     ignore_dependencies: bool = False  # explicit Run Anyway only, survives queue/restart
     attachment_ids: list[str] = field(default_factory=list)
+    first_launch: bool = False  # still waiting for first execution, including checkout retries
+    scheduled_launch: bool = False
+    scheduled_id: Optional[int] = None
+
+    def requires_dependencies(self):
+        return (self.trigger == "initial" or self.first_launch) and not self.ignore_dependencies
+
+    def preserve_prepared_thread(self):
+        if self.thread_id and not self.resume_thread:
+            self.resume_thread = self.thread_id
+            self.fresh_ok = True  # thread/start succeeded but no instruction was submitted
 
     def message(self) -> dict:
         return dict(prompt=self.prompt, attachment_ids=self.attachment_ids, kind=self.trigger)
@@ -96,7 +110,8 @@ class _Turn:
         return json.dumps({"prompt": self.prompt, "resume_thread": self.resume_thread, "thread_id": self.thread_id,
                            "kind": self.kind, "trigger": self.trigger, "service_tier": self.service_tier,
                            "started": self.started, "fresh_ok": self.fresh_ok, "ignore_dependencies": self.ignore_dependencies,
-                           "attachment_ids": self.attachment_ids})
+                           "attachment_ids": self.attachment_ids, "first_launch": self.first_launch,
+                           "scheduled_launch": self.scheduled_launch, "scheduled_id": self.scheduled_id})
 
     @classmethod
     def from_json(cls, raw: Optional[str]) -> Optional["_Turn"]:
@@ -108,7 +123,10 @@ class _Turn:
             return None
         return cls(d["prompt"], d.get("resume_thread"), d.get("thread_id"), d.get("kind") or "turn",
                    d.get("trigger") or "instruction", d.get("service_tier"), bool(d.get("started")), bool(d.get("fresh_ok")),
-                   ignore_dependencies=bool(d.get("ignore_dependencies")), attachment_ids=d.get("attachment_ids") or [])
+                   ignore_dependencies=bool(d.get("ignore_dependencies")), attachment_ids=d.get("attachment_ids") or [],
+                   first_launch=bool(d.get("first_launch")),
+                   scheduled_launch=bool(d.get("scheduled_launch") or d.get("trigger") == "scheduled_instruction"),
+                   scheduled_id=d.get("scheduled_id"))
 
 
 class TaskError(Exception):
@@ -133,6 +151,7 @@ class TaskManager(CodexExecution):
         self.files = TaskFiles(self)
         self.artifacts = ArtifactStore(self)
         self.runner = runner or CodexRunner(settings.codex_bin, settings.subscription_only)
+        self.runner.temporary_dir = settings.home / "tmp" / "probes"
         self.runner.instructions = load_instructions(settings.instructions_path)
         self.providers = ProviderRegistry(db, settings, self.runner)
         self.providers.get("claude").instructions = self.runner.instructions
@@ -142,6 +161,8 @@ class TaskManager(CodexExecution):
         self._active_turns: dict[str, dict] = {}   # task id -> {"thread", "turn"} of the turn being run (app-server)
         self._completion_locks: dict[str, asyncio.Lock] = {}
         self._stop_requested: set[str] = set()
+        self._preparing: set[str] = set()
+        self._shutdown_starts: set[str] = set()
         self._stop_deadline: dict[str, float] = {}
         self._repo_locks: dict[str, asyncio.Lock] = {}
         self._shutting_down = False
@@ -151,7 +172,10 @@ class TaskManager(CodexExecution):
         self._attempts: dict[str, int] = {}        # task id -> id of the attempt row being run
         self._adopted: set[str] = set()            # running tasks of a previous GUI whose process is still alive
         self.scheduler = Scheduler(self.tick, settings.scheduler_interval_seconds)
-        self.artifact_gc = ArtifactGC(settings.home, db)
+        self.build_environment = BuildEnvironment(settings)
+        self.storage = StorageGuard(settings)
+        self.artifact_gc = ArtifactGC(settings.home, db,
+                                      temporary_collector=TemporaryCollector(settings.home, db).collect)
         self._gc_job: Optional[asyncio.Task] = None
         self.db.add_status_listener(self._status_changed)
         self._slots = asyncio.Semaphore(settings.max_concurrent) if settings.max_concurrent > 0 else None
@@ -289,7 +313,8 @@ class TaskManager(CodexExecution):
                           skills: str = "default", skills_budget: Optional[int] = None,
                           allow_subagents: Optional[bool] = None, tool_profile: str = "full", cwd_subdir: str = "",
                           completion_contract: Optional[dict] = None, attachment_ids=(), artifact_refs=(),
-                          _defer_dispatch: bool = False, _task_id: Optional[str] = None, _branch: Optional[str] = None) -> dict:
+                          _defer_dispatch: bool = False, _require_checkout: bool = False,
+                          _task_id: Optional[str] = None, _branch: Optional[str] = None) -> dict:
         try:
             engine = self.providers.get(provider)
             defaults = self.providers.config(provider)
@@ -391,21 +416,33 @@ class TaskManager(CodexExecution):
                     await engine.preflight(dict(provider_options=json.dumps(provider_options), model=model, reasoning_effort=reasoning_effort))
                 except ProviderError as e:
                     raise TaskError(str(e), 400, e.failure.kind) from e
-            # Several tasks may be created in the same repo at once; git's own locks (config, refs)
-            # can make concurrent `worktree add` calls fail, so creation is serialized per repository.
+        defer_worktree = bool(deps)
+        if not defer_worktree:
+            # Measure after waiting for Git, and serialize immediate checkouts
+            # with other processes spending the same admission budget.
             async with self._repo_locks.setdefault(repo, asyncio.Lock()):
-                try:
-                    if provider == "claude":
-                        await git.create_worktree(repo, wt, branch, base_sha, disable_hooks=True)
-                    else:
-                        await git.create_worktree(repo, wt, branch, base_sha)
-                except git.GitError as e:
-                    raise TaskError(f"git worktree add failed: {e}") from e
+                with launch_guard(self.settings.home, exclusive=True) as acquired:
+                    defer_worktree = not acquired or not self._storage_check(str(wt))["can_start"]
+                    if defer_worktree and _require_checkout:
+                        raise CheckoutDeferred("Waiting for storage or checkout gate")
+                    if not defer_worktree:
+                        try:
+                            if provider == "claude":
+                                await git.create_worktree(repo, wt, branch, base_sha, disable_hooks=True)
+                            else:
+                                await git.create_worktree(repo, wt, branch, base_sha)
+                        except git.GitError as e:
+                            raise TaskError(f"git worktree add failed: {e}") from e
 
+        # Immediate checkout can consume the last available space and leave
+        # dispatch waiting across a restart. Integration branches are prepared
+        # by Autopilot after creation and intentionally advance before launch.
+        pin_initial = not deps and _branch is None
+        initial = _Turn(prompt, trigger="initial", attachment_ids=list(attachment_ids), first_launch=pin_initial)
         try:
             self.db.create_task(
                 artifact_refs=refs,
-                depends_on=deps, message=_Turn(prompt, trigger="initial", attachment_ids=list(attachment_ids)).message(),
+                depends_on=deps, message=initial.message(),
                 id=task_id, name=name, provider=provider, provider_options=json.dumps(provider_options or {}), repository=repo, worktree=str(wt), branch=branch,
                 base_ref=base_ref, base_sha=base_sha, prompt=prompt, model=model,
                 reasoning_effort=reasoning_effort, auto_approval=int(auto_approval),
@@ -414,9 +451,10 @@ class TaskManager(CodexExecution):
                 adaptive_reasoning=int(adaptive_reasoning), context_guard=int(context_guard),
                 writable_dirs="\n".join(dirs), feature_flags=" ".join(flags), last_prompt=prompt,
                 status="waiting_dependencies" if deps else "queued",
-                git_summary="not started" if deps else "clean", worktree_pending=int(bool(deps)),
+                git_summary="not started" if defer_worktree else "clean", worktree_pending=int(defer_worktree),
+                checkout_pinned=int(pin_initial),
                 dependency_policy=dependency_policy, auto_retry_enabled=int(auto_retry), max_retries=max_retries,
-                pending_turn=_Turn(prompt, trigger="initial", attachment_ids=list(attachment_ids)).to_json(), created_at=now_iso(), **ctx_fields,
+                pending_turn=initial.to_json(), created_at=now_iso(), **ctx_fields,
                 completion_contract=json.dumps(rules),
             )
         except DependencyError as e:
@@ -424,7 +462,7 @@ class TaskManager(CodexExecution):
         except AttachmentError as e:
             # Another task can win ownership while Git creates this task's worktree.
             # Remove only this just-created, unstarted worktree and its branch.
-            if not deps:
+            if not defer_worktree:
                 try:
                     await git.remove_worktree(repo, wt)
                     await git.delete_branch(repo, branch)
@@ -707,14 +745,29 @@ class TaskManager(CodexExecution):
                     pending_turn=turn.to_json(), claimed_by=None, claimed_at=None, retry_count=0, next_retry_at=None,
                     last_failure_kind="", last_failure_message="", last_exit_code=None, last_retry_at=None, **fields)
 
+    def _saved_turn(self, task: dict) -> Optional[_Turn]:
+        raw = task["pending_turn"]
+        turn = _Turn.from_json(raw)
+        # Old retries stored only the retry trigger. Disabling retry or
+        # stopping the wait may already have released the reservation.
+        if (turn and turn.trigger in RETRY_TRIGGERS and not turn.started and turn.prompt != RECOVERY_PROMPT
+                and "scheduled_launch" not in json.loads(raw)):
+            row = self.db.legacy_scheduled_retry(task, turn.prompt, turn.resume_thread)
+            if row:
+                turn.scheduled_launch = True
+                turn.scheduled_id = row["id"]
+        return turn
+
     def _pending_turn(self, task: dict) -> _Turn:
         """The turn a queued task is to run (rows from before pending_turn existed fall back to the last prompt)."""
-        return _Turn.from_json(task["pending_turn"]) or _Turn(task["last_prompt"] or task["prompt"], trigger="initial")
+        return self._saved_turn(task) or _Turn(task["last_prompt"] or task["prompt"], trigger="initial")
 
     def _dispatch(self, task_id: str) -> bool:
         # GC runs in a worker thread. A nonblocking interprocess gate keeps the event loop responsive;
         # queued tasks remain protected and the scheduler dispatches them after collection finishes.
-        with launch_guard(self.settings.home) as acquired:
+        # Serialize the capacity check and claim across GUI processes too; a
+        # shared lock could let two processes spend the same free-space budget.
+        with launch_guard(self.settings.home, exclusive=True) as acquired:
             if not acquired:
                 return False
             return self._dispatch_guarded(task_id)
@@ -740,15 +793,44 @@ class TaskManager(CodexExecution):
         limit = self.providers.config(task["provider"])["max_concurrent"]
         if limit and sum(self.get(tid)["provider"] == task["provider"] for tid in self._jobs) >= limit:
             return False
+        space = self._storage_check(task["worktree"], exclude_task_id=task_id)
+        if not space["can_start"]:
+            detail = WAIT_PREFIX + space["reason"]
+            if task["status_detail"] != detail:
+                self.db.update_task(task_id, status_detail=detail)
+            return False
+        if (task.get("status_detail") or "").startswith(WAIT_PREFIX):
+            self.db.update_task(task_id, status_detail="")
         turn = self._pending_turn(task)
-        check_deps = turn.trigger == "initial" and not turn.ignore_dependencies
-        if not self.db.claim_queued(task_id, self.instance_id, check_dependencies=check_deps):
+        if task["worktree_pending"]:
+            turn.first_launch = True  # also covers pending retries saved before this field existed
+        check_deps = turn.requires_dependencies()
+        if not self.db.claim_queued(task_id, self.instance_id, check_dependencies=check_deps,
+                                    check_scheduled=turn.scheduled_launch):
             if check_deps and not self.db.dependencies_ready(task_id):
                 self.db.transition(task_id, "queued", "waiting_dependencies", claimed_by=None, claimed_at=None,
                                    status_detail="Waiting for dependencies to succeed.")
             return False
         self._launch(task_id, turn)
         return True
+
+    def _storage_active_count(self, exclude_task_id=None):
+        return self.db.storage_active_count(exclude_task_id)
+
+    def _storage_check(self, worktree=None, exclude_task_id=None):
+        return self.storage.check(worktree, self._storage_active_count(exclude_task_id))
+
+    def checkout_available(self, repository):
+        """Cheap preflight for Autopilot. create_task still reserves the actual checkout."""
+        directory = worktree_path(self.settings.worktrees_dir, repository, "")
+        with launch_guard(self.settings.home, exclusive=True) as acquired:
+            return acquired and self._storage_check(directory)["can_start"]
+
+    def storage_status(self):
+        return {**self.storage.status(self._storage_active_count()),
+                "build_cache": self.build_environment.status(),
+                "waiting_tasks": sum((task.get("status_detail") or "").startswith(WAIT_PREFIX)
+                                     for task in self.db.list_tasks_by_status(["queued"]))}
 
     def _launch(self, task_id: str, turn: _Turn) -> None:
         job = asyncio.create_task(self._run(task_id, turn))
@@ -776,6 +858,7 @@ class TaskManager(CodexExecution):
                     if self._pause_for_dependencies(task_id, turn, log):
                         return
                     self.db.set_status(task_id, "starting")
+                    self._preparing.add(task_id)
                     if await self._prepare(task_id, log, turn):
                         if self._pause_for_dependencies(task_id, turn, log):
                             return
@@ -815,18 +898,55 @@ class TaskManager(CodexExecution):
                 self._procs.pop(task_id, None)
                 self._active_turns.pop(task_id, None)
                 self._stop_requested.discard(task_id)
+                self._preparing.discard(task_id)
+                self._shutdown_starts.discard(task_id)
                 self._guard_stops.pop(task_id, None)
                 self._stop_deadline.pop(task_id, None)
                 self._attempts.pop(task_id, None)
 
     def _pause_for_dependencies(self, task_id: str, turn: _Turn, log: TaskLog) -> bool:
-        if turn.trigger != "initial" or turn.ignore_dependencies or self.db.dependencies_ready(task_id):
+        if self._cancel_before_launch(task_id, turn, log):
+            return True
+        if turn.scheduled_launch and not self.db.scheduled_dependencies_ready(task_id):
+            # Keep the running instruction's reservation on this thread. Its
+            # prerequisites belong to the instruction, not the initial task.
+            self._requeue_start(task_id, turn, log, "dependency_wait", "Waiting for scheduled dependencies.")
+            return True
+        if not turn.requires_dependencies() or self.db.dependencies_ready(task_id):
             return False
         task = self.get(task_id)
+        turn.preserve_prepared_thread()
         if self.db.transition(task_id, task["status"], "waiting_dependencies", claimed_by=None, claimed_at=None,
+                              pending_turn=turn.to_json(),
                               status_detail="Waiting for dependencies to succeed."):
             log.add_system("dependency success was revoked before execution; waiting again")
             self._end_attempt(task_id, "dependency_wait", turn)
+        return True
+
+    def _requeue_start(self, task_id, turn, log, result, detail):
+        if task_id in self._stop_requested and task_id not in self._shutdown_starts:
+            self._settle(task_id, log, turn, "stopped")
+            return
+        if task_id in self._shutdown_starts:
+            detail = "Waiting to submit the pending turn after shutdown."
+        self._end_attempt(task_id, result, turn)
+        if self.get(task_id)["status"] == "queued":
+            self.db.release_claim(task_id)
+        else:
+            fields = {}
+            if turn.thread_id:
+                turn.preserve_prepared_thread()
+                fields["pending_turn"] = turn.to_json()
+            self.db.transition(task_id, "starting", "queued", claimed_by=None, claimed_at=None,
+                               status_detail=detail, **fields)
+
+    def _cancel_before_launch(self, task_id, turn, log):
+        if task_id not in self._stop_requested:
+            return False
+        if task_id in self._shutdown_starts:
+            self._requeue_start(task_id, turn, log, "shutdown", "")
+        else:
+            self._settle(task_id, log, turn, "stopped")
         return True
 
     async def _prepare(self, task_id: str, log: TaskLog, turn: _Turn) -> bool:
@@ -842,6 +962,8 @@ class TaskManager(CodexExecution):
         except (TaskError, FileError, AttachmentError) as e:
             self._settle(task_id, log, turn, "failed", failure=Failure("invalid_attachment", recovery.NON_RETRYABLE, str(e)))
             return False
+        if self._pause_for_dependencies(task_id, turn, log):
+            return False
         task = self.get(task_id)
         if turn.resume_thread:
             if turn.resume_thread != session_id(task):
@@ -851,10 +973,16 @@ class TaskManager(CodexExecution):
             except ValueError as e:
                 raise ProviderError("session_ownership", str(e)) from e
         await self.providers.get(task["provider"]).preflight(task)
-        failure = await self._ensure_worktree(task, log)
+        try:
+            failure = await self._ensure_worktree(task, log)
+        except CheckoutDeferred as error:
+            self._requeue_start(task_id, turn, log, "storage_wait", WAIT_PREFIX + str(error))
+            return False
         if failure:
             log.add_system(f"cannot start: {failure.message}")
             self._settle(task_id, log, turn, "failed", failure=failure)
+            return False
+        if self._cancel_before_launch(task_id, turn, log):
             return False
         from .autopilot.providers import ProviderFailure
         try:
@@ -886,25 +1014,90 @@ class TaskManager(CodexExecution):
 
     async def _ensure_worktree(self, task: dict, log: TaskLog) -> Optional[Failure]:
         """Create the worktree of a task that waited for its dependencies. An existing one that has vanished is NOT recreated."""
+        turn = self._pending_turn(task)
+        # Legacy storage waits predate both pin fields. A generated task
+        # branch identifies an ordinary checkout even after a task rename.
+        ordinary = task["branch"].startswith(f"codex-gui/{task['id']}-")
+        verify_first = (turn.first_launch or turn.trigger == "initial") and (task["checkout_pinned"] or ordinary)
         if task["worktree_pending"]:
             repo, wt = task["repository"], Path(task["worktree"])
             async with self._repo_locks.setdefault(repo, asyncio.Lock()):
                 try:
-                    sha = await git.resolve_commit(repo, task["base_ref"])  # the base as it is now, not as it was at creation
+                    # Only dependency waits follow the moving ref. Storage and gate
+                    # contention must not change an ordinary task's validated input.
+                    sha = (task["base_sha"] if task["checkout_pinned"]
+                           else await git.resolve_commit(repo, task["base_ref"]))
                     if sha is None:
                         return Failure("git_invalid", recovery.NON_RETRYABLE, f"base ref not found: {task['base_ref']}")
-                    if task["provider"] == "claude":
-                        await git.create_worktree(repo, wt, task["branch"], sha, disable_hooks=True)
+                    try:
+                        await check_subdir_in_ref(repo, sha, task["cwd_subdir"])
+                    except ValueError as error:
+                        return Failure("git_invalid", recovery.NON_RETRYABLE, str(error))
+                    if task["id"] in self._stop_requested:
+                        raise CheckoutDeferred("checkout cancelled")
+                    if wt != worktree_path(self.settings.worktrees_dir, repo, task["id"]):
+                        return Failure("git_invalid", recovery.NON_RETRYABLE, "unexpected pending worktree path")
+                    if os.path.lexists(wt):
+                        if not task["checkout_pinned"]:
+                            return Failure("git_invalid", recovery.NON_RETRYABLE, "pending worktree does not match checkout intent")
                     else:
-                        await git.create_worktree(repo, wt, task["branch"], sha)
+                        with launch_guard(self.settings.home, exclusive=True) as acquired:
+                            if not acquired:
+                                raise CheckoutDeferred("checkout gate busy")
+                            space = self._storage_check(str(wt), exclude_task_id=task["id"])
+                            if not space["can_start"]:
+                                raise CheckoutDeferred(space["reason"])
+                            # If Git finishes before a crash, recovery must
+                            # verify the exact branch and resolved commit.
+                            self.db.update_task(task["id"], base_sha=sha, checkout_pinned=1)
+                            if task["provider"] == "claude":
+                                await git.create_worktree(repo, wt, task["branch"], sha, disable_hooks=True)
+                            else:
+                                await git.create_worktree(repo, wt, task["branch"], sha)
+                    # A successful post-checkout hook can still change HEAD.
+                    # Require the same evidence for new and recovered checkouts.
+                    if not await git.matches_checkout(repo, wt, task["branch"], sha):
+                        return Failure("git_invalid", recovery.NON_RETRYABLE, "pending worktree does not match checkout intent")
                 except git.GitError as e:
                     return recovery.classify_git_error(str(e))
-            self.db.update_task(task["id"], worktree_pending=0, base_sha=sha, git_summary="clean")
-            log.add_system(f"worktree created: {wt} (branch {task['branch']}, base {task['base_ref']} {sha[:10]})")
-            return None
+        elif verify_first:
+            # Shutdown or a dependency wait can leave a completed checkout
+            # queued without ever starting Codex. Its original pin still applies.
+            repo, wt = task["repository"], Path(task["worktree"])
+            try:
+                if (wt != worktree_path(self.settings.worktrees_dir, repo, task["id"])
+                        or not await git.matches_checkout(repo, wt, task["branch"], task["base_sha"])):
+                    return Failure("git_invalid", recovery.NON_RETRYABLE, "queued checkout no longer matches its pin")
+            except git.GitError as e:
+                return recovery.classify_git_error(str(e))
         if task["worktree_removed"] or not os.path.isdir(task["worktree"]):
             return Failure("worktree_missing", recovery.NON_RETRYABLE,
                            "the worktree no longer exists; it is not recreated automatically")
+        # A recovered or requeued checkout may contain staged changes since
+        # Git finished. Validate its actual cwd before accepting it.
+        try:
+            root = Path(task["worktree"])
+            if root.resolve(strict=True) != root:
+                raise ValueError("the worktree path has been redirected")
+            check_subdir(task["worktree"], task["cwd_subdir"])
+        except (ValueError, OSError, RuntimeError) as error:
+            return Failure("git_invalid", recovery.NON_RETRYABLE, str(error))
+        if task["worktree_pending"]:
+            # Persist the inferred state even for a legacy retry. A restart
+            # after checkout can no longer infer it from worktree_pending.
+            pending = self._pending_turn(task)
+            pending.first_launch = True
+            self.db.update_task(task["id"], worktree_pending=0, base_sha=sha, git_summary="clean",
+                                pending_turn=pending.to_json())
+            log.add_system(f"worktree created: {wt} (branch {task['branch']}, base {task['base_ref']} {sha[:10]})")
+            # Git may have spent the remaining free space. Persist the verified
+            # checkout first so a storage wait never repeats worktree add.
+            with launch_guard(self.settings.home, exclusive=True) as acquired:
+                if not acquired:
+                    raise CheckoutDeferred("checkout gate busy")
+                space = self._storage_check(str(wt), exclude_task_id=task["id"])
+                if not space["can_start"]:
+                    raise CheckoutDeferred(space["reason"])
         return None
 
     async def _record_git_state(self, task: dict, log: TaskLog) -> None:
@@ -957,6 +1150,13 @@ class TaskManager(CodexExecution):
         becomes retry_wait instead of failed. Sync and last: once the status is terminal a new turn may be started.
         Returns the status that was set."""
         task = self.get(task_id)
+        if task_id in self._preparing and task_id in self._stop_requested:
+            # The same cancellation decision applies if an awaited preflight
+            # raises instead of returning to the normal pre-submission gate.
+            if task_id in self._shutdown_starts:
+                self._requeue_start(task_id, turn, log, "shutdown", "")
+                return "queued"
+            status, failure = "stopped", None
         if status == "failed" and task_id in self._stop_requested:  # Stop wins over whatever the stop made fail: never retried
             status, failure = ("interrupted" if self._shutting_down else "stopped"), None
         fields.setdefault("finished_at", now_iso())
@@ -1024,10 +1224,11 @@ class TaskManager(CodexExecution):
             return _Turn("", resume_thread=thread, kind="compact", trigger=trigger, service_tier=turn.service_tier)
         if thread and (turn.started or turn.prompt == RECOVERY_PROMPT):  # (a recovery turn only exists after a started one)
             return _Turn(RECOVERY_PROMPT, resume_thread=thread, trigger=trigger, service_tier=turn.service_tier)
-        if thread:
-            return _Turn(turn.prompt, resume_thread=thread, trigger=trigger, service_tier=turn.service_tier,
-                         fresh_ok=turn.fresh_ok or turn.resume_thread is None, attachment_ids=list(turn.attachment_ids))
-        return _Turn(turn.prompt, trigger=trigger, service_tier=turn.service_tier, attachment_ids=list(turn.attachment_ids))
+        return _Turn(turn.prompt, resume_thread=thread, trigger=trigger, service_tier=turn.service_tier,
+                     fresh_ok=bool(thread) and (turn.fresh_ok or turn.resume_thread is None),
+                     attachment_ids=list(turn.attachment_ids),
+                     scheduled_launch=turn.scheduled_launch, scheduled_id=turn.scheduled_id,
+                     first_launch=turn.first_launch or turn.trigger == "initial", ignore_dependencies=turn.ignore_dependencies)
 
     def _mark_started(self, task_id: str, turn: _Turn) -> None:
         """Codex confirmed the turn started: remember it, so that a retry knows its instruction is in the thread."""
@@ -1038,7 +1239,7 @@ class TaskManager(CodexExecution):
     def _in_flight_turn(self, task: dict) -> _Turn:
         """The turn a task was running (or was to run) when it stopped, as stored on the task. A row from before
         pending_turn existed falls back to the task's own thread, else its last instruction."""
-        return _Turn.from_json(task["pending_turn"]) or _Turn(task["last_prompt"] or task["prompt"], thread_id=session_id(task))
+        return self._saved_turn(task) or _Turn(task["last_prompt"] or task["prompt"], thread_id=session_id(task))
 
     def _turn_of(self, task: dict, trigger: Optional[str] = None) -> _Turn:
         """The recovery turn for a task that is not running in this process (manual retry, a due timer). Without a
@@ -1055,6 +1256,24 @@ class TaskManager(CodexExecution):
             raise ProviderError("session_ownership", str(e)) from e
         self.db.update_task(task_id, pending_turn=turn.to_json())
 
+    async def _prepare_build_task(self, task: dict, log: TaskLog, turn: _Turn) -> Optional[dict]:
+        try:
+            prepared = await asyncio.to_thread(self.build_environment.prepare, task)
+        except (ValueError, OSError) as error:
+            if isinstance(error, OSError) and error.errno not in {
+                    errno.EACCES, errno.EPERM, errno.EEXIST, errno.EISDIR, errno.ENOTDIR,
+                    errno.EROFS, errno.ELOOP, errno.ENAMETOOLONG}:
+                raise
+            self._settle(task["id"], log, turn, "failed", failure=Failure(
+                "build_environment", recovery.NON_RETRYABLE, str(error)[:500]))
+            return None
+        if self._pause_for_dependencies(task["id"], turn, log):
+            return None
+        for note in prepared["build_environment_notes"]:
+            log.add_system(note)
+        return prepared
+
+
     # ----- exec backend -----
 
     async def _run_process(self, task_id: str, log: TaskLog, turn: _Turn) -> None:
@@ -1063,10 +1282,16 @@ class TaskManager(CodexExecution):
         task = self.get(task_id)
         task = {**task, "image_paths": self.attachments.paths(turn.attachment_ids),
                 "service_tier": turn.service_tier or task["service_tier"]}
+        # Keep compiler cache paths and environment overrides inside the Codex sandbox.
+        if task["provider"] == "codex":
+            task = await self._prepare_build_task(task, log, turn)
+            if task is None:
+                return
         engine = self.providers.get(task["provider"])
         if task["provider"] == "codex":
             engine.runner = self.runner  # Preserve the supported injected-runner seam.
         try:
+            self._preparing.discard(task_id)
             proc = await engine.spawn(task, turn.resume_thread)
         except OSError as e:
             log.add_system(f"failed to start {task['provider']}: {e}")
@@ -1491,6 +1716,7 @@ class TaskManager(CodexExecution):
                 raise TaskError(f"task changed while it was being stopped: {e}", 409) from e
         if task_id not in self._jobs:
             return self._stop_orphan(task)
+        self._shutdown_starts.discard(task_id)
         self._stop_requested.add(task_id)
         if self.task_uses_app_server(task):
             await self._interrupt(task_id)  # no-op until the turn id is known; the turn loop repeats it then
@@ -1528,6 +1754,21 @@ class TaskManager(CodexExecution):
     async def shutdown(self) -> None:
         """Called when the GUI exits: running turns are stopped. Threads stay on disk and can be resumed later."""
         self._shutting_down = True
+        # Mark unsubmitted turns before yielding to a scheduler or GC drain.
+        # After submission only the normal interrupt path may handle them.
+        preparing = []
+        for task_id, job in list(self._jobs.items()):
+            task = self.db.get_task(task_id)
+            if not task:
+                continue
+            if task["status"] == "queued":
+                job.cancel()
+                self.db.release_claim(task_id)
+            elif task_id in self._preparing:
+                preparing.append(job)
+                if task_id not in self._stop_requested:
+                    self._shutdown_starts.add(task_id)
+                    self._stop_requested.add(task_id)
         await self.autopilot.shutdown()
         await self.scheduler.stop()
         if self._gc_job is not None:
@@ -1536,11 +1777,15 @@ class TaskManager(CodexExecution):
         self.db.remove_status_listener(self._status_changed)
         for task_id in list(self._jobs):
             task = self.db.get_task(task_id)
-            if task and task["status"] in ACTIVE_STATUSES:
+            if task and task["status"] in ("starting", "running") and task_id not in self._preparing:
                 try:
                     await self.stop(task_id)
                 except TaskError:
                     pass
+        if preparing:
+            # Git and thread workers can outlive the process stop timeout.
+            # They must persist their result before the lifespan closes SQLite.
+            await asyncio.shield(asyncio.gather(*preparing, return_exceptions=True))
         jobs = list(self._jobs.values())
         if jobs:
             await asyncio.wait(jobs, timeout=self.settings.stop_grace_seconds + READER_DRAIN_SECONDS + 5)
@@ -1680,9 +1925,13 @@ class TaskManager(CodexExecution):
         if trigger == "manual_retry":
             self.providers.pause(task["provider"], False)
         try:
-            self.db.set_status(task["id"], "queued", pid=None, proc_identity=None, exit_code=None, finished_at=None,
-                               status_detail="", pending_turn=turn.to_json(), claimed_by=None, claimed_at=None,
-                               next_retry_at=None, last_retry_at=timestamp())
+            fields = dict(pid=None, proc_identity=None, exit_code=None, finished_at=None,
+                          status_detail="", pending_turn=turn.to_json(), claimed_by=None, claimed_at=None,
+                          next_retry_at=None, last_retry_at=timestamp())
+            if turn.scheduled_launch:
+                self.db.retry_scheduled(task, turn.scheduled_id, turn.prompt, fields)
+            else:
+                self.db.set_status(task["id"], "queued", **fields)
         except InvalidTransition as e:
             raise TaskError(f"task changed meanwhile: {e}", 409) from e
         self._dispatch(task["id"])
@@ -1735,9 +1984,15 @@ class TaskManager(CodexExecution):
             raise TaskError("Build artifact GC is already running or shutting down", 409, "gc_busy")
         self._gc_job = asyncio.create_task(asyncio.to_thread(self.artifact_gc.run, dry_run, trigger))
         def finished(job):
-            if not job.cancelled() and job.exception() is not None:
+            if job.cancelled():
+                return
+            if job.exception() is not None:
                 logger.error("build artifact GC failed: %s", job.exception())
-            self.scheduler.wake()
+                return
+            # Busy workers leave history unchanged. Retry on the ordinary
+            # scheduler interval instead of spinning on the held gate.
+            if job.result().get("status") not in {"busy", "not_due"}:
+                self.scheduler.wake()
         self._gc_job.add_done_callback(finished)
         return self._gc_job
 
@@ -1750,6 +2005,11 @@ class TaskManager(CodexExecution):
             return
         if self.artifact_gc.due():
             self.start_artifact_gc(dry_run=not self.artifact_gc.settings()["auto_delete"], trigger="daily")
+        elif self.artifact_gc.settings()["auto_delete"] and not self._storage_check()["can_start"]:
+            # Pressure may justify a scan before the next daily run. Never relax
+            # retention/protection rules, or repeatedly walk hundreds of GiB.
+            if self.artifact_gc.due(3600):
+                self.start_artifact_gc(dry_run=False, trigger="storage_pressure")
 
     # ---------- scheduled instructions (a follow-up turn for an existing thread, after other tasks) ----------
 
@@ -1871,8 +2131,10 @@ class TaskManager(CodexExecution):
         thread = task and session_id(task)
         if not task or not thread or task["status"] != "completed":
             return False
+        if not self._storage_check(task["worktree"])["can_start"]:
+            return False
         turn = _Turn(row["prompt"], resume_thread=thread, trigger="scheduled_instruction", service_tier=row["service_tier"],
-                     attachment_ids=json.loads(row["attachment_ids"]))
+                     attachment_ids=json.loads(row["attachment_ids"]), scheduled_launch=True, scheduled_id=row["id"])
         try:
             if not self.db.claim_scheduled(row["id"], self._queue_fields(turn), thread,
                     on_claim=lambda connection:self.autopilot.queue_owner_turn(task,turn,{},_connection=connection,_scheduled=True)):
@@ -1897,6 +2159,10 @@ class TaskManager(CodexExecution):
             return  # The turn finished; its managed validation/independent acceptance is still pending.
         if task is None:
             self.db.finish_scheduled(row["id"], "failed", "the target task no longer exists")
+        elif task["status"] == "queued" and not task["claimed_by"]:
+            turn = self._pending_turn(task)
+            if turn.scheduled_launch and turn.scheduled_id in (None, row["id"]):
+                self.db.block_unstarted_scheduled(row["id"], task, self.autopilot.block_scheduled_owner_turn)
         elif task["status"] == "completed":
             self.db.finish_scheduled(row["id"], "completed" if task["task_outcome"] == "success" else "failed",
                                     "" if task["task_outcome"] == "success" else task["outcome_reason"])
@@ -1981,7 +2247,7 @@ class TaskManager(CodexExecution):
             self.db.release_claim(task_id)
             return True
         if status == "retry_wait":
-            if task["worktree_removed"] or not os.path.isdir(task["worktree"]):
+            if task["worktree_removed"] or (not task["worktree_pending"] and not os.path.isdir(task["worktree"])):
                 TaskLog.note(self.log_path(task_id), "GUI restarted during the retry wait and the worktree no longer exists; not retrying.")
                 self.db.set_status(task_id, "failed", finished_at=now_iso(), next_retry_at=None,
                                    status_detail="the worktree no longer exists; it is not recreated automatically")
@@ -2005,8 +2271,18 @@ class TaskManager(CodexExecution):
         log = TaskLog(self.log_path(task["id"]))
         try:
             log.add_system(why)
-            self._settle(task["id"], log, self._in_flight_turn(task), "failed",
-                         failure=recovery.process_lost(why), retry_trigger="restart_recovery")
+            turn = self._in_flight_turn(task)
+            failure = recovery.process_lost(why)
+            if turn.scheduled_launch and not turn.started and turn.scheduled_id is None:
+                # Only after confirming the old process is gone can we settle
+                # an ambiguous pre-submission retry without losing a live job.
+                row = self.db.legacy_scheduled_retry(task, turn.prompt, turn.resume_thread)
+                if row and row["status"] == "running":
+                    turn.scheduled_id = row["id"]
+                else:
+                    failure = Failure("unknown_reservation", recovery.NON_RETRYABLE,
+                                      "Cannot identify the scheduled instruction for this retry.")
+            self._settle(task["id"], log, turn, "failed", failure=failure, retry_trigger="restart_recovery")
         finally:
             log.close()
 
@@ -2204,6 +2480,12 @@ class TaskManager(CodexExecution):
         tasks = self.db.list_tasks()
         by_id, edges, scheduled = {t["id"]: t for t in tasks}, self.db.dependency_map(), self.db.scheduled_counts()
         return [self._present(t, latest.get(t["id"]), by_id, edges, scheduled) for t in tasks]
+
+    def task_page_view(self, **params) -> dict:
+        result = self.db.task_page(**params)
+        latest, edges, by_id, scheduled = (result.pop(k) for k in ("latest", "edges", "by_id", "scheduled"))
+        result["tasks"] = [self._present(t, latest.get(t["id"]), by_id, edges, scheduled) for t in result["tasks"]]
+        return result
 
     def attempts(self, task_id: str) -> list[dict]:
         self.get(task_id)

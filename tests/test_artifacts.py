@@ -8,6 +8,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -73,7 +74,10 @@ def test_consistent_backup_restore_preserves_nonempty_artifacts_images_and_reser
     data = b'fixed artifact survives backup and deleted source'
     restored_settings = replace(settings, home=tmp_path / 'restored')
     restored_settings.ensure_dirs()
-    with TestClient(create_app(settings, ReadingRunner(), FakeAppServer('fake'))) as c:
+    runner = ReadingRunner()
+    # The file-reading fake replaces the CLI, including its image capability probe.
+    runner.check_image_support = AsyncMock(return_value=None)
+    with TestClient(create_app(settings, runner, FakeAppServer('fake'))) as c:
         source = task(c, git_repo, attachment_ids=[upload(c, data)['id']])
         wait_done(c, source)
         artifact = snapshot(c, source, ['verification.json'])[0]
@@ -83,6 +87,7 @@ def test_consistent_backup_restore_preserves_nonempty_artifacts_images_and_reser
         image = response.json()
         ids = [incoming['id'], image['id']]
         target = task(c, git_repo, attachment_ids=ids)
+        runner.check_image_support.assert_awaited_with('exec', False)
         before = wait_done(c, target)
         m = c.app.state.manager
         m.db.update_task(source, task_outcome='needs_review')

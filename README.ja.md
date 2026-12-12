@@ -80,11 +80,13 @@ cd codex-gui
    - **Run & add another:** フォームを開いたまま次のタスクを追加。**同じリポジトリで複数タスクを並列実行**できます（タスクごとに別 branch・別 worktree）
    - **After other tasks complete:** ほかの Task が終わってから自動で開始します（[Task の依存関係](#task-の依存関係)）
 3. worktree と branch が作られ、その中で Codex が起動する（ダッシュボードは 2 秒ごとに自動更新）
-4. ダッシュボードはリポジトリで絞り込み可能。行をクリックすると詳細画面。Codex ログ（種別名をクリックで生イベント JSON）と Git の Status / Diff / Log を確認
+4. ダッシュボードは既定で10件ずつ表示し、**Per page** で30・50件にも変更できます（ブラウザに保存）。検索（タスク名・ID・リポジトリ・ブランチ）、リポジトリ・ステータスの絞り込み、ソートは全タスクを対象に適用します。PC・スマートフォンとも前後移動・現在／総ページ数・総件数を表示。表示件数やフィルタの変更で先頭ページに戻り、定期更新ではページ位置を維持します。行から詳細画面を開くと、Codex ログ（種別名をクリックで生イベント JSON）と Git の Status / Diff / Log を確認できます。
 5. 追加指示は詳細画面の **Additional instruction** から（[追加指示](#追加指示)）
 6. Stop / Commit / Push / Delete Worktree / Delete Branch は詳細画面から（[Git worktree の扱い](#git-worktree-の扱い)）
 
 Diff は **base commit との差分**（Codex が作った commit も含む）に、未追跡ファイルを加えたものです。
+
+一覧APIと性能比較の詳細は [ページネーションの検証結果](docs/task-pagination.md) を参照してください。
 
 ## セキュリティ
 
@@ -417,11 +419,17 @@ sandbox の都合で、Codex 自身は worktree の外にある `.git` に書き
 
 ## 環境変数
 
+ビルド容量は **Storage** 画面で確認できます。容量不足のタスクはキューで待機します。
+共有コンパイラキャッシュ、タスク専用TMPDIR、生成物回収の設定と制約は
+[ビルドストレージ管理](docs/build-storage.md)を参照してください。
+
 | 変数 | 既定値 | 内容 |
 | --- | --- | --- |
 | `CODEX_GUI_HOME` | `~/.local/share/codex-gui` | データ保存先 |
 | `CODEX_BIN` | `codex` | codex 実行ファイル |
 | `CODEX_GUI_MAX_CONCURRENT` | `0` (無制限) | 同時実行数。超過分は `queued` で待つ（利用枠から自動で変えることはありません） |
+| `CODEX_GUI_BUILD_CACHE` / `CODEX_GUI_BUILD_CACHE_MAX_GIB` | `1` / `20` | コンパイラキャッシュ自動設定と各キャッシュの上限GiB。既存の独自設定は尊重 |
+| `CODEX_GUI_MIN_FREE_GIB` / `CODEX_GUI_TASK_RESERVE_GIB` | `10` / `2` | タスク起動時の空き容量下限と、実行中・新規タスクあたりの予約容量GiB |
 | `CODEX_GUI_BACKEND` | `app-server` | `app-server`（thread / turn）または `exec`（従来の `codex exec`） |
 | `CODEX_GUI_SUBSCRIPTION_ONLY` | `1` | `1`: ChatGPT ログイン以外では実行せず、codex の環境から API キー変数を除く |
 | `CODEX_GUI_CONTEXT_WARN_PERCENT` | `80` | Context Guard が警告する context 使用率（%） |

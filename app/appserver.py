@@ -207,7 +207,8 @@ class AppServerClient:
             line = await proc.stderr.readline()
             if not line:
                 return
-            self.stderr_tail = (self.stderr_tail + [line.decode(errors="replace").rstrip()])[-20:]
+            if self._proc is proc:
+                self.stderr_tail = (self.stderr_tail + [line.decode(errors="replace").rstrip()])[-20:]
 
     async def _read_loop(self, proc) -> None:
         try:
@@ -225,8 +226,8 @@ class AppServerClient:
             pass
         finally:
             if self._proc is proc:
-                tail = " | ".join(self.stderr_tail[-3:])
-                self._fail_all("codex app-server exited" + (f": {tail}" if tail else ""))
+                # stderr belongs to the shared process. Never broadcast it to task logs.
+                self._fail_all("codex app-server exited")
 
     def _dispatch(self, msg: dict) -> None:
         method, mid = msg.get("method"), msg.get("id")

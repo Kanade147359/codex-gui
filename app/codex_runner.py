@@ -13,6 +13,7 @@ from typing import Optional
 from .attachments import AttachmentError
 
 from .appserver import subscription_env
+from .build_environment import MANAGED_VARIABLES
 from .ctx_config import efficiency_config, task_cwd
 from .completion import SCHEMA_PATH
 
@@ -22,6 +23,15 @@ MESSAGE_MAX_CHARS = 2000
 
 
 WEB_SEARCH_MODES = ("cached", "live", "disabled")
+
+
+def task_build_env(task: dict) -> dict:
+    if task.get("sandbox") != "workspace-write":
+        return {}
+    # Runtime build configuration must not become a second route for credentials
+    # that subscription_env deliberately removes from the process environment.
+    return {name: value for name, value in task.get("build_env", {}).items()
+            if name in MANAGED_VARIABLES and isinstance(value, str)}
 
 
 def web_search_mode(task: dict) -> str:
@@ -48,10 +58,16 @@ def task_config(task: dict) -> dict:
     # Context Efficiency (tool output cap, nested agents, skills budget, tool profile): frozen per task, see ctx_config.
     cfg.update(efficiency_config(task))
     dirs = [d.strip() for d in (task.get("writable_dirs") or "").splitlines() if d.strip()]
+    if task.get("sandbox") == "workspace-write":
+        # Per-thread shell settings also work with the shared app-server. Keep
+        # values scalar: JSON objects are not valid TOML inline tables for -c.
+        for name, value in task_build_env(task).items():
+            cfg[f"shell_environment_policy.set.{name}"] = value
+        dirs.extend(task.get("build_writable_roots", []))
     if task.get("cwd_subdir"):
         dirs.append(task["worktree"])  # a sub-directory as cwd must not shrink what Codex may write: the whole worktree stays writable
     if dirs:
-        cfg["sandbox_workspace_write.writable_roots"] = dirs
+        cfg["sandbox_workspace_write.writable_roots"] = list(dict.fromkeys(dirs))
     if task.get("network_access") and task.get("sandbox") == "workspace-write":
         # Without it the workspace-write sandbox has no network at all (git fetch / push, gh, package installs fail).
         cfg["sandbox_workspace_write.network_access"] = True
@@ -91,6 +107,7 @@ class CodexRunner:
         self.subscription_only = subscription_only
         # Common working instructions, given to a NEW session only (a resumed one already has them).
         self.instructions = ""
+        self.temporary_dir: Optional[Path] = None
         self._image_support = set()
 
     def build_command(self, task: dict, resume_thread: Optional[str] = None) -> list[str]:
@@ -135,7 +152,7 @@ class CodexRunner:
         if key in self._image_support:
             return
         try:
-            with tempfile.TemporaryDirectory(prefix="codex-gui-images-") as directory:
+            with tempfile.TemporaryDirectory(prefix="codex-gui-images-", dir=self.temporary_dir) as directory:
                 if backend == "exec":
                     args = [self.codex_bin, "exec", *(["resume"] if resume else []), "--help"]
                 else:
@@ -165,7 +182,7 @@ class CodexRunner:
         return await asyncio.create_subprocess_exec(
             *self.build_command(task, resume_thread),
             cwd=task_cwd(task),
-            env=subscription_env(self.subscription_only),  # SSH_AUTH_SOCK, minus API keys; the agent is shared
+            env=subscription_env(self.subscription_only, task_build_env(task)),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -246,11 +263,11 @@ def parse_line(line: str) -> dict:
     if stripped.startswith("{"):
         try:
             event = json.loads(stripped)
-        except ValueError:
-            event = None
-        if isinstance(event, dict):
-            etype, message = summarize_event(event)
-            return {"type": etype, "message": message, "event": event}
+            if isinstance(event, dict):
+                etype, message = summarize_event(event)
+                return {"type": etype, "message": message, "event": event}
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            pass  # Unexpected event shape: keep the original line and continue draining stdout.
     return {"type": "raw", "message": line.rstrip("\n"), "event": None}
 
 

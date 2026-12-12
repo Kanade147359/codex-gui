@@ -79,11 +79,13 @@ Settings can be changed with environment variables ([Environment Variables](#env
    - **Run & add another:** Keep the form open and add the next task. You can **run multiple tasks in parallel on the same repository** (each task gets its own branch and worktree)
    - **After other tasks complete:** Start automatically once other tasks have finished ([Task Dependencies](#task-dependencies))
 3. A worktree and branch are created, and Codex starts inside it (the dashboard refreshes every 2 seconds)
-4. The dashboard can be filtered by repository. Click a row to open the detail page, where you can inspect the Codex log (click an event type to see the raw event JSON) and Git Status / Diff / Log
+4. The dashboard shows 10 tasks per page; **Per page** also offers 30 and 50 and remembers your choice in this browser. Search (name, ID, repository, branch), repository/status filters and sorting apply to all tasks before pagination. Previous/Next and the page/total counts work on desktop and mobile; changing filters or page size returns to page 1. Automatic refresh keeps the current page. Click a row for the detail page (Codex log — click an event type for raw JSON — and Git Status / Diff / Log).
 5. Send follow-ups from **Additional instruction** on the detail page ([Follow-up Instructions](#follow-up-instructions))
 6. Stop / Commit / Push / Delete Worktree / Delete Branch are all on the detail page ([Git Worktree Handling](#git-worktree-handling))
 
 The diff shown is the **difference from the base commit** (including commits Codex made), plus untracked files.
+
+Task list API and performance measurements: [pagination validation](docs/task-pagination.md).
 
 ## Security
 
@@ -405,11 +407,18 @@ Because of the sandbox, Codex itself may be unable to write to the `.git` outsid
 
 ## Environment Variables
 
+The **Storage** page reports capacity and compiler-cache availability. Tasks wait
+in the queue when their storage admission budget is unavailable. See
+[build storage](docs/build-storage.md) for managed temporary files, shared caches,
+retention, and compatibility limits.
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `CODEX_GUI_HOME` | `~/.local/share/codex-gui` | Data directory |
 | `CODEX_BIN` | `codex` | codex executable |
 | `CODEX_GUI_MAX_CONCURRENT` | `0` (unlimited) | Concurrent runs. Excess tasks wait as `queued` (never changed automatically from the usage limit) |
+| `CODEX_GUI_BUILD_CACHE` / `CODEX_GUI_BUILD_CACHE_MAX_GIB` | `1` / `20` | Automatic compiler-cache configuration and the limit in GiB for each cache; existing custom settings are respected |
+| `CODEX_GUI_MIN_FREE_GIB` / `CODEX_GUI_TASK_RESERVE_GIB` | `10` / `2` | Free-space floor and estimated reserve in GiB per active/new task |
 | `CODEX_GUI_BACKEND` | `app-server` | `app-server` (thread / turn) or `exec` (legacy `codex exec`) |
 | `CODEX_GUI_SUBSCRIPTION_ONLY` | `1` | `1`: run only with a ChatGPT login, and strip API-key variables from codex's environment |
 | `CODEX_GUI_CONTEXT_WARN_PERCENT` | `80` | Context usage (%) at which Context Guard warns |

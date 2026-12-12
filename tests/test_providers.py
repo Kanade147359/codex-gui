@@ -378,7 +378,7 @@ def test_backup_restore_preserves_both_providers_sessions_and_dependencies(git_r
         assert restored.get_task(b['id'])['provider'] == 'codex'
         assert restored.get_settings('provider.claude') == m.db.get_settings('provider.claude')
         restored.bind_session(a['id'], before['provider_session_id'])
-        assert restored.list_turns(a['id'])[0]['provider'] == 'claude' 
+        assert restored.list_turns(a['id'])[0]['provider'] == 'claude'
         restored.close()
     asyncio.run(scenario())
 

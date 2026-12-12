@@ -70,6 +70,22 @@
   </div>
 </dialog>
 
+<section class="task-list-controls" data-mobile-panel="tasks queue logs" aria-label="Task list controls">
+  <label>Search <input id="task-search" type="search" maxlength="200" placeholder="Name, ID, repository, branch"></label>
+  <label>Status <select id="task-status"><option value="">All statuses</option>
+    {% for status in ['queued', 'starting', 'running', 'completed', 'failed', 'stopped', 'interrupted', 'waiting-for-quota', 'waiting_dependencies', 'retry_wait', 'blocked'] %}
+    <option value="{{ status }}">{{ status }}</option>{% endfor %}
+  </select></label>
+  <label>Sort <select id="task-sort"><option value="created_desc">Newest first</option><option value="created_asc">Oldest first</option>
+    <option value="name_asc">Name A–Z</option><option value="name_desc">Name Z–A</option><option value="status">Status</option></select></label>
+  <label>Per page <select id="task-page-size"><option>10</option><option>30</option><option>50</option></select></label>
+</section>
+<nav class="task-pagination" data-mobile-panel="tasks queue logs" aria-label="Task pagination">
+  <button id="task-prev" disabled>Previous</button>
+  <span id="task-page-info" role="status" aria-live="polite">Loading tasks…</span>
+  <button id="task-next" disabled>Next</button>
+</nav>
+<p id="task-list-error" role="alert"></p>
 <div class="tasks-scroll">
 <table class="tasks" id="tasks-table">
   <thead>

@@ -40,6 +40,8 @@ class CodexExecution:
 
     def _thread_params(self, task: dict) -> dict:
         """thread/start and thread/resume carry the same settings, so a resumed thread never drifts."""
+        if "build_env" not in task:
+            task = self.build_environment.prepare(task)
         params = {"cwd": task_cwd(task), "serviceTier": task["service_tier"], "config": nested(task_config(task)),
                   **approval_params(task)}
         if task["model"]:
@@ -48,7 +50,9 @@ class CodexExecution:
 
     async def _run_app_server_turn(self, task_id: str, log: TaskLog, turn: _Turn) -> None:
         from .task_manager import TaskError, INSTRUCTION_LOG_CHARS
-        task = self.get(task_id)
+        task = await self._prepare_build_task(self.get(task_id), log, turn)
+        if task is None:
+            return
         started_at = now_iso()
         compact = turn.kind == "compact"
         try:
@@ -131,6 +135,10 @@ class CodexExecution:
 
         queue = client.subscribe(thread_id)
         observer = await self.ctx.observer(task, model)
+        if self._pause_for_dependencies(task_id, turn, log):
+            client.unsubscribe(thread_id)
+            return
+        self._preparing.discard(task_id)
         turn_tier = turn.service_tier or task["service_tier"]
         info = self._active_turns[task_id] = {"thread": thread_id, "turn": None}
         self._note_overlap(task_id)
@@ -298,4 +306,3 @@ class CodexExecution:
             fields.update(task_outcome="incomplete", outcome_reason="Stopped before completion was accepted.", outcome_source="gate")
         # Last, and with nothing awaited afterwards: once the status is terminal a new turn may be started.
         self._settle(task_id, log, turn, status, failure=failure, **fields)
-

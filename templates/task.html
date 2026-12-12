@@ -139,8 +139,11 @@
 
 <section id="logs">
   <div class="log-heading"><h2>Codex Log <span class="muted" id="log-count"></span></h2>
+    <button id="log-older" type="button" hidden>以前のログ ↑</button>
+    <button id="log-newer" type="button" hidden>次のログ ↓</button>
     <button id="log-latest" type="button" hidden>最新へ ↓</button>
   </div>
+  <div id="log-error" role="status" class="error" hidden></div>
   <div id="log" class="log" tabindex="0" aria-label="Execution log"></div>
 </section>
 
