@@ -1218,7 +1218,7 @@ def test_review_cargo_reverse_reference(environment, kind, config):
 
 
 @pytest.mark.parametrize("kind", ["target", "scratch"])
-@pytest.mark.parametrize("via", ["link", "cargo", "descendant"])
+@pytest.mark.parametrize("via", ["link", "cargo", "descendant", "obscured"])
 def test_external_bind_reverse_reference(environment, tmp_path, monkeypatch, kind, via):
     settings, db, root, now, _ = environment
     other = _other_task(environment)
@@ -1229,6 +1229,9 @@ def test_external_bind_reverse_reference(environment, tmp_path, monkeypatch, kin
     alias = tmp_path / "alias"
     (alias / path.name).mkdir(parents=True)
     mounts = [((8, 1), "/", "/"), ((8, 1), str(path.parent), str(alias))]
+    if via == "obscured":
+        # A child of the old root is still listed behind a newer bind of its parent.
+        mounts.append(((9, 2), "/", str(alias / path.name)))
     monkeypatch.setattr(gc, "_mounts", lambda proc: mounts)
     if via == "descendant":
         mounts[1] = ((8, 1), str(path.parent), str(alias / "project"))

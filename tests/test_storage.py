@@ -884,7 +884,7 @@ def test_shutdown_preserves_unstarted_checkout(git_repo, make_manager):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("action", ["shutdown", "stop", "redirect_on_restart"])
+@pytest.mark.parametrize("action", ["shutdown", "stop", "redirect_on_restart", "branch", "replace", "head"])
 def test_stop_during_git_add_keeps_completed_checkout(git_repo, make_manager, monkeypatch, action):
     from app.task_manager import git
     first = make_manager()
@@ -927,16 +927,26 @@ def test_stop_during_git_add_keeps_completed_checkout(git_repo, make_manager, mo
             if action == "redirect_on_restart":
                 nested.rename(nested.with_name("saved"))
                 nested.symlink_to(git_repo, target_is_directory=True)
+            if action == "branch":
+                await git.run_git(nested.parent, "switch", "-c", "user-branch")
+            if action == "head":
+                await git.run_git(nested.parent, "commit", "--allow-empty", "-qm", "user commit")
+            if action == "replace":
+                nested.parent.rename(nested.parent.with_name("saved-checkout"))
+                nested.mkdir(parents=True)
+            (nested.parent / "untracked.txt").write_text("keep")
             second._tick_queue()
             if action == "shutdown":
                 await wait_for(lambda: second.get(tid)["status"] == "completed")
-            elif action == "redirect_on_restart":
+            elif action != "stop":
                 await wait_for(lambda: tid not in second._jobs)
                 assert second.get(tid)["status"] == "failed"
-                assert not second.get(tid)["codex_thread_id"] and nested.is_symlink()
-                assert (nested.with_name("saved") / "file").exists()
+                assert not second.get(tid)["codex_thread_id"]
+                if action == "redirect_on_restart":
+                    assert nested.is_symlink() and (nested.with_name("saved") / "file").exists()
             else:
                 assert second.get(tid)["status"] == "stopped"
+            assert (nested.parent / "untracked.txt").read_text() == "keep"
             assert calls == [task["branch"]]
         finally:
             await second.shutdown()

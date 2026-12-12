@@ -945,6 +945,42 @@ def test_T16_git_snapshot_and_commit_never_execute_configured_filters(git_repo, 
     asyncio.run(scenario())
 
 
+def test_revoked_scheduled_owner_turn_cannot_start_a_repair(make_manager, git_repo):
+    from app.artifact_gc import launch_guard
+    from test_scheduled_instructions import row, settle
+
+    async def scenario():
+        m = make_manager()
+        ap = install(m)
+        try:
+            identity = await register(ap, plan(git_repo))
+            await drive(m, lambda: ap.ledger.view(identity)["state"] == "completed")
+            node = ap.ledger.view(identity)["nodes"][0]
+            tid = node["task_id"]
+            row(m.db, "prerequisite")
+            with launch_guard(m.settings.home, exclusive=True):
+                scheduled = await m.schedule_instruction(tid, "Unsent instruction", depends_on=["prerequisite"])
+                assert scheduled["status"] == "running" and not m.get(tid)["claimed_by"]
+                settle(m.db, "prerequisite", "running")
+                m.db.set_status("prerequisite", "failed")
+                m._tick_scheduled()
+            assert m.db.get_scheduled(scheduled["id"])["status"] == "blocked"
+            assert m.get(tid)["task_outcome"] == "blocked"
+            for _ in range(4):
+                m.tick()
+                await asyncio.sleep(0.02)
+            after = ap.ledger.node_for_task(tid)
+            assert after["state"] == "blocked_scope" and after["fix_rounds"] == 0
+            assert not ap.ledger.rows("operations", "kind='owner_turn' AND state='reserved'")
+            assert len(m.db.list_turns(tid)) == 1
+            assert not any(r["prompt"] == "Unsent instruction" and r["kind"] == "scheduled_instruction"
+                           for r in m.db.list_messages(tid))
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_T11_scheduled_owner_turns_wait_for_independent_acceptance_and_run_serially(make_manager, git_repo):
     async def scenario():
         m = make_manager()
