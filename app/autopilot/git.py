@@ -6,7 +6,7 @@ from pathlib import Path
 import os
 import signal
 
-from app.git_manager import GitError
+from app.git_manager import GitError, git_read_options
 from app.ssh_agent import child_env
 from .policy import owns
 
@@ -42,6 +42,7 @@ async def git(root, *args, check=True, _filter_probe=True, _stdout_consumer=None
         "-c",
         "core.attributesFile=/dev/null",
         *filters,
+        *git_read_options(args),
         *args,
         env=child_env({"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat"}),
         stdin=asyncio.subprocess.DEVNULL,
@@ -98,9 +99,12 @@ async def scope(root, base, head):
 
 async def changed_paths(root, base, head="HEAD"):
     _, committed, _ = await git(root, "diff", "--name-only", "-z", "--no-renames", base, head)
-    _, dirty, _ = await git(root, "diff", "--name-only", "-z", "--no-renames", "HEAD")
+    # Porcelain checks even touched binary files without refreshing the
+    # on-disk index. Disabling rename detection gives one path per record.
+    _, dirty, _ = await git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no")
     _, untracked, _ = await git(root, "ls-files", "--others", "--exclude-standard", "-z")
-    tracked = set((committed + dirty).split("\0")) - {""}
+    tracked = set(committed.split("\0")) - {""}
+    tracked.update(entry[3:] for entry in dirty.split("\0") if entry)
     if any(p.split("/")[0] in (".autopilot-inputs", ".autopilot-fix") for p in tracked):
         raise ValueError("controller input files must not enter candidate Git history")
     return tracked | {
@@ -111,8 +115,11 @@ async def changed_paths(root, base, head="HEAD"):
 async def submit_head(task, spec, permission):
     root = task["worktree"]
     paths = await changed_paths(root, task["base_sha"])
-    if any(not owns(p, spec["paths"]) for p in paths):
-        raise ValueError("candidate contains changes outside approved edit ownership")
+    outside = sorted(p for p in paths if not owns(p, spec["paths"]))
+    if outside:
+        raise ValueError("candidate contains changes outside approved edit ownership: "
+                         f"base={task['base_sha']}; head={await sha(root)}; "
+                         f"unowned_paths={outside[:8]} (total={len(outside)})")
     _, dirty, _ = await git(
         root, "status", "--porcelain", "--", ".", ":(exclude).autopilot-inputs", ":(exclude).autopilot-fix"
     )

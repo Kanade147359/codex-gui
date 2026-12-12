@@ -3,6 +3,7 @@ import logging
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -34,6 +35,16 @@ class _Rollback(Exception):
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS artifact_gc_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    dry_run INTEGER NOT NULL,
+    trigger TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    released_bytes INTEGER NOT NULL DEFAULT 0,
+    report_json TEXT NOT NULL DEFAULT '{}'
+);
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -58,6 +69,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     codex_thread_id TEXT,
     last_turn_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_repo_created ON tasks(repository, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_name ON tasks(name COLLATE NOCASE);
 -- One row per completed Codex turn. The *_tokens columns are that turn's own usage;
 -- total_json is the thread total exactly as the CLI reported it (the baseline for the next turn).
 CREATE TABLE IF NOT EXISTS turns (
@@ -178,6 +193,18 @@ CREATE TABLE IF NOT EXISTS task_messages (
     attachment_ids TEXT NOT NULL DEFAULT '[]', kind TEXT NOT NULL, created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_messages_task ON task_messages(task_id, id);
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY, source_task_id TEXT NOT NULL, relative_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, revision TEXT NOT NULL DEFAULT '',
+    UNIQUE(source_task_id, relative_path, sha256)
+);
+CREATE TABLE IF NOT EXISTS artifact_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, source_task_id TEXT NOT NULL,
+    relative_path TEXT NOT NULL, attachment_id TEXT, artifact_id TEXT,
+    UNIQUE(task_id, source_task_id, relative_path)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_artifact_sources ON artifact_requests(source_task_id)
+    WHERE attachment_id IS NULL;
 CREATE TABLE IF NOT EXISTS recent_repos (
     path TEXT PRIMARY KEY,
     last_used TEXT NOT NULL
@@ -193,13 +220,38 @@ TASK_COLUMNS = (
     "five_hour_used_before five_hour_used_after weekly_used_before weekly_used_after quota_overlap "
     "last_prompt status_detail failure_source "
     "dependency_policy auto_retry_enabled max_retries retry_count next_retry_at last_failure_kind last_failure_message "
-    "last_exit_code last_retry_at pending_turn claimed_by claimed_at worktree_pending proc_identity "
+    "last_exit_code last_retry_at pending_turn claimed_by claimed_at worktree_pending checkout_pinned proc_identity "
     "allow_subagents tool_output_preset tool_output_limit skills_preset skills_budget tool_profile tool_profile_config "
     "tool_profile_check cwd_subdir stop_reason compactions last_cache_activity_at last_request_input long_context_ack "
     "task_outcome outcome_reason outcome_source completion_checked_at manual_override manual_override_at manual_override_by "
     "completion_contract completion_checks semantic_result completion_pending "
     "evidence_result evidence_reason approval_source approved_at"
 ).split()
+
+# Deliberately omit prompts, completion artifacts, tool configuration and process/session state.
+TASK_LIST_COLUMNS = (
+    "id name repository branch model reasoning_effort service_tier status git_summary branch_deleted "
+    "created_at started_at finished_at last_turn_at context_tokens context_window context_guard compactions "
+    "status_detail task_outcome outcome_reason retry_count max_retries next_retry_at last_failure_message"
+).split()
+TASK_LIST_SORTS = {
+    "created_desc": "created_at DESC, rowid DESC", "created_asc": "created_at, rowid",
+    "name_asc": "name COLLATE NOCASE, rowid", "name_desc": "name COLLATE NOCASE DESC, rowid DESC",
+    "status": "status, created_at DESC, rowid DESC",
+}
+
+
+def _task_list_filter(repository: str, status: str, q: str) -> tuple[str, list]:
+    clauses, params = [], []
+    for column, value in (("repository", repository), ("status", status)):
+        if value:
+            clauses.append(f"{column} = ?")
+            params.append(value)
+    if q.strip():
+        pattern = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        clauses.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in ("id", "name", "repository", "branch")) + ")")
+        params.extend([pattern] * 4)
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
 
 # Columns added after the first release: (name, definition) applied to databases that lack them.
 # service_tier holds Codex's own id: "default" is Standard speed, "priority" is Fast.
@@ -248,8 +300,10 @@ TASK_MIGRATIONS = [
     ("pending_turn", "TEXT"),
     # which GUI process claimed this queued task (atomic: only one claim succeeds), and when
     ("claimed_by", "TEXT"), ("claimed_at", "TEXT"),
-    # 1: the worktree is created just before the first run (tasks that wait for dependencies)
+    # Older pending tasks waited for dependencies and follow the ref at first checkout.
     ("worktree_pending", "INTEGER NOT NULL DEFAULT 0"),
+    # Only storage or gate deferral preserves the commit validated at submission.
+    ("checkout_pinned", "INTEGER NOT NULL DEFAULT 0"),
     # "<boot id>:<start ticks>" of the process `pid` refers to (see procinfo): a bare pid can be reused
     ("proc_identity", "TEXT"),
     # Context Efficiency. Frozen at task creation: the same Codex config goes into every thread/start|resume of the task.
@@ -293,6 +347,11 @@ def _si_deps_done(a: str) -> str:
 def _si_deps_failed(a: str) -> str:
     return ("EXISTS (SELECT 1 FROM scheduled_instruction_dependencies d JOIN tasks p ON p.id = d.depends_on_task_id "
             f"WHERE d.scheduled_instruction_id = {a}.id AND p.status IN ({_FAILED_LIST}))")
+
+
+_SCHEDULE_READY = ("EXISTS (SELECT 1 FROM scheduled_instructions s WHERE s.task_id = tasks.id "
+                   "AND s.id = COALESCE(json_extract(tasks.pending_turn, '$.scheduled_id'), s.id) "
+                   f"AND s.status = 'running' AND {_si_deps_done('s')})")
 
 
 def _si_target_idle(a: str) -> str:
@@ -339,6 +398,10 @@ LIMIT_COLUMNS = (
 ).split()
 
 
+_STORAGE_ACTIVE = """status IN ('starting', 'running')
+                     OR (status = 'queued' AND claimed_by IS NOT NULL AND claimed_by != '')"""
+
+
 class Database:
     def __init__(self, path: Path):
         self._lock = threading.RLock()
@@ -362,20 +425,67 @@ class Database:
         migrate(self)
 
     def _migrate(self) -> None:
+        # A pre-atomic save could have persisted a shorter retention period
+        # with the old permission. Never infer consent for that pair.
+        with self._lock, self._conn:
+            self._conn.execute("""UPDATE app_settings SET value = 'false'
+                WHERE key = 'artifact_gc.auto_delete' AND value = 'true'
+                AND NOT EXISTS (SELECT 1 FROM app_settings
+                    WHERE key = 'artifact_gc.policy_version' AND value = '1')""")
         for table, migrations in (("tasks", TASK_MIGRATIONS), ("turns", TURN_MIGRATIONS),
+                                  ("attachments", [("kind", "TEXT NOT NULL DEFAULT 'image'"),
+                                                   ("task_id", "TEXT"), ("sha256", "TEXT NOT NULL DEFAULT ''"),
+                                                   ("artifact_id", "TEXT")]),
                                   ("scheduled_instructions", [("attachment_ids", "TEXT NOT NULL DEFAULT '[]'")])):
-            have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
-            legacy_completion_upgrade = table == "tasks" and "task_outcome" not in have
             with self._lock, self._conn:
-                # Adding the outcome column and preserving historical success must commit together.
-                if legacy_completion_upgrade:
-                    self._conn.execute("BEGIN")
+                # Serialize schema inspection with ALTER across GUI processes.
+                self._conn.execute("BEGIN IMMEDIATE")
+                have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+                legacy_completion_upgrade = table == "tasks" and "task_outcome" not in have
                 for name, definition in migrations:
                     if name not in have:
                         self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
                 if legacy_completion_upgrade:
                     self._conn.execute("""UPDATE tasks SET task_outcome = 'success', outcome_source = 'legacy',
                         outcome_reason = 'Completed before Completion Gate was introduced.' WHERE status = 'completed'""")
+        # claimed_by may only exist after the task migration. Index just the
+        # small set reserving space, even when the unclaimed queue is large.
+        with self._lock, self._conn:
+            self._conn.execute(f"CREATE INDEX IF NOT EXISTS idx_storage_active ON tasks(id) WHERE {_STORAGE_ACTIVE}")
+        self._migrate_scheduled_retries()
+
+    def _migrate_scheduled_retries(self):
+        """An older GUI could queue a manual retry while leaving its instruction failed."""
+        from .recovery import RECOVERY_PROMPT
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            rows = self._conn.execute("""SELECT id, status, codex_thread_id, pending_turn FROM tasks
+                WHERE status IN ('queued','starting','running','retry_wait','failed','stopped')
+                AND pending_turn IS NOT NULL AND EXISTS (SELECT 1 FROM scheduled_instructions s
+                    WHERE s.task_id=tasks.id AND s.started_at IS NOT NULL)""").fetchall()
+            for task in rows:
+                try:
+                    pending = json.loads(task["pending_turn"])
+                except (TypeError, ValueError):
+                    continue
+                if (not isinstance(pending, dict) or "scheduled_launch" in pending or pending.get("started")
+                        or pending.get("trigger") not in ("auto_retry", "restart_recovery", "manual_retry")
+                        or pending.get("prompt") == RECOVERY_PROMPT):
+                    continue
+                row = self.legacy_scheduled_retry(task, pending.get("prompt"), pending.get("resume_thread"))
+                if not row:
+                    continue
+                if row["id"] is None and task["status"] in ("queued", "retry_wait"):
+                    self._conn.execute("""UPDATE tasks SET status='failed', next_retry_at=NULL,
+                        finished_at=?, status_detail='Cannot identify the scheduled instruction for this retry.'
+                        WHERE id=?""", (now_iso(), task["id"]))
+                if row["status"] == "failed" and task["status"] not in ("failed", "stopped"):
+                    self._conn.execute("""UPDATE scheduled_instructions SET status='running',
+                        finished_at=NULL, blocked_reason='' WHERE id=? AND status='failed'
+                        AND NOT EXISTS (SELECT 1 FROM scheduled_instructions WHERE task_id=? AND status='running')""",
+                        (row["id"], task["id"]))
+                pending.update(scheduled_launch=True, scheduled_id=row["id"])
+                self._conn.execute("UPDATE tasks SET pending_turn=? WHERE id=?", (json.dumps(pending), task["id"]))
 
     def close(self) -> None:
         self._conn.close()
@@ -449,7 +559,7 @@ class Database:
             except Exception:  # a bad listener must not undo or hide a state change that is already committed
                 log.exception("status listener failed for %s (%s -> %s)", task_id, old, new)
 
-    def create_task(self, depends_on=(), message=None, **fields) -> dict:
+    def create_task(self, depends_on=(), message=None, artifact_refs=(), **fields) -> dict:
         """Insert a task, and its dependency edges in the same transaction (a task is never visible half-wired)."""
         cols = [c for c in TASK_COLUMNS if c in fields]
         unknown = set(fields) - set(TASK_COLUMNS)
@@ -464,14 +574,48 @@ class Database:
             )
             if message is not None:
                 self._insert_message(fields["id"], message)
+            for ref in artifact_refs:
+                self._conn.execute("INSERT INTO artifact_requests (task_id, source_task_id, relative_path) VALUES (?, ?, ?)",
+                                   (fields["id"], ref["source_task_id"], ref["path"]))
             if depends_on:
                 self._insert_edges(fields["id"], list(depends_on))
         return self.get_task(fields["id"])
 
     # Images are immutable and deliberately have no delete API: previews, histories and schedules may share them.
-    def add_attachment(self, row: dict) -> None:
-        self._execute(f"INSERT INTO attachments ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
-                      list(row.values()))
+    def add_attachment(self, row: dict, limits=None) -> None:
+        if limits and row.get("kind") == "file":
+            return self.add_file_attachments([row], limits)
+        self._execute(f"INSERT INTO attachments ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", list(row.values()))
+
+    def add_file_attachments(self, rows, limits) -> None:
+        from .attachments import AttachmentError
+        with self._lock, self._conn:
+            count, size = self.upload_usage()
+            if count + len(rows) > limits.file_store_max_count or size + sum(r["size"] for r in rows) > limits.file_store_max_bytes:
+                raise AttachmentError("保存ファイル件数または総容量の上限に達しました。")
+            for row in rows:
+                self._conn.execute(f"INSERT INTO attachments ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", list(row.values()))
+
+    def get_artifact(self, aid: str) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM artifacts WHERE id = ?", (aid,)).fetchone()
+            return dict(row) if row else None
+
+    def list_artifacts(self, source_task_id=None) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM artifacts" + (" WHERE source_task_id = ?" if source_task_id else "") + " ORDER BY created_at",
+                (source_task_id,) if source_task_id else ())]
+
+    def add_artifact(self, row: dict) -> dict:
+        with self._lock, self._conn:
+            self._conn.execute(f"INSERT OR IGNORE INTO artifacts ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})", list(row.values()))
+            return dict(self._conn.execute("SELECT * FROM artifacts WHERE source_task_id = ? AND relative_path = ? AND sha256 = ?",
+                                          (row['source_task_id'], row['relative_path'], row['sha256'])).fetchone())
+
+    def artifact_requests(self, task_id):
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM artifact_requests WHERE task_id = ? ORDER BY id", (task_id,))]
 
     def get_attachment(self, image_id: str) -> Optional[dict]:
         with self._lock:
@@ -479,12 +623,61 @@ class Database:
         return dict(row) if row else None
 
     def _insert_message(self, task_id: str, message: dict) -> None:
+        self._claim_files(task_id, message.get("attachment_ids", []))
         self._conn.execute("INSERT INTO task_messages (task_id, prompt, attachment_ids, kind, created_at) VALUES (?, ?, ?, ?, ?)",
                            (task_id, message["prompt"], json.dumps(message.get("attachment_ids", [])), message["kind"], now_iso()))
 
     def add_message(self, task_id: str, prompt: str, attachment_ids=(), kind="steer") -> None:
         with self._lock, self._conn:
             self._insert_message(task_id, dict(prompt=prompt, attachment_ids=list(attachment_ids), kind=kind))
+
+    def _claim_files(self, task_id: str, ids) -> None:
+        from .attachments import AttachmentError
+        for aid in ids:
+            row = self._conn.execute("SELECT kind, task_id FROM attachments WHERE id = ?", (aid,)).fetchone()
+            if row and row["kind"] == "file":
+                if row["task_id"] not in (None, task_id):
+                    raise AttachmentError("入力ファイルは別のタスクに関連付けられています。")
+                self._conn.execute("UPDATE attachments SET task_id = ? WHERE id = ?", (task_id, aid))
+
+    def claim_files(self, task_id: str, ids) -> None:
+        with self._lock, self._conn:
+            self._claim_files(task_id, ids)
+
+    def attach_pending_files(self, task_id: str, ids, limits=None) -> bool:
+        """Attach to an unstarted instruction only, atomically with ownership and history."""
+        from .task_manager import _Turn
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT status, pending_turn, claimed_by FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            turn = _Turn.from_json(row["pending_turn"]) if row else None
+            if not row or row["claimed_by"] or row["status"] not in ("waiting_dependencies", "queued", "retry_wait") or not turn or turn.started:
+                return False
+            combined = list(dict.fromkeys([*turn.attachment_ids, *ids]))
+            if limits:
+                from .attachments import AttachmentError, MAX_IMAGES, MAX_MESSAGE_BYTES
+                records = [self.get_attachment(aid) for aid in combined]
+                images = [r for r in records if r and r['kind'] == 'image']
+                files = [r for r in records if r and r['kind'] == 'file']
+                if (len(images) > MAX_IMAGES or sum(r['size'] for r in images) > MAX_MESSAGE_BYTES or
+                        len(files) > 16 or sum(r['size'] for r in files) > limits.file_message_max_bytes):
+                    raise AttachmentError('添付件数またはメッセージの合計容量上限を超えています。')
+            self._claim_files(task_id, ids)
+            turn.attachment_ids = combined
+            self._conn.execute("UPDATE tasks SET pending_turn = ? WHERE id = ?", (turn.to_json(), task_id))
+            latest = self._conn.execute("SELECT id FROM task_messages WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+            if latest:
+                self._conn.execute("UPDATE task_messages SET attachment_ids = ? WHERE id = ?", (json.dumps(turn.attachment_ids), latest["id"]))
+            return True
+
+    def input_files(self, task_id: str) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM attachments WHERE kind = 'file' AND task_id = ? ORDER BY created_at", (task_id,))]
+
+    def upload_usage(self) -> tuple[int, int]:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM attachments WHERE kind = 'file'").fetchone()
+            return tuple(row)
 
     def list_messages(self, task_id: str) -> list[dict]:
         with self._lock:
@@ -625,17 +818,28 @@ class Database:
         with self._lock:
             return self._conn.execute(f"SELECT 1 FROM tasks WHERE id = ? AND {_ALL_COMPLETED}", (task_id,)).fetchone() is not None
 
-    def claim_queued(self, task_id: str, owner: str, check_dependencies: bool = False) -> bool:
+    def scheduled_dependencies_ready(self, task_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(f"SELECT 1 FROM tasks WHERE id = ? AND {_SCHEDULE_READY}", (task_id,)).fetchone() is not None
+
+    def claim_queued(self, task_id: str, owner: str, check_dependencies: bool = False, check_scheduled: bool = False) -> bool:
         """Claim a queued task for one runner. Of any number of concurrent callers exactly one gets True."""
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE tasks SET claimed_by = ?, claimed_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NULL"
-                + (f" AND {_ALL_COMPLETED}" if check_dependencies else ""),
+                + (f" AND {_ALL_COMPLETED}" if check_dependencies else "")
+                + (f" AND {_SCHEDULE_READY}" if check_scheduled else ""),
                 (owner, now_iso(), task_id))
             return cur.rowcount == 1
 
     def release_claim(self, task_id: str) -> None:
         self._execute("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE id = ? AND status = 'queued'", (task_id,))
+
+    def storage_active_count(self, exclude_task_id=None) -> int:
+        with self._lock:
+            return self._conn.execute(
+                f"SELECT COUNT(*) FROM tasks INDEXED BY idx_storage_active WHERE ({_STORAGE_ACTIVE}) AND id IS NOT ?",
+                (exclude_task_id,)).fetchone()[0]
 
     def list_tasks_by_status(self, statuses) -> list[dict]:
         statuses = list(statuses)
@@ -694,6 +898,53 @@ class Database:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM tasks ORDER BY created_at DESC, rowid DESC").fetchall()
         return [dict(r) for r in rows]
+
+    def task_page(self, *, page: int = 1, page_size: int = 10, repository: str = "", status: str = "",
+                  q: str = "", sort: str = "created_desc") -> dict:
+        """A read snapshot: filter/count in SQL, then materialize only this page and its prerequisites.
+
+        Internal execution and legacy API callers intentionally keep using list_tasks().
+        """
+        if page < 1 or page_size not in (10, 30, 50) or sort not in TASK_LIST_SORTS or (status and status not in STATUSES):
+            raise ValueError("invalid task pagination parameters")
+        where, params = _task_list_filter(repository, status, q)
+        # BEGIN also pins a snapshot against writers using a separate Database connection.
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN")
+            counts = {r["status"]: r["n"] for r in self._conn.execute(
+                f"SELECT status, COUNT(*) AS n FROM tasks{where} GROUP BY status", params)}
+            total = sum(counts.values())
+            pages = max(1, (total + page_size - 1) // page_size)
+            page = min(page, pages)
+            tasks = [dict(r) for r in self._conn.execute(
+                f"SELECT {', '.join(TASK_LIST_COLUMNS)} FROM tasks{where} ORDER BY {TASK_LIST_SORTS[sort]} LIMIT ? OFFSET ?",
+                [*params, page_size, (page - 1) * page_size])]
+            repos = [r[0] for r in self._conn.execute("SELECT DISTINCT repository FROM tasks ORDER BY repository")]
+            ids = [t["id"] for t in tasks]
+            latest, edges, by_id, scheduled = {}, {}, {}, {}
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                # The UNIQUE(task_id, turn) index makes each latest-turn lookup bounded to that task.
+                for tid in ids:
+                    row = self._conn.execute("SELECT * FROM turns WHERE task_id = ? ORDER BY turn DESC LIMIT 1", (tid,)).fetchone()
+                    if row:
+                        latest[tid] = dict(row)
+                for row in self._conn.execute(
+                    "SELECT d.task_id, p.id, p.name, p.status, p.task_outcome, p.outcome_reason "
+                    "FROM task_dependencies d JOIN tasks p ON p.id = d.depends_on_task_id "
+                    f"WHERE d.task_id IN ({placeholders}) ORDER BY d.id", ids):
+                    edges.setdefault(row["task_id"], []).append(row["id"])
+                    by_id[row["id"]] = dict(row)
+                scheduled = {r["task_id"]: dict(r) for r in self._conn.execute(
+                    "SELECT task_id, COUNT(*) AS pending, SUM(status = 'ready') AS ready FROM scheduled_instructions "
+                    f"WHERE task_id IN ({placeholders}) AND status IN ({_in(SCHEDULED_WAITING)}) GROUP BY task_id", ids)}
+        return dict(tasks=tasks, counts=counts, total=total, page=page, page_size=page_size, total_pages=pages,
+                    repositories=repos, latest=latest, edges=edges, by_id=by_id, scheduled=scheduled)
+
+    def interrupted_task_ids(self, repository: str = "", q: str = "") -> list[str]:
+        where, params = _task_list_filter(repository, "interrupted", q)
+        with self._lock:
+            return [r[0] for r in self._conn.execute(f"SELECT id FROM tasks{where}", params)]
 
     def update_task(self, task_id: str, **fields) -> dict:
         if "status" in fields:
@@ -761,6 +1012,7 @@ class Database:
             for p in parents:
                 if p not in known:
                     raise ScheduledError(f"dependency task not found: {p}", "missing")
+            self._claim_files(task_id, attachment_ids)
             cur = self._conn.execute(
                 "INSERT INTO scheduled_instructions (task_id, prompt, status, service_tier, created_at, created_by, attachment_ids) "
                 "VALUES (?, ?, 'waiting_dependencies', ?, ?, ?, ?)", (task_id, prompt, service_tier, now_iso(), created_by, json.dumps(list(attachment_ids))))
@@ -896,12 +1148,92 @@ class Database:
         self._notify(row["task_id"], SCHEDULED_IDLE_TASK_STATUS, "queued")
         return True
 
+    def legacy_scheduled_retry(self, task, prompt, thread):
+        """Prefer a live reservation. Neither creation order nor second-resolution times identify a claim."""
+        if not thread or thread != task["codex_thread_id"]:
+            return None
+        with self._lock:
+            active = self._conn.execute("""SELECT id, status, prompt FROM scheduled_instructions
+                WHERE task_id=? AND status='running' LIMIT 2""", (task["id"],)).fetchall()
+            if len(active) == 1 and active[0]["prompt"] == prompt:
+                return dict(active[0])
+            message = self._conn.execute("""SELECT kind, prompt FROM task_messages
+                WHERE task_id=? ORDER BY id DESC LIMIT 1""", (task["id"],)).fetchone()
+            if not message or message["kind"] != "scheduled_instruction" or message["prompt"] != prompt:
+                return None
+            matches = self._conn.execute("""SELECT id, status FROM scheduled_instructions
+                WHERE task_id=? AND started_at IS NOT NULL AND prompt=? LIMIT 2""",
+                (task["id"], prompt)).fetchall()
+            if not active and len(matches) == 1 and matches[0]["status"] == "failed":
+                return dict(matches[0])
+            # Never fall back to an ordinary turn without prerequisite checks.
+            return {"id": None, "status": "ambiguous"}
+
+    def retry_scheduled(self, task, sid, prompt, fields):
+        """A manual retry before turn start reuses the exact instruction and thread."""
+        if set(fields) - set(TASK_COLUMNS) or task["status"] not in ("failed", "stopped"):
+            raise InvalidTransition("invalid scheduled retry")
+        task_id = task["id"]
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if sid is None:  # A pending turn saved before instruction IDs were recorded.
+                last = self.legacy_scheduled_retry(task, prompt, task["codex_thread_id"])
+                if not last or last["id"] is None:
+                    raise InvalidTransition("cannot identify scheduled instruction")
+                sid = last["id"]
+                fields = {**fields, "pending_turn": json.dumps(dict(json.loads(fields["pending_turn"]), scheduled_id=sid))}
+            reservation = self._conn.execute("""UPDATE scheduled_instructions
+                SET status = 'running', finished_at = NULL, blocked_reason = ''
+                WHERE id = ? AND task_id = ? AND prompt = ? AND status IN ('failed','running')
+                AND NOT EXISTS (SELECT 1 FROM scheduled_instructions
+                    WHERE task_id = ? AND status = 'running' AND id != ?)""",
+                (sid, task_id, prompt, task_id, sid))
+            if reservation.rowcount != 1:
+                raise InvalidTransition("scheduled reservation changed")
+            assignments = ", ".join(f"{key} = ?" for key in fields)
+            changed = self._conn.execute(f"""UPDATE tasks SET status = 'queued', {assignments}
+                WHERE id = ? AND status = ? AND codex_thread_id = ? AND pending_turn = ?""",
+                [*fields.values(), task_id, task["status"], task["codex_thread_id"], task["pending_turn"]])
+            if changed.rowcount != 1:
+                raise InvalidTransition("task changed during scheduled retry")
+        self._notify(task_id, task["status"], "queued")
+
+    def block_unstarted_scheduled(self, sid, task, on_block):
+        """A final dependency failure releases the thread without reporting success."""
+        reason = "Scheduled instruction blocked before launch by a failed prerequisite."
+        try:
+            with self._lock, self._conn:
+                blocked = self._conn.execute(f"""UPDATE scheduled_instructions SET status = 'blocked',
+                    finished_at = ?, blocked_reason = ? WHERE id = ? AND task_id = ? AND status = 'running'
+                    AND {_si_deps_failed('scheduled_instructions')}""", (now_iso(), reason, sid, task["id"]))
+                if not blocked.rowcount:
+                    return
+                idle = self._conn.execute("""UPDATE tasks SET status = 'completed', finished_at = ?,
+                    task_outcome = 'blocked', outcome_reason = ?, status_detail = ?, pending_turn = NULL
+                    WHERE id = ? AND status = 'queued' AND claimed_by IS NULL AND pending_turn = ?""",
+                    (now_iso(), reason, reason, task["id"], task["pending_turn"]))
+                if not idle.rowcount:
+                    raise _Rollback()
+                # Keep the record for history, but an unsent instruction must
+                # not appear in a future implementation's acceptance criteria.
+                self._conn.execute("""UPDATE task_messages SET kind = 'blocked_scheduled_instruction'
+                    WHERE id = (SELECT max(id) FROM task_messages WHERE task_id = ?
+                        AND kind = 'scheduled_instruction'
+                        AND prompt = (SELECT prompt FROM scheduled_instructions WHERE id = ?))""",
+                    (task["id"], sid))
+                on_block(self._conn, task["id"], reason)
+        except _Rollback:
+            return
+        self._notify(task["id"], "queued", "completed")
+
     def finish_scheduled(self, sid: int, status: str, reason: str = "") -> bool:
         """running -> completed | failed (the outcome of the turn the instruction started). True if this call did it."""
         if status not in ("completed", "failed"):
             raise ValueError(f"bad final status: {status}")
-        cur = self._execute("UPDATE scheduled_instructions SET status = ?, finished_at = ?, blocked_reason = ? "
-                            "WHERE id = ? AND status = 'running'", (status, now_iso(), reason, sid))
+        cur = self._execute("""UPDATE scheduled_instructions SET status = ?, finished_at = ?, blocked_reason = ?
+            WHERE id = ? AND status = 'running' AND NOT EXISTS (SELECT 1 FROM tasks t
+                WHERE t.id = scheduled_instructions.task_id AND t.status NOT IN ('completed','failed','stopped'))""",
+            (status, now_iso(), reason, sid))
         return cur.rowcount == 1
 
     def cancel_scheduled(self, sid: int) -> bool:
@@ -986,8 +1318,73 @@ class Database:
     def set_setting(self, key: str, value: str) -> None:
         self._execute("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 
+    def set_gc_policy(self, days: int, enabled: bool) -> None:
+        self._execute("""INSERT INTO app_settings (key, value) VALUES
+            ('artifact_gc.retention_days', ?), ('artifact_gc.auto_delete', ?),
+            ('artifact_gc.policy_version', '1')
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (str(days), json.dumps(enabled)))
+
     def delete_setting(self, key: str) -> None:
         self._execute("DELETE FROM app_settings WHERE key = ?", (key,))
+
+    def gc_start(self, dry_run: bool, trigger: str) -> int:
+        with self._lock, self._conn:
+            # The caller owns the interprocess GC gate; a prior unfinished run was interrupted.
+            self._conn.execute("UPDATE artifact_gc_runs SET status = 'interrupted', finished_at = ? WHERE status = 'running'", (now_iso(),))
+            return self._conn.execute(
+                "INSERT INTO artifact_gc_runs (started_at, dry_run, trigger) VALUES (?, ?, ?)",
+                (now_iso(), int(dry_run), trigger)).lastrowid
+
+    @contextmanager
+    def gc_delete_guard(self):
+        """Serialize the last GC decision and removal with all SQLite writers.
+
+        Use short reservations for the reversible rename and the decision to
+        purge the detached tree. Run process and filesystem walks outside.
+        """
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
+
+    def gc_tasks(self) -> list[dict]:
+        from .artifact_gc import TASK_SNAPSHOT_SQL
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(TASK_SNAPSHOT_SQL)]
+
+    def gc_finish(self, run_id: int, report: dict) -> None:
+        self._execute("UPDATE artifact_gc_runs SET finished_at = ?, status = ?, released_bytes = ?, report_json = ? WHERE id = ?",
+                      (now_iso(), report.get("status", "failed"), report.get("released_bytes", 0), json.dumps(report), run_id))
+
+    def gc_history(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM artifact_gc_runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def gc_history_metadata(self, limit: int = 20) -> list[dict]:
+        """History without loading megabytes of item-level audit data."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, started_at, finished_at, dry_run, trigger, status, released_bytes "
+                "FROM artifact_gc_runs ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def gc_report(self, run_id: int) -> dict | None:
+        """Load exactly one audited GC report, on explicit request."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, report_json FROM artifact_gc_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def gc_latest_report(self) -> dict | None:
+        """Ignore the empty placeholder of an in-progress scan."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, report_json FROM artifact_gc_runs "
+                "WHERE report_json != '{}' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
 
     # ---------- rate-limit history ----------
 

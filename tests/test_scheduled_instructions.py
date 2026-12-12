@@ -161,6 +161,393 @@ def test_no_dependencies_means_send_when_idle(db, make_manager):
     assert st(db, sid) == "running"
 
 
+def test_scheduled_dependency_revoked_during_storage_wait(db, make_manager, monkeypatch):
+    m = make_manager()
+    row(db, "x", thread=THREAD)
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    with monkeypatch.context() as patch:
+        patch.setattr(m, "_storage_check", lambda *a, **kw: {"can_start": False, "reason": "full"})
+        m.tick()
+        assert st(db, sid) == "ready" and db.get_task("x")["status"] == "completed"
+        settle(db, "a", "running")
+        db.set_status("a", "failed")
+    m.tick()
+    assert st(db, sid) == "blocked"
+    assert db.get_task("x")["codex_thread_id"] == THREAD and db.get_task("x")["status"] == "completed"
+
+
+def test_claimed_scheduled_instruction_rechecks_before_dispatch(db, make_manager):
+    m = make_manager()
+    row(db, "x", thread=THREAD)
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    m.tick()  # no loop yet, so the turn is queued with a thread reservation
+    assert st(db, sid) == "running"
+    settle(db, "a", "running")
+    starts = []
+    m._launch = lambda tid, turn: starts.append((tid, turn.resume_thread))
+
+    async def scenario():
+        m._tick_queue()
+        assert not starts and not db.get_task("x")["claimed_by"]
+        settle(db, "a", "completed")
+        m._tick_queue()
+        m._tick_queue()
+        assert starts == [("x", THREAD)]
+
+    go(scenario())
+
+
+def test_scheduled_dependency_revoked_between_claim_and_job_start(db, make_manager):
+    m = make_manager()
+    row(db, "x", thread=THREAD)
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    m.tick()
+
+    async def scenario():
+        m._tick_queue()
+        assert db.get_task("x")["claimed_by"]
+        settle(db, "a", "running")
+        await wait_for(lambda: "x" not in m._jobs)
+        assert not db.get_task("x")["claimed_by"] and db.get_task("x")["status"] == "queued"
+        assert st(db, sid) == "running" and db.get_task("x")["codex_thread_id"] == THREAD
+        assert db.list_attempts("x")[0]["result"] == "dependency_wait"
+        await m.shutdown()
+
+    go(scenario())
+
+
+@pytest.mark.parametrize("trigger", ["auto_retry", "restart_recovery"])
+@pytest.mark.parametrize("started", [False, True])
+def test_legacy_scheduled_retry_respects_reservation(db, make_manager, tmp_path, trigger, started):
+    from app.artifact_gc import launch_guard
+    m = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    m.tick()
+    db.set_status("x", "starting")
+    prompt = RECOVERY_PROMPT if started else "integrate"
+    pending = json.dumps(dict(prompt=prompt, resume_thread=THREAD, trigger=trigger))
+    db.set_status("x", "retry_wait", pending_turn=pending)
+    m.detach()
+    second = make_manager()
+    calls = []
+    second._launch = lambda tid, turn: calls.append(turn)
+
+    async def scenario():
+        second.recover()
+        with launch_guard(second.settings.home, exclusive=True):
+            settle(db, "a", "running")
+        assert second._start_retry("x")
+        if not started:
+            assert not calls and st(db, sid) == "running"
+            settle(db, "a", "completed")
+            second._tick_queue()
+        assert len(calls) == 1 and calls[0].prompt == prompt and calls[0].resume_thread == THREAD
+        assert calls[0].scheduled_launch is (not started)
+        if not started:
+            assert calls[0].scheduled_id == sid
+        await second.shutdown()
+
+    go(scenario())
+
+
+@pytest.mark.parametrize("phase", ["queued", "starting", "running"])
+def test_ambiguous_legacy_claim_requires_owner(db, make_manager, tmp_path, monkeypatch, settings, phase):
+    from app import database
+    monkeypatch.setattr(database, "now_iso", lambda: "2026-12-01T00:00:00Z")
+    manager = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    for index in range(2):
+        sid = sched(db, prompt="duplicate")
+        manager.tick()
+        assert st(db, sid) == "running"
+        db.set_status("x", "starting")
+        db.set_status("x", "failed", pending_turn=json.dumps(
+            dict(prompt="duplicate", resume_thread=THREAD, trigger="manual_retry")))
+        manager._tick_scheduled()
+        assert st(db, sid) == "failed"
+        if index == 0:
+            settle(db, "x", "completed")
+    calls = []
+    manager._launch = lambda tid, turn: calls.append(turn)
+    with pytest.raises(TaskError):
+        go(manager.retry_task("x"))
+    assert not calls and st(db, sid) == "failed" and db.get_task("x")["status"] == "failed"
+    # An old GUI might already have queued this retry before the upgrade.
+    db.set_status("x", "queued", claimed_by=None, auto_retry_enabled=1, max_retries=3)
+    if phase != "queued":
+        db.set_status("x", "starting")
+    if phase == "running":
+        db.set_status("x", "running")
+    for _ in range(2):
+        Database(settings.db_path).close()
+        manager.recover()
+        assert db.get_task("x")["status"] == "failed"
+        assert "Cannot identify" in db.get_task("x")["status_detail"]
+        with pytest.raises(TaskError):
+            go(manager.retry_task("x"))
+    assert not calls and st(db, sid) == "failed"
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_legacy_claim_order_uses_reservation_not_id(db, make_manager, settings, tmp_path, monkeypatch, released):
+    from app import database
+    monkeypatch.setattr(database, "now_iso", lambda: "2026-12-01T00:00:00Z")
+    first = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a", status="running")
+    earlier = sched(db, deps=["a"], prompt="delayed")
+    later = sched(db, prompt="immediate")
+    first.tick()
+    assert st(db, later) == "running"
+    settle(db, "x", "completed")
+    db.update_task("x", task_outcome="success")
+    db.set_status("a", "completed")
+    first.tick()
+    assert st(db, later) == "completed" and st(db, earlier) == "running"
+    assert db.get_scheduled(earlier)["started_at"] == db.get_scheduled(later)["started_at"]
+    db.set_status("x", "starting")
+    pending = json.dumps(dict(prompt="delayed", resume_thread=THREAD, trigger="auto_retry"))
+    db.set_status("x", "retry_wait", pending_turn=pending)
+    if released:
+        go(first.set_auto_retry("x", enabled=False))
+        first._tick_scheduled()
+        assert st(db, earlier) == "failed"
+    first.detach()
+    settle(db, "a", "running")
+    Database(settings.db_path).close()
+    second = make_manager()
+    launches = []
+    second._launch = lambda tid, turn: launches.append(turn)
+    async def scenario():
+        await second.retry_task("x")
+        assert not launches
+        settle(db, "a", "completed")
+        second._tick_queue()
+        assert len(launches) == 1 and launches[0].scheduled_id == earlier
+        await second.shutdown()
+    go(scenario())
+
+
+@pytest.mark.parametrize("status", ["queued", "retry_wait"])
+def test_upgrade_restores_previously_requeued_scheduled_retry(db, make_manager, tmp_path, settings, status):
+    first = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    first.tick()
+    db.set_status("x", "starting")
+    db.set_status("x", "failed")
+    first.tick()
+    assert st(db, sid) == "failed"
+    first.detach()
+    # A prior release queued a manual retry without reclaiming the instruction.
+    db.set_status("x", "queued", claimed_by=None, pending_turn=json.dumps(
+        dict(prompt="integrate", resume_thread=THREAD, trigger="manual_retry")))
+    if status == "retry_wait":
+        db.set_status("x", "starting")
+        db.set_status("x", "retry_wait")
+    settle(db, "a", "running")
+    for _ in range(2):
+        reopened = Database(settings.db_path)
+        reopened.close()
+    second = make_manager()
+    calls = []
+    second._launch = lambda tid, turn: calls.append(turn)
+
+    async def scenario():
+        if status == "retry_wait":
+            assert second._start_retry("x")
+        second._tick_queue()
+        assert not calls and st(db, sid) == "running"
+        assert _Turn.from_json(db.get_task("x")["pending_turn"]).scheduled_id == sid
+        settle(db, "a", "completed")
+        second._tick_queue()
+        second._tick_queue()
+        assert len(calls) == 1 and calls[0].scheduled_id == sid and calls[0].resume_thread == THREAD
+        await second.shutdown()
+    go(scenario())
+
+
+@pytest.mark.parametrize("release", ["failed", "stopped"])
+def test_legacy_scheduled_retry_reclaims_released_reservation(db, make_manager, tmp_path, release):
+    first = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    first.tick()
+    db.set_status("x", "starting")
+    db.set_status("x", "retry_wait", pending_turn=json.dumps(
+        dict(prompt="integrate", resume_thread=THREAD, trigger="auto_retry")))
+    async def cancel():
+        if release == "failed":
+            await first.set_auto_retry("x", enabled=False)
+        else:
+            await first.stop("x")
+    go(cancel())
+    first._tick_scheduled()
+    assert st(db, sid) == "failed"
+    first.detach()
+    settle(db, "a", "running")
+    second = make_manager()
+    calls = []
+    second._launch = lambda tid, turn: calls.append(turn)
+
+    async def scenario():
+        await second.retry_task("x")
+        assert not calls and st(db, sid) == "running"
+        settle(db, "a", "completed")
+        second._tick_queue()
+        second._tick_queue()
+        assert len(calls) == 1 and calls[0].scheduled_id == sid and calls[0].resume_thread == THREAD
+        await second.shutdown()
+    go(scenario())
+
+
+@pytest.mark.parametrize("backend", ["exec", "app-server"])
+def test_shutdown_draining_gc_prevents_submission(db, make_manager, tmp_path, monkeypatch, backend):
+    manager = make_manager(backend=backend)
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    sid = sched(db)
+    manager.tick()
+    original = db.get_task("x")["pending_turn"]
+    entered, release = threading.Event(), threading.Event()
+    prepare = manager.build_environment.prepare
+    def pause(task):
+        entered.set()
+        assert release.wait(5)
+        return prepare(task)
+    monkeypatch.setattr(manager.build_environment, "prepare", pause)
+
+    async def scenario():
+        gc_finished = asyncio.Event()
+        manager._gc_job = asyncio.create_task(gc_finished.wait())
+        manager._tick_queue()
+        await wait_for(entered.is_set)
+        shutdown = asyncio.create_task(manager.shutdown())
+        try:
+            await wait_for(lambda: manager._shutting_down)
+            release.set()
+            await wait_for(lambda: "x" not in manager._jobs)
+            task = manager.get("x")
+            assert task["status"] == "queued" and task["pending_turn"] == original
+            assert not db.list_turns("x") and st(db, sid) == "running"
+        finally:
+            release.set()
+            gc_finished.set()
+            await shutdown
+    go(scenario())
+
+
+@pytest.mark.parametrize("backend", ["exec", "app-server"])
+@pytest.mark.parametrize("explicit_stop", [False, True])
+@pytest.mark.parametrize("prepare_error", [False, True])
+def test_shutdown_before_scheduled_submission_keeps_reservation(db, make_manager, tmp_path, monkeypatch,
+                                                               backend, explicit_stop, prepare_error):
+    import threading
+    from app.artifact_gc import launch_guard
+    first = make_manager(backend=backend)
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"], prompt="unsent", tier="priority")
+    first.tick()
+    original = db.get_task("x")["pending_turn"]
+    entered, release = threading.Event(), threading.Event()
+    prepare = first.build_environment.prepare
+
+    def pause(task):
+        entered.set()
+        assert release.wait(5)
+        if prepare_error:
+            raise PermissionError("build preparation interrupted")
+        return prepare(task)
+
+    monkeypatch.setattr(first.build_environment, "prepare", pause)
+
+    async def scenario():
+        first._tick_queue()
+        try:
+            await wait_for(entered.is_set)
+            if explicit_stop:
+                await first.stop("x")
+            shutdown = asyncio.create_task(first.shutdown())
+            await wait_for(lambda: "x" in first._stop_requested and first._shutting_down)
+        finally:
+            release.set()
+        await shutdown
+        second = make_manager(backend=backend)
+        launches = []
+        second._launch = lambda tid, turn: launches.append((tid, turn.to_json()))
+        try:
+            second.recover()
+            if explicit_stop:
+                second.tick()
+                assert db.get_task("x")["status"] == "stopped" and not launches
+                assert st(db, sid) == "failed"
+                return
+            assert db.get_task("x")["status"] == "queued"
+            assert db.get_task("x")["pending_turn"] == original and st(db, sid) == "running"
+            # Simulate a prerequisite launched by another instance without
+            # dispatching the transient queued fixture on this manager.
+            with launch_guard(second.settings.home, exclusive=True):
+                settle(db, "a", "running")
+            second.tick()
+            assert not launches
+            settle(db, "a", "completed")
+            second.tick()
+            second.tick()
+            assert launches == [("x", original)]
+        finally:
+            await second.shutdown()
+
+    go(scenario())
+
+
+def test_claimed_scheduled_terminal_failure_releases_thread(db, make_manager):
+    m = make_manager()
+    row(db, "x", thread=THREAD)
+    row(db, "a")
+    first = sched(db, deps=["a"])
+    next_id = sched(db, prompt="next")
+    m.tick()
+    assert st(db, first) == "running"
+    settle(db, "a", "running")
+    db.set_status("a", "failed")
+    m.tick()
+    assert st(db, first) == "blocked" and st(db, next_id) == "running"
+    turn = _Turn.from_json(db.get_task("x")["pending_turn"])
+    assert turn.prompt == "next" and turn.resume_thread == THREAD
+
+
+def test_scheduled_manual_retry_reclaims_failed_launch(db, make_manager, tmp_path):
+    m = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    m.tick()
+    db.set_status("x", "starting")
+    db.set_status("x", "failed", status_detail="authentication failed")
+    m.tick()
+    assert st(db, sid) == "failed"
+    settle(db, "a", "running")  # Advance this fixture before installing the launch recorder.
+    starts = []
+    m._launch = lambda tid, turn: starts.append((turn.prompt, turn.resume_thread))
+
+    async def scenario():
+        await m.retry_task("x")
+        assert st(db, sid) == "running" and not starts
+        settle(db, "a", "completed")
+        m._tick_queue()
+        m._tick_queue()
+        assert starts == [("integrate", THREAD)]
+
+    go(scenario())
+
+
 def test_a_completed_dependency_that_runs_again_sends_nothing(db, make_manager):
     """ready is not a promise: the conditions are checked again inside the claim."""
     m = make_manager()
@@ -687,7 +1074,10 @@ def test_http_api_schedule_list_and_cancel(git_repo, settings, tmp_path):
         assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
         assert c.delete(f"/api/tasks/{x}/scheduled/{sid}").status_code == 409
         assert c.delete(f"/api/tasks/{x}/scheduled/9999").status_code == 404
-        c.post(f"/api/tasks/{a}/messages", json={"prompt": "wake up"})
+        # The other task can still be preparing its build environment.
+        wait(a, {"running"})
+        wake = c.post(f"/api/tasks/{a}/messages", json={"prompt": "wake up"})
+        assert wake.status_code == 200, wake.text
         wait(a, {"completed"})
         import time
         time.sleep(0.5)

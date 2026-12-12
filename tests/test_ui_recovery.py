@@ -56,7 +56,7 @@ def test_dashboard_and_task_pages_show_waiting_blocked_and_retrying(git_repo, se
         waiting = wait_status(c, w2, {"waiting_dependencies"})
         assert (waiting["deps_done"], waiting["deps_total"]) == (0, 1)
 
-        responses = {"/api/tasks": c.get("/api/tasks").json(), "/api/options": c.get("/api/options").json(), "/api/limits": {"available": False},
+        responses = {"/api/tasks": c.get("/api/tasks").json(), "/api/tasks/page": c.get("/api/tasks/page").json(), "/api/options": c.get("/api/options").json(), "/api/limits": {"available": False},
                      "/api/efficiency": c.get("/api/efficiency").json(), "/api/repos": {"repos": []},
                      "/api/repo-info": {"git": {"label": "clean"}, "agents_md": {"found": False, "nested": []}}}
         dash = page_run(tmp_path, "dashboard", "", responses)

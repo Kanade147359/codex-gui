@@ -1,5 +1,6 @@
 """Runtime settings. Everything can be overridden by environment variables."""
 import os
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -53,20 +54,44 @@ class Settings:
     autopilot_new_starts: bool = False
     hiro_url: str = ""
 
-    def __post_init__(self):
-        self.hiro_url = local_hiro_url(self.hiro_url)
-
     # Autopilot caps are shared across opt-in workflows; existing ordinary tasks retain their settings.
     autopilot_implementation_slots: int = 3
     autopilot_review_slots: int = 1
     autopilot_validator_slots: int = 1
     autopilot_integration_slots: int = 1
+    file_max_bytes: int = 100 * 1024 * 1024
+    file_store_max_bytes: int = 2 * 1024 * 1024 * 1024
+    file_store_max_count: int = 1000
+    file_message_max_bytes: int = 400 * 1024 * 1024
+    # Compiler caches are shared; ordinary target/build outputs stay isolated in each worktree.
+    build_cache_enabled: bool = True
+    build_cache_max_gib: int = 20
+    # Admission budgets, not filesystem quotas. Keep the GUI available while tasks wait for space.
+    storage_min_free_gib: float = 10.0
+    storage_task_reserve_gib: float = 2.0
+
+    def __post_init__(self):
+        self.hiro_url = local_hiro_url(self.hiro_url)
+        if not 1 <= self.build_cache_max_gib <= 1024:
+            raise ValueError("CODEX_GUI_BUILD_CACHE_MAX_GIB must be between 1 and 1024")
+        for name in ("storage_min_free_gib", "storage_task_reserve_gib"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0 <= value <= 1024:
+                raise ValueError(f"{name} must be finite and between 0 and 1024 GiB")
 
     @classmethod
     def from_env(cls) -> "Settings":
         home = Path(os.environ.get("CODEX_GUI_HOME", "~/.local/share/codex-gui")).expanduser()
         return cls(
             home=home,
+            file_max_bytes=int(os.environ.get("CODEX_GUI_FILE_MAX_BYTES", str(100 * 1024 * 1024))),
+            file_store_max_bytes=int(os.environ.get("CODEX_GUI_FILE_STORE_MAX_BYTES", str(2 * 1024 * 1024 * 1024))),
+            file_store_max_count=int(os.environ.get("CODEX_GUI_FILE_STORE_MAX_COUNT", "1000")),
+            file_message_max_bytes=int(os.environ.get("CODEX_GUI_FILE_MESSAGE_MAX_BYTES", str(400 * 1024 * 1024))),
+            build_cache_enabled=os.environ.get("CODEX_GUI_BUILD_CACHE", "1") != "0",
+            build_cache_max_gib=int(os.environ.get("CODEX_GUI_BUILD_CACHE_MAX_GIB", "20")),
+            storage_min_free_gib=float(os.environ.get("CODEX_GUI_MIN_FREE_GIB", "10")),
+            storage_task_reserve_gib=float(os.environ.get("CODEX_GUI_TASK_RESERVE_GIB", "2")),
             codex_bin=os.environ.get("CODEX_BIN", "codex"),
             max_concurrent=int(os.environ.get("CODEX_GUI_MAX_CONCURRENT", "0")),
             backend=os.environ.get("CODEX_GUI_BACKEND", "app-server"),
@@ -101,5 +126,5 @@ class Settings:
         return self.home / "worktrees"
 
     def ensure_dirs(self) -> None:
-        for d in (self.home, self.logs_dir, self.worktrees_dir):
+        for d in (self.home, self.logs_dir, self.worktrees_dir, self.home / "tmp" / "probes"):
             d.mkdir(parents=True, exist_ok=True)

@@ -46,7 +46,8 @@
     for (const action of actions) {
       const button = actionButton(labels[action], async () => { await api(`${workflowAPI(workflow.id)}/${action}`, {}); await refresh(); }, onError);
       button.dataset.action = action;
-      button.disabled = (workflow.state === 'stopped' && action !== 'reconcile') ||
+      button.disabled = (action === 'start' && document.body.dataset.newStarts !== 'true') ||
+        (['stopped', 'completed'].includes(workflow.state) && action !== 'reconcile') ||
         (action === 'pause' && workflow.state !== 'running') || (action === 'resume' && workflow.state === 'running');
       if (action === 'stop') button.classList.add('danger');
       group.append(button);

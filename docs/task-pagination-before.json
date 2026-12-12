@@ -1,0 +1,36 @@
+{
+  "endpoint": "/api/tasks",
+  "repeats": 3,
+  "results": [
+    {
+      "tasks": 100,
+      "returned": 100,
+      "api_ms": 41.91,
+      "response_bytes": 1091318,
+      "python_peak_bytes": 4027629,
+      "initial_render_ms": 91.6,
+      "browser_heap_bytes": 2359304,
+      "dom_nodes": 2482
+    },
+    {
+      "tasks": 1000,
+      "returned": 1000,
+      "api_ms": 411.87,
+      "response_bytes": 10914819,
+      "python_peak_bytes": 39223375,
+      "initial_render_ms": 329.3,
+      "browser_heap_bytes": 10881796,
+      "dom_nodes": 22282
+    },
+    {
+      "tasks": 10000,
+      "returned": 10000,
+      "api_ms": 4105.78,
+      "response_bytes": 109167820,
+      "python_peak_bytes": 391257369,
+      "initial_render_ms": 2895.7,
+      "browser_heap_bytes": 95992280,
+      "dom_nodes": 220282
+    }
+  ]
+}

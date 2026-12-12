@@ -13,11 +13,21 @@ class GitError(Exception):
     pass
 
 
+def git_read_options(args):
+    # A stat-cache refresh by a dashboard or review reader can hold index.lock
+    # while the owner is trying to stage its work. Leave writers unchanged.
+    # Only suppress diff's separate refresh for patches. Name-only and stat
+    # output rely on it to discard unchanged files with different timestamps.
+    if args and args[0] == "diff" and "--name-only" not in args and "--stat" not in args:
+        return ("--no-optional-locks", "-c", "diff.autoRefreshIndex=false")
+    return ("--no-optional-locks",) if args and args[0] == "status" else ()
+
+
 async def run_git(cwd, *args: str, check: bool = True) -> tuple[int, str, str]:
     env = child_env({"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat"})
     try:
         proc = await asyncio.create_subprocess_exec(
-            "git", "-C", str(cwd), *args,
+            "git", "-C", str(cwd), *git_read_options(args), *args,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -61,6 +71,31 @@ async def resolve_commit(repo, ref: str) -> Optional[str]:
 async def create_worktree(repo, path, branch: str, base_sha: str) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     await run_git(repo, "worktree", "add", "-b", branch, str(path), base_sha)
+
+
+async def matches_checkout(repo, path: Path, branch: str, sha: str) -> bool:
+    """Confirm registration in both directions before recovering an interrupted add."""
+    if not path.is_dir() or path.resolve() != path or (path / ".git").is_symlink():
+        return False
+    _, listing, _ = await run_git(repo, "worktree", "list", "--porcelain", "-z")
+    expected = [f"worktree {path}", f"HEAD {sha}", f"branch refs/heads/{branch}"]
+    # A locked/initializing or prunable registration is not a finished checkout.
+    if not any(entry.rstrip("\0").split("\0") == expected for entry in listing.split("\0\0")):
+        return False
+    _, directory, _ = await run_git(path, "rev-parse", "--absolute-git-dir")
+    index = Path(directory.strip()) / "index"
+    if index.is_symlink() or not index.is_file() or (index.parent / "index.lock").exists():
+        return False
+    # Refuse missing tracked files. Never repair or reset the user's files.
+    _, missing, _ = await run_git(path, "ls-files", "--deleted", "-z")
+    if missing:
+        return False
+    _, common, _ = await run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    _, actual, _ = await run_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    _, ref, _ = await run_git(path, "symbolic-ref", "-q", "HEAD", check=False)
+    return (Path(common.strip()).resolve() == Path(actual.strip()).resolve()
+            and await repo_toplevel(path) == str(path) and ref.strip() == f"refs/heads/{branch}"
+            and await resolve_commit(path, "HEAD") == sha)
 
 
 async def remove_worktree(repo, path, force: bool = False) -> None:

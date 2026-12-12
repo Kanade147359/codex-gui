@@ -1,4 +1,6 @@
+import asyncio
 import json
+import os
 
 from app.codex_runner import CodexRunner, parse_line
 from app.logstore import TaskLog, read_log
@@ -104,6 +106,76 @@ def test_api_keys_are_not_passed_to_codex(monkeypatch):
     env = subscription_env(True)
     assert "OPENAI_API_KEY" not in env and "CODEX_API_KEY" not in env
     assert subscription_env(False)["OPENAI_API_KEY"] == "sk-test"  # only an explicit opt-out keeps them
+
+
+def test_build_environment_is_scalar_for_exec_and_nested_for_threads():
+    from app.codex_runner import nested, task_config
+    runtime = task(build_env={"CARGO_INCREMENTAL": "0", "TMPDIR": "/managed/tmp/task with spaces"},
+                   build_writable_roots=["/managed/cache", "/managed/tmp/task with spaces"],
+                   writable_dirs="/custom\n/managed/cache")
+    cli = configs(CodexRunner().build_command(runtime))
+    assert json.loads(cli["shell_environment_policy.set.CARGO_INCREMENTAL"]) == "0"
+    assert json.loads(cli["shell_environment_policy.set.TMPDIR"]) == "/managed/tmp/task with spaces"
+    thread = nested(task_config(runtime))
+    assert thread["shell_environment_policy"]["set"] == runtime["build_env"]
+    assert thread["sandbox_workspace_write"]["writable_roots"] == [
+        "/custom", "/managed/cache", "/managed/tmp/task with spaces"]
+    resumed = configs(CodexRunner().build_command(runtime, "thread-1"))
+    assert resumed == cli
+
+
+def test_read_only_task_does_not_gain_build_cache_writes():
+    from app.codex_runner import task_config
+    config = task_config(task(sandbox="read-only", build_env={"TMPDIR": "/managed/tmp"},
+                              build_writable_roots=["/managed/cache"]))
+    assert not any(key.startswith("shell_environment_policy") for key in config)
+    assert "sandbox_workspace_write.writable_roots" not in config
+
+
+def test_spawn_merges_build_environment_without_changing_ssh_or_subscription_rules(monkeypatch):
+    captured = {}
+    marker = object()
+
+    async def capture(*args, **kwargs):
+        captured.update(args=args, **kwargs)
+        return marker
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/user/agent.sock")
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-reach-child")
+    monkeypatch.setenv("CARGO_TARGET_DIR", "/user/target")
+    runtime = task(build_env={"TMPDIR": "/managed/tmp/task", "CARGO_INCREMENTAL": "0",
+                              "CODEX_API_KEY": "also-remove-this"})
+    assert asyncio.run(CodexRunner().spawn(runtime, "thread-1")) is marker
+    child = captured["env"]
+    assert child["SSH_AUTH_SOCK"] == "/user/agent.sock"
+    assert child["CARGO_TARGET_DIR"] == "/user/target"
+    assert child["TMPDIR"] == "/managed/tmp/task" and child["CARGO_INCREMENTAL"] == "0"
+    assert "OPENAI_API_KEY" not in child and "CODEX_API_KEY" not in child
+    assert not any("also-remove-this" in arg for arg in captured["args"])
+    assert os.environ["OPENAI_API_KEY"] == "must-not-reach-child"
+
+
+def test_image_probe_uses_managed_temporary_directory(tmp_path, monkeypatch):
+    runner = CodexRunner()
+    runner.temporary_dir = tmp_path / "probes"
+    runner.temporary_dir.mkdir()
+    observed = []
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return b"--image", b""
+
+    async def capture(*args, **kwargs):
+        observed.extend(runner.temporary_dir.iterdir())
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    asyncio.run(runner.check_image_support("exec"))
+    assert len(observed) == 1 and observed[0].parent == runner.temporary_dir
+    assert not list(runner.temporary_dir.iterdir())
 
 
 def test_parse_agent_message():

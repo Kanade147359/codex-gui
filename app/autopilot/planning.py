@@ -300,7 +300,7 @@ def _verify_source(source, candidate, connection):
         raise ValueError("source owner instructions changed")
     if digest([task["last_turn_at"], task["semantic_result"]]) != p["execution_key"]:
         raise ValueError("source execution changed")
-    command = ["git", "-C", task["worktree"], "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+    command = ["git", "--no-optional-locks", "-C", task["worktree"], "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                "-c", "core.attributesFile=/dev/null"]
     try:
         probe = subprocess.run(command + ["config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],

@@ -40,7 +40,7 @@
   <label for="ap-manifest">Workflow manifest（JSON / YAML）</label>
   <textarea id="ap-manifest" rows="15" spellcheck="false" placeholder="version: 1"></textarea>
   <p><label class="ap-check"><input id="ap-opt-in" type="checkbox"> このmanifestの編集範囲・検証・予算・開始時権限にopt-inする</label></p>
-  <button id="ap-preview">Dry-run</button> <button id="ap-start" data-new-starts="{{ 'true' if request.app.state.settings.autopilot_new_starts else 'false' }}" disabled>Start</button>
+  <button id="ap-preview">Dry-run</button> <button id="ap-start" disabled>Start</button>
   <p id="ap-message" role="status"></p><div id="ap-preview-summary"></div><details><summary>Dry-runの詳細データ</summary><pre id="ap-preview-result"></pre></details>
 </section>
 <section class="panel ap-panel"><h2>Workflows</h2><div id="ap-workflows"></div></section>
