@@ -236,6 +236,10 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
     mounts_by_namespace = {}
     fingerprints = {}
     for thread in threads:
+        # Procfs renders link names from the observer's root. Mountinfo
+        # describes the target's root, including after chroot.
+        if not os.path.samefile(thread / "root", "/"):
+            raise ValueError("process_root_mismatch")
         namespace = os.readlink(thread / "ns" / "mnt")
         if namespace not in mounts_by_namespace:
             raw = _read(thread / "mountinfo")
@@ -268,9 +272,6 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
                 unresolved = True
                 continue
             try:
-                if not os.path.samefile(thread / "root", "/"):
-                    unresolved = True
-                    continue
                 references.add(str(Path(raw).resolve(strict=True)))
             except (OSError, RuntimeError):
                 unresolved = True
@@ -318,6 +319,8 @@ def _check_threads(proc, observed):
             raise ValueError("process_threads_changed")
     checked = set()
     for thread, (namespace, fingerprint) in observed.items():
+        if not os.path.samefile(thread / "root", "/"):
+            raise ValueError("process_root_mismatch")
         if os.readlink(thread / "ns" / "mnt") != namespace:
             raise ValueError("process_threads_changed")
         if namespace in checked:
@@ -334,7 +337,7 @@ SAFE_FAILURE_CODES = {
     "invalid_mountinfo_escape", "invalid_mountinfo_path",
     "missing_mountinfo", "invalid_mountinfo", "invalid_mountinfo_device",
     "unmapped_gc_root", "incomplete_process_threads",
-    "process_threads_changed", "process_mounts_changed",
+    "process_threads_changed", "process_mounts_changed", "process_root_mismatch",
     "unmapped_process_reference", "ambiguous_process_mount",
     "opaque_process_reference", "unresolved_build_reference",
 }

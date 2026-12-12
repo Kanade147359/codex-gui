@@ -862,7 +862,12 @@ class TaskManager:
                     await git.create_worktree(repo, wt, task["branch"], sha)
                 except git.GitError as e:
                     return recovery.classify_git_error(str(e))
-            self.db.update_task(task["id"], worktree_pending=0, base_sha=sha, git_summary="clean")
+            # Persist the inferred state even for a legacy retry. A restart
+            # after checkout can no longer infer it from worktree_pending.
+            pending = self._pending_turn(task)
+            pending.first_launch = True
+            self.db.update_task(task["id"], worktree_pending=0, base_sha=sha, git_summary="clean",
+                                pending_turn=pending.to_json())
             log.add_system(f"worktree created: {wt} (branch {task['branch']}, base {task['base_ref']} {sha[:10]})")
             return None
         if task["worktree_removed"] or not os.path.isdir(task["worktree"]):

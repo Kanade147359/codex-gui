@@ -13,7 +13,8 @@ from collections import Counter
 from pathlib import Path
 
 from .artifact_gc import (DATABASE_SUFFIXES, DAY, SOURCE_SUFFIXES, TERMINAL, check_mounts, check_removal_path,
-                          RemovalPlan, Scanner, collect_verified, has_keep, iso, overlaps, plain_path, process_usage, remove_verified, task_times)
+                          RemovalPlan, Scanner, collect_verified, has_keep, iso, overlaps, plain_path, process_usage,
+                          remove_verified, sqlite_header, task_times)
 
 GIB = 1024 ** 3
 WAIT_PREFIX = "Waiting for storage: "
@@ -211,6 +212,8 @@ class TemporaryCollector:
                         elif stat.S_ISREG(info.st_mode):
                             if info.st_nlink != 1:
                                 reasons.append("hardlinked_content")
+                            elif info.st_uid == os.getuid() and sqlite_header(entry_path, info):
+                                reasons.append("database")
                             inode = (info.st_dev, info.st_ino)
                             if inode not in seen:
                                 row["bytes"] += info.st_blocks * 512

@@ -20,8 +20,8 @@ from .ctx_config import task_cwd
 
 try:
     import tomllib
-except ImportError:  # Python 3.10: conservative detection instead of another dependency.
-    tomllib = None
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 
 GIB = 1024 ** 3
@@ -260,13 +260,7 @@ class BuildEnvironment:
                 except FileNotFoundError:
                     continue
                 if tomllib is None:
-                    # Covers inline and dotted tables too. Escaped keys/includes
-                    # cannot be ruled out safely without a TOML parser.
-                    if (any(key in raw for key in ("rustc-wrapper", "rustc-workspace-wrapper", *RUST_WRAPPERS,
-                                                  "SCCACHE_", "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "incremental", "\\u", "\\U"))
-                            or re.search(r"(?m)^\s*[\"']?include[\"']?\s*=", raw)):
-                        return True
-                    continue
+                    return True  # No usable parser means no permission to override the project.
                 config = tomllib.loads(raw)
                 build = config.get("build", {})
                 configured_env = config.get("env", {})

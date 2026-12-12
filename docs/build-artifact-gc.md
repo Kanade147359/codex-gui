@@ -137,6 +137,9 @@ locations, Git index and reference sources to an in-memory plan. It requires
 two matching plans. Two short SQLite write reservations protect the rename
 and the decision to purge. Recursive walks, process observation and physical
 deletion run outside the database lock. The launch gate stays held.
+Both collectors check the 16-byte SQLite signature even on files with no
+extension. Linux reads use `O_NOATIME`. Encrypted or nonstandard databases
+without a recognized filename or signature need an explicit keep marker.
 
 1. Refuse a non-owned or group/world-writable removal path. Create a private
    mode-0700 directory under the same managed root. Flush the original path
@@ -156,6 +159,7 @@ deletion run outside the database lock. The launch gate stays held.
    inode for mappings on relevant filesystems. A privileged observer uses
    kernel `map_files` links and never resolves caller-provided map paths.
    The probe also considers underlying mounts covered by newer mounts.
+   A different process root, including a chroot, prevents a complete observation.
    The 4,096-root transport limit applies only to the optional helper. Larger
    local scans still require complete visibility.
 4. Check the staged inventory, original parent, remaining siblings, keep

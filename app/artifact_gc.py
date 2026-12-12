@@ -121,6 +121,29 @@ def git(root, *args):
     return result.stdout.decode(errors="surrogateescape").strip()
 
 
+def sqlite_header(path, info):
+    """Recognize SQLite independently of the filename. Read only the magic bytes."""
+    magic = b"SQLite format 3\0"
+    if info.st_size < len(magic):
+        return False
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    if sys.platform.startswith("linux"):
+        if not hasattr(os, "O_NOATIME"):
+            raise ValueError("metadata_inspection_unavailable")
+        flags |= os.O_NOATIME
+    fd = os.open(path, flags)
+    try:
+        current = os.fstat(fd)
+        if not stat.S_ISREG(current.st_mode) or not os.path.samestat(current, info):
+            raise ValueError("artifact_changed")
+        header = os.read(fd, len(magic))
+        if len(header) != len(magic):
+            raise ValueError("metadata_inspection_unavailable")
+        return header == magic
+    finally:
+        os.close(fd)
+
+
 def metadata_text(path, *, first_line=False):
     """Read build evidence without making the collector itself refresh retention."""
     if not hasattr(os, "O_NOATIME"):
@@ -656,6 +679,8 @@ class Scanner:
                     if name in {"Cargo.toml", "CMakeLists.txt", "package.json", "pyproject.toml"}:
                         reasons.append("source_manifest_in_build")
                     if stat.S_ISREG(info.st_mode):
+                        if info.st_uid == os.getuid() and sqlite_header(child, info):
+                            reasons.append("protected_content")
                         if kbuild_root is not None and not kbuild_file(child, kbuild_root):
                             reasons.append("unconfirmed_kbuild_artifact")
                         files += 1

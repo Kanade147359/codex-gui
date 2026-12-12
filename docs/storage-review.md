@@ -149,6 +149,21 @@ python -m pytest -q tests/test_artifact_gc.py tests/test_storage.py tests/test_b
   -k 'same_device_mount_never or concurrent_checkout_policy or sccache_config_preserves_transient or deferred_checkout_retry'
 ```
 
+## Independent review of 34bd60f
+
+Seven cases in `72601ca` reproduced one P1 and three P2 issues. Five failed
+on Python 3.12 and two Cargo policy cases failed on Python 3.10. Process
+roots must agree throughout observation. Completing a legacy pending checkout
+persists first-launch state in the same update. Both collectors protect
+extensionless SQLite databases, and Python 3.10 uses tomli for build policy
+as well as discovery.
+
+```sh
+python -m pytest -q tests/test_gc_processes.py tests/test_artifact_gc.py tests/test_storage.py \
+  -k 'process_root_mismatch or legacy_retry_crash or extensionless_database'
+python3.10 -m pytest -q tests/test_build_environment.py -k cargo_incremental_config_preserved
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed
