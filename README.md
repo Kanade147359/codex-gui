@@ -214,7 +214,8 @@ There is no usage-limit evasion, automatic fallback to an API key, multi-account
 The task detail shows the latest turn's Input / Cached / Uncached / Cache hit / Output (and Reasoning, if any), a **per-turn table**, and the dashboard's **CACHE** column shows the latest turn's hit rate.
 
 - The app-server's `thread/tokenUsage/updated` (for exec, `turn.completed.usage`) is the **cumulative value for the thread**. The GUI stores the difference from the previous cumulative value as "that turn's usage" in the `turns` table.
-  If the cumulative value decreases, it is treated as a per-turn value and the raw value is used (this is logged).
+  A decrease in cumulative input or output triggers a logged reset to the raw values. A decrease in a subset alone preserves the input and output deltas. Unverifiable cache hits count as zero. Optional reasoning and cache-write deltas stay unknown across resets of those counters or gaps in reporting.
+- The efficiency API's top-level `total_tokens` sums input and output once across all recorded turns, including retries, interrupted turns and models without pricing. Cached input and reasoning are already included. Attempts without usage reports cannot be measured.
 - Cache hit = `cached_input_tokens / input_tokens × 100`. Not shown when `input_tokens == 0`.
 - Compaction also consumes tokens, so it is kept in `turns` as a row with `kind = compact` (shown as `(compact)` in the table).
 - The prompt cache is best-effort. Sending turns back to back can give a low hit rate (measured: 76% → 76% → 99%).

@@ -30,13 +30,20 @@ def turn_delta(total: dict, previous_total: Optional[dict]) -> tuple[dict, bool]
     """(usage of this turn, total_was_not_cumulative).
 
     `previous_total` is the last reported total of the same thread (None for its first turn).
-    If any figure went down the CLI evidently reported a per-turn value, so `total` is used as is.
+    A drop in input or output indicates a reset. Subset counters can disappear or reset
+    independently, especially across model changes. They must never reset the whole thread.
     """
     if not previous_total:
         return dict(total), False
     delta = {k: v - previous_total.get(k, 0) for k, v in total.items()}
-    if any(v < 0 for v in delta.values()):
+    if delta.get("input_tokens", 0) < 0 or delta.get("output_tokens", 0) < 0:
         return dict(total), True
+    for key in OPTIONAL_KEYS:
+        if key not in previous_total or delta.get(key, 0) < 0:
+            delta.pop(key, None)  # unknown for this turn, retain the new baseline in total_json
+    if delta.get("cached_input_tokens", 0) < 0:
+        # The required cache-read column cannot be NULL. Do not credit unverifiable hits.
+        delta["cached_input_tokens"] = 0
     return delta, False
 
 

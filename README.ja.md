@@ -211,7 +211,8 @@ CODEX_GUI_BROWSER=1 .venv/bin/python -m pytest tests/test_ui_attachments_browser
 Task 詳細に最新ターンの Input / Cached / Uncached / Cache hit / Output（あれば Reasoning）、**ターンごとの表**、ダッシュボードの **CACHE** 列に最新ターンの hit 率を表示します。
 
 - app-server の `thread/tokenUsage/updated`（exec では `turn.completed.usage`）は **thread の累積値**です。GUI は前回累積値との差を「そのターンの usage」として `turns` テーブルに保存します。
-  累積値が減った場合は、ターン単位の値とみなして生の値を使います（ログに記録）。
+  入力・出力の累積値が減った場合は生の値を使い、ログに記録します。内訳だけが減った場合は入力・出力の差分を維持し、確認できないキャッシュヒットは 0 とします。Reasoning とキャッシュ書き込みは各カウンターのリセット時や欠測をまたぐ場合に不明とします。
+- Efficiency API 直下の `total_tokens` は再試行、中断、料金未登録モデルを含む記録済みの全ターンの入力と出力の合計です。Cached Input と Reasoning はそれぞれ入力と出力に含まれます。usage が届かなかった試行の消費量は計測できません。
 - Cache hit = `cached_input_tokens / input_tokens × 100`。`input_tokens == 0` のときは表示しません。
 - compaction も token を使うため、`turns` に `kind = compact` の行として残ります（表では `(compact)`）。
 - Prompt cache は best-effort です。直後に連続して送ると hit 率が低いことがあります（実測では 76% → 76% → 99%）。

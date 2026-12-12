@@ -45,6 +45,25 @@ def test_turn_delta_falls_back_to_raw_when_totals_go_down():
     assert turn_delta(small, FULL) == (small, True)
 
 
+def test_subset_reset_does_not_recount_the_whole_thread():
+    previous = {**FULL, "reasoning_output_tokens": 4, "cache_write_input_tokens": 80}
+    total = {"input_tokens": 14340, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+             "output_tokens": 15, "reasoning_output_tokens": 0}
+    delta, reset = turn_delta(total, previous)
+    assert not reset
+    assert delta == {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10}
+
+
+def test_optional_counter_returning_after_a_gap_is_not_a_turn_delta():
+    previous = {"input_tokens": 120, "cached_input_tokens": 70, "output_tokens": 25}
+    total = {"input_tokens": 125, "cached_input_tokens": 70, "output_tokens": 28,
+             "reasoning_output_tokens": 20}
+    delta, reset = turn_delta(total, previous)
+    assert not reset and "reasoning_output_tokens" not in delta
+    assert turn_delta({**total, "output_tokens": 30, "reasoning_output_tokens": 21}, total)[0][
+        "reasoning_output_tokens"] == 1
+
+
 def test_cache_hit_rate():
     assert cache_hit_rate(42531, 39872) == pytest.approx(93.748, abs=0.001)
     assert cache_hit_rate(100, 0) == 0

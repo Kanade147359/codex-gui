@@ -224,12 +224,13 @@ def aggregate(rows: Iterable[tuple[dict, Optional[str], Optional[str], bool]]) -
     with a price. Exact (completed) and estimated (usage_exact=False) turns are kept apart: `total` is both, `exact`
     only the completed turns, `estimated` only the rest."""
     exact, estimated, total = _bucket(), _bucket(), _bucket()
-    tokens = {"input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 0}
+    tokens = {"input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 0}
     unpriced = anomalies = lc_requests = no_request_data = 0
     fast_tasks, auto_review = set(), False
     for turn, model, tier, auto in rows:
         e = turn_efficiency(turn, model, tier)
         tokens["input_tokens"] += e["input_tokens"]
+        tokens["output_tokens"] += e["output_tokens"]
         tokens["cached_input_tokens"] += e["cached_input_tokens"]
         tokens["cache_write_input_tokens"] += e["cache_write_tokens"]
         anomalies += e["anomaly"]
@@ -261,6 +262,8 @@ def aggregate(rows: Iterable[tuple[dict, Optional[str], Optional[str], bool]]) -
     return {"pricing_version": PRICING_VERSION, "pricing_source": SOURCE,
             "turns": exact["turns"] + estimated["turns"] + unpriced, "unpriced_turns": unpriced,
             "anomalies": anomalies, "input_tokens": tokens["input_tokens"],
+            "output_tokens": tokens["output_tokens"],
+            "total_tokens": tokens["input_tokens"] + tokens["output_tokens"],
             "cached_input_tokens": tokens["cached_input_tokens"],
             "cache_write_input_tokens": tokens["cache_write_input_tokens"], "long_context_requests": lc_requests,
             "uncached_input_tokens": max(tokens["input_tokens"] - tokens["cached_input_tokens"], 0),
