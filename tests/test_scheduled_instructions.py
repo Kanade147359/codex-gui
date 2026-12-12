@@ -219,6 +219,63 @@ def test_scheduled_dependency_revoked_between_claim_and_job_start(db, make_manag
     go(scenario())
 
 
+@pytest.mark.parametrize("backend", ["exec", "app-server"])
+@pytest.mark.parametrize("explicit_stop", [False, True])
+def test_shutdown_before_scheduled_submission_keeps_reservation(db, make_manager, tmp_path, monkeypatch,
+                                                               backend, explicit_stop):
+    import threading
+    first = make_manager(backend=backend)
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"], prompt="unsent", tier="priority")
+    first.tick()
+    original = db.get_task("x")["pending_turn"]
+    entered, release = threading.Event(), threading.Event()
+    prepare = first.build_environment.prepare
+
+    def pause(task):
+        entered.set()
+        assert release.wait(5)
+        return prepare(task)
+
+    monkeypatch.setattr(first.build_environment, "prepare", pause)
+
+    async def scenario():
+        first._tick_queue()
+        try:
+            await wait_for(entered.is_set)
+            if explicit_stop:
+                await first.stop("x")
+            shutdown = asyncio.create_task(first.shutdown())
+            await wait_for(lambda: "x" in first._stop_requested and first._shutting_down)
+        finally:
+            release.set()
+        await shutdown
+        second = make_manager(backend=backend)
+        launches = []
+        second._launch = lambda tid, turn: launches.append((tid, turn.to_json()))
+        try:
+            second.recover()
+            if explicit_stop:
+                second.tick()
+                assert db.get_task("x")["status"] == "stopped" and not launches
+                assert st(db, sid) == "failed"
+                return
+            assert db.get_task("x")["status"] == "queued"
+            assert db.get_task("x")["pending_turn"] == original and st(db, sid) == "running"
+            settle(db, "a", "running")
+            second.tick()
+            assert not launches
+            settle(db, "a", "completed")
+            second.tick()
+            second.tick()
+            assert launches == [("x", original)]
+        finally:
+            await second.shutdown()
+
+    go(scenario())
+
+
 def test_claimed_scheduled_terminal_failure_releases_thread(db, make_manager):
     m = make_manager()
     row(db, "x", thread=THREAD)
