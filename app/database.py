@@ -203,6 +203,8 @@ CREATE TABLE IF NOT EXISTS artifact_requests (
     relative_path TEXT NOT NULL, attachment_id TEXT, artifact_id TEXT,
     UNIQUE(task_id, source_task_id, relative_path)
 );
+CREATE INDEX IF NOT EXISTS idx_pending_artifact_sources ON artifact_requests(source_task_id)
+    WHERE attachment_id IS NULL;
 CREATE TABLE IF NOT EXISTS recent_repos (
     path TEXT PRIMARY KEY,
     last_used TEXT NOT NULL

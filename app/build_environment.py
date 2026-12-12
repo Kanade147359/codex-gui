@@ -240,7 +240,7 @@ class BuildEnvironment:
     def _cargo_configured(task, env):
         cwd = Path(task_cwd(task)).absolute()
         locations = {base / ".cargo" / name for base in (cwd, *cwd.parents) for name in ("config", "config.toml")}
-        cargo_home = Path(env.get("CARGO_HOME", str(Path.home() / ".cargo"))).expanduser()
+        cargo_home = cwd / (env.get("CARGO_HOME") or Path.home() / ".cargo")
         locations.update(cargo_home / name for name in ("config", "config.toml"))
         locations.update(base / "Cargo.toml" for base in (cwd, *cwd.parents))
 
@@ -284,14 +284,35 @@ class BuildEnvironment:
     def _sccache_config(self):
         self._directory(self.root)
         path = self.root / "sccache.toml"
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        except FileExistsError:
-            if path.is_symlink() or not path.is_file() or path.read_bytes() != SCCACHE_CONFIG:
-                raise ValueError("managed sccache configuration was replaced")
-        else:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(SCCACHE_CONFIG)
+            try:
+                fd = os.open(path, flags)
+            except FileNotFoundError:
+                # link publishes complete bytes and never replaces the winner
+                # of another GUI process's simultaneous first-time setup.
+                fd, tmp = tempfile.mkstemp(dir=self.root, prefix=".sccache-")
+                try:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(SCCACHE_CONFIG)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    try:
+                        os.link(tmp, path)
+                    except FileExistsError:
+                        pass
+                finally:
+                    os.unlink(tmp)
+                fd = os.open(path, flags)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_mode & 0o022 or os.read(fd, len(SCCACHE_CONFIG) + 1) != SCCACHE_CONFIG):
+                    raise ValueError("managed sccache configuration was replaced")
+            finally:
+                os.close(fd)
+        except OSError as error:
+            raise ValueError("managed sccache configuration was replaced") from error
         return path
 
     def _compiler_shims(self, binary, names):

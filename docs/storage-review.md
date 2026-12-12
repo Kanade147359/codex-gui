@@ -74,6 +74,22 @@ python -m pytest -q tests/test_artifact_gc.py tests/test_gc_processes.py \
   -k 'staggered_pressure or busy_pressure or database_available_during or local_observation_is_not'
 ```
 
+## Independent review of 3f6889e
+
+Six cases in `76a8730` reproduced one P1 and three P2 issues. A relative
+`CARGO_HOME` is evaluated from the task cwd. Discovery also inventories
+matching nested homes. Unbound Artifact requests use a partial index on
+the source task. A retry waiting for its first checkout retains the same
+timer and validated commit after restart. Competing sccache writers publish
+only complete configuration bytes without overwriting the winning file.
+The HTTP scheduling and attachment E2E tests wait for actual turn state and
+assert successful steering, attachment counts and thread continuity.
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py tests/test_storage.py tests/test_build_environment.py \
+  -k 'relative_cargo_home or competing_creators or pending_inputs_snapshot or deferred_checkout_retry'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

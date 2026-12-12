@@ -2100,7 +2100,7 @@ class TaskManager:
             self.db.release_claim(task_id)
             return True
         if status == "retry_wait":
-            if task["worktree_removed"] or not os.path.isdir(task["worktree"]):
+            if task["worktree_removed"] or (not task["worktree_pending"] and not os.path.isdir(task["worktree"])):
                 TaskLog.note(self.log_path(task_id), "GUI restarted during the retry wait and the worktree no longer exists; not retrying.")
                 self.db.set_status(task_id, "failed", finished_at=now_iso(), next_retry_at=None,
                                    status_detail="the worktree no longer exists; it is not recreated automatically")

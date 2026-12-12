@@ -24,6 +24,7 @@ try:
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
+from .ctx_config import task_cwd
 from .gc_processes import _mounts, last_observation, process_usage
 
 DAY = 86400
@@ -354,7 +355,16 @@ class Scanner:
         roots = sorted({Path(t["worktree"]) for t in self.tasks}, key=str)
         scratch = self.home / "tmp" / "tasks"
         visited = set()
-        cargo_dirs = {Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")), Path.home() / ".cargo"}
+        cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+        cargo_dirs = {Path.home() / ".cargo"}
+        if cargo_home.is_absolute():
+            cargo_dirs.add(cargo_home)
+        elif not cargo_home.parts or ".." in cargo_home.parts:
+            errors.append({"path": str(cargo_home), "reason": "unknown_relative_cargo_home"})
+        else:
+            # A relative home belongs to the invoking Cargo process. Include
+            # each task cwd and matching nested homes below the managed roots.
+            cargo_dirs.update(Path(task_cwd(task)) / cargo_home for task in self.tasks)
         for directory in (self.root, scratch):
             cargo_dirs.update(parent / ".cargo" for parent in directory.parents)
         for root in [*roots, self.root, scratch]:
@@ -392,7 +402,8 @@ class Scanner:
                     dirs[:] = []
                     continue
                 visited.add(current)
-                if current.name == ".cargo":
+                if current.name == ".cargo" or (not cargo_home.is_absolute()
+                                                 and current.parts[-len(cargo_home.parts):] == cargo_home.parts):
                     cargo_dirs.add(current)
                 references_only = current in reference_only
                 if not references_only and "Makefile" in files and ".config" in files:
@@ -413,7 +424,8 @@ class Scanner:
                         if is_link or stat.S_ISDIR(info.st_mode) or name in {
                                 ".git", ".gitignore", "Cargo.toml", "Makefile", ".config", "auto.conf", "autoconf.h"}:
                             inventory.watch(link)
-                        if name == ".cargo" and (is_link or not stat.S_ISDIR(info.st_mode)):
+                        if ((name == ".cargo" or (not cargo_home.is_absolute() and name == cargo_home.name))
+                                and (is_link or not stat.S_ISDIR(info.st_mode))):
                             raise ValueError("uninspectable_cargo_directory")
                     except ValueError as error:
                         errors.append({"path": str(link), "reason": str(error)})
@@ -559,7 +571,7 @@ class Scanner:
                 # Any custom target-dir can share caches with other workspaces. P0 excludes it.
                 config_roots = {path.parent, *path.parent.parents, Path.home()}
                 configs = {base / ".cargo" for base in config_roots}
-                configs.add(Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")))
+                configs.add(path.parent / (os.environ.get("CARGO_HOME") or Path.home() / ".cargo"))
                 if configs & self.inventory.custom_configs or any(os.environ.get(key) for key in CARGO_OUTPUT_ENV):
                     reasons.append("custom_or_shared_build_directory")
             else:
