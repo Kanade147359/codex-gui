@@ -311,6 +311,20 @@ async def options(request: Request):
             "completion_validation": request.app.state.completion_validation}
 
 
+class CompletionApprovalSettings(BaseModel):
+    auto_approve_verified_success: bool
+
+
+@router.get("/api/completion/settings")
+async def get_completion_settings(request: Request):
+    return manager(request).completion_approval_settings()
+
+
+@router.put("/api/completion/settings")
+async def put_completion_settings(request: Request, body: CompletionApprovalSettings):
+    return manager(request).set_completion_approval(body.auto_approve_verified_success)
+
+
 @router.get("/api/cli-updates")
 async def cli_updates(request: Request):
     return request.app.state.cli_updates.snapshot()
@@ -326,20 +340,6 @@ async def configure_cli_updates(request: Request, body: UpdateSettings):
 @router.post("/api/cli-updates/check")
 async def check_cli_updates(request: Request):
     return await request.app.state.cli_updates.check()
-
-
-class CompletionApprovalSettings(BaseModel):
-    auto_approve_verified_success: bool
-
-
-@router.get("/api/completion/settings")
-async def get_completion_settings(request: Request):
-    return manager(request).completion_approval_settings()
-
-
-@router.put("/api/completion/settings")
-async def put_completion_settings(request: Request, body: CompletionApprovalSettings):
-    return manager(request).set_completion_approval(body.auto_approve_verified_success)
 
 
 @router.get("/api/fs")

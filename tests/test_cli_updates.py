@@ -1,4 +1,5 @@
 import asyncio
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -26,7 +27,9 @@ def executable(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("target,source", [
     ("lib/node_modules/@openai/codex/bin/codex.js", "npm"),
+    ("lib/node_modules/@openai/codex-linux-x64/vendor/bin/codex", "npm"),
     ("homebrew/Caskroom/codex/1.2.3/codex-aarch64-apple-darwin", "Homebrew"),
+    ("mnt/c/Program Files/codex/codex.exe", "GitHub"),
     (".codex/packages/standalone/releases/1.2.3/bin/codex", "GitHub"),
 ])
 def test_path_and_distribution(tmp_path, executable, monkeypatch, target, source):
@@ -101,6 +104,29 @@ def test_local_failures_do_not_contact_registry(db, executable, monkeypatch):
     path.unlink()
     assert asyncio.run(service.check())["status"] == "missing"
     cli.fetch_latest.assert_not_awaited()
+
+
+def test_version_probe_rejects_excessive_output(db, executable):
+    Path(executable).write_text("#!/bin/sh\nprintf '%10000s' ' '\necho codex-cli 0.9.0\n")
+    result = asyncio.run(CLIUpdates(db, executable).check())
+    assert result["status"] == "parse_error"
+    cli.fetch_latest.assert_not_awaited()
+
+
+def test_replaced_cli_cannot_publish_cached_notice_during_startup(db, executable):
+    first = CLIUpdates(db, executable)
+    first.configure(UpdateSettings(enabled=False))
+    assert asyncio.run(first.check())["status"] == "available"
+    restarted = CLIUpdates(db, executable + "-removed")
+    assert restarted.snapshot()["status"] == "unchecked"
+    assert restarted.snapshot()["checking"]
+
+
+def test_invalid_cached_release_does_not_become_a_notification(db, executable):
+    db.set_setting(cli.CACHE_KEY, '{"status":"available","current":"0.9.9","latest":"1.0.0-rc.1",'
+                                  '"path":"/bin/codex","checked_at":123}')
+    assert CLIUpdates(db, executable).result.status == "unchecked"
+    assert CLIUpdates(db, executable).snapshot()["status"] == "unchecked"
 
 
 def test_missing_cli_preserves_backoff_across_restart(db, executable):
@@ -234,11 +260,22 @@ def test_api_offline_and_task_execution(settings, executable, git_repo):
         for hours in [1, 3, 6, 12, 24]:
             body = {"enabled": False, "interval_hours": hours}
             assert client.put(url + "/settings", json=body).json()["interval_hours"] == hours
-        task = client.post("/api/tasks", json={"repository": str(git_repo), "prompt": "ok"}).json()
+        task = client.post("/api/tasks", json={"repository": str(git_repo), "prompt": "ok",
+                                               "model": "manual-model", "reasoning_effort": "medium"}).json()
         assert wait_done(client, task["id"])["status"] == "completed"
+        before = client.get("/api/tasks/" + task["id"]).json()
+        client.post(url + "/check")
+        after = client.get("/api/tasks/" + task["id"]).json()
+        assert after["model"] == before["model"] == "manual-model"
+        assert after["reasoning_effort"] == before["reasoning_effort"] == "medium"
+        assert after["codex_thread_id"] == before["codex_thread_id"]
     cli.fetch_latest.reset_mock()
     with TestClient(create_app(settings, FakeRunner())) as client:
-        data = client.get(url).json()
+        for _ in range(100):
+            data = client.get(url).json()
+            if not data["checking"]:
+                break
+            time.sleep(.01)
         assert not data["enabled"] and data["interval_hours"] == 24
         assert data["status"] == "network_error"
         cli.fetch_latest.assert_not_awaited()

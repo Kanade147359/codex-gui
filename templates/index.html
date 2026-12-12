@@ -28,6 +28,15 @@
     <button id="resume-all-btn" hidden title="Continue every interrupted task in its existing Codex thread">Resume interrupted</button></p>
 </section>
 
+<section class="usage-box" data-mobile-panel="settings">
+  <h2>Completion validation</h2>
+  <p id="completion-validation-capability" class="muted">bwrap: Checking…</p>
+  <p id="completion-validation-note" class="muted small"></p>
+  <h3>Automatic completion approval</h3>
+  <label class="check"><input id="completion-auto-approve" type="checkbox" checked> Auto-approve verified SUCCESS results</label>
+  <p id="completion-approval-note" class="muted small">Custom contracts requiring manual approval take priority.</p>
+</section>
+
 <section class="usage-box" id="cli-updates" data-mobile-panel="tasks settings">
   <h2>Codex CLI <span id="cli-status" role="status">読み込み中…</span></h2>
   <div class="cli-row">
@@ -52,15 +61,6 @@
     <span class="small muted">通知のみ。インストール・更新は行いません。</span>
   </div>
   <div class="error small" role="alert" id="cli-error"></div>
-</section>
-
-<section class="usage-box" data-mobile-panel="settings">
-  <h2>Completion validation</h2>
-  <p id="completion-validation-capability" class="muted">bwrap: Checking…</p>
-  <p id="completion-validation-note" class="muted small"></p>
-  <h3>Automatic completion approval</h3>
-  <label class="check"><input id="completion-auto-approve" type="checkbox" checked> Auto-approve verified SUCCESS results</label>
-  <p id="completion-approval-note" class="muted small">Custom contracts requiring manual approval take priority.</p>
 </section>
 
 <details class="usage-box" id="efficiency-box" data-mobile-panel="settings" open>

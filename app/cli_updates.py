@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import time
@@ -11,7 +12,14 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, Field, StrictBool, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBool,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from semver import Version
 
 from .database import Database
@@ -26,6 +34,7 @@ SETTINGS_KEY = "cli_updates.settings"
 CACHE_KEY = "cli_updates.cache"
 CLI_TIMEOUT = 5
 NETWORK_TIMEOUT = 10
+VERSION_BYTES = 4096
 
 
 class UpdateSettings(BaseModel):
@@ -51,6 +60,16 @@ class CheckResult(BaseModel):
     failures: int = Field(default=0, ge=0, le=10)
     executable: str | None = None
 
+    @model_validator(mode="after")
+    def validate_cached_comparison(self):
+        if self.status in ("available", "current"):
+            if not self.checked_at or not self.path or not self.current or not self.latest:
+                raise ValueError("Incomplete cached comparison")
+            latest = Version.parse(self.latest)
+            if latest.prerelease or (Version.parse(self.current) < latest) != (self.status == "available"):
+                raise ValueError("Inconsistent cached comparison")
+        return self
+
 
 def locate(command: str) -> tuple[str, str, str] | None:
     """Keep the launcher path for execution, follow symlinks for distribution detection."""
@@ -60,7 +79,7 @@ def locate(command: str) -> tuple[str, str, str] | None:
     path = Path(found).absolute()
     target = path.resolve()
     source = "GitHub"
-    if "/node_modules/@openai/codex/" in str(target):
+    if re.search(r"/node_modules/@openai/codex(?:-(?:linux|darwin|win32)-(?:x64|arm64))?/", str(target)):
         source = "npm"
     elif any(part in target.parts for part in ("Caskroom", "Cellar")):
         source = "Homebrew"
@@ -68,18 +87,30 @@ def locate(command: str) -> tuple[str, str, str] | None:
     return str(path), source, f"{target}:{stat.st_ino}:{stat.st_mtime_ns}"
 
 
+async def _version_output(proc: asyncio.subprocess.Process) -> bytearray:
+    assert proc.stdout is not None
+    output = bytearray()
+    while chunk := await proc.stdout.read(VERSION_BYTES):
+        output.extend(chunk)
+        if len(output) > VERSION_BYTES:
+            raise ValueError("Unexpected CLI version size")
+    await proc.wait()
+    return output
+
+
 async def installed_version(path: str) -> Version:
     proc = await asyncio.create_subprocess_exec(
         path, "--version", start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=VERSION_BYTES,
         env={k: os.environ[k] for k in ("HOME", "PATH", "LANG", "CODEX_HOME") if k in os.environ})
     try:
-        output, _ = await asyncio.wait_for(proc.communicate(), CLI_TIMEOUT)
-    except (asyncio.CancelledError, asyncio.TimeoutError):
+        output = await asyncio.wait_for(_version_output(proc), CLI_TIMEOUT)
+    except (asyncio.CancelledError, asyncio.TimeoutError, ValueError):
         # npm launchers may leave a child holding the output pipe. Only stop this probe's session.
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        await proc.wait()
+        # Drain the bounded pipe after termination so a paused reader cannot block wait().
+        await proc.communicate()
         raise
     if proc.returncode:
         raise OSError("Codex version probe failed")
@@ -131,6 +162,7 @@ class CLIUpdates:
             self.result = CheckResult.model_validate_json(stored.get(CACHE_KEY, "{}"))
         except ValidationError:
             self.result = CheckResult()
+        self._validating_cache = self.result.checked_at is not None
         self.wake = asyncio.Event()
         self._inflight: asyncio.Task | None = None
 
@@ -140,8 +172,9 @@ class CLIUpdates:
         self.wake.set()
 
     def snapshot(self):
-        return {**self.settings.model_dump(), **self.result.model_dump(exclude={"executable", "failures"}),
-                "checking": self._inflight is not None and not self._inflight.done()}
+        result = CheckResult() if self._validating_cache else self.result
+        return {**self.settings.model_dump(), **result.model_dump(exclude={"executable", "failures"}),
+                "checking": self._validating_cache or (self._inflight is not None and not self._inflight.done())}
 
     def delay(self) -> float | None:
         if not self.settings.enabled:
@@ -166,6 +199,7 @@ class CLIUpdates:
             previous = (cached.path, cached.source, cached.executable) if cached.path else None
             if cached is self.result and identity != previous:
                 self.result = CheckResult()
+            self._validating_cache = False
         while True:
             self.wake.clear()
             delay = self.delay()
@@ -213,6 +247,7 @@ class CLIUpdates:
             result.failures = min(10, self.result.failures + 1)
         result.checked_at = time.time()
         self.result = result
+        self._validating_cache = False
         try:
             self.db.set_setting(CACHE_KEY, result.model_dump_json())
         except Exception:
