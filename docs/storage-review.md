@@ -413,6 +413,32 @@ Both tasks eventually run exactly once, with one checkout each.
 python -m pytest -q tests/test_storage.py -k 'deferred_checkout_hook or capacity_lost_while_waiting'
 ```
 
+## Git index contention in Linux CI at d4e9a14
+
+Two [Autopilot cases](https://github.com/Kanade147359/codex-gui/actions/runs/48956986032/job/150577259083)
+reported an existing worktree index lock. The CI log did not identify the
+holder. In a temporary repository, pausing a status reader while its optional
+lock existed made a concurrent Git add fail with exit 128. With optional
+locks disabled the reader created no lock and the writer succeeded.
+
+All four cases in `625cba0` showed that inspecting a touched but unchanged
+file could replace the index. GUI status and Autopilot observations now
+avoid optional refresh writes. Autopilot checks tracked paths using NUL
+delimited porcelain output without rename detection. This preserves binary
+and mode changes and avoids counting a timestamp alone as a change.
+Patch generation disables the separate diff refresh. Name-only and stat
+reports keep Git's usual comparison semantics. Writers still take their
+required locks. The GUI never removes a competing Git lock.
+
+```sh
+python -m pytest -q tests/test_git_manager.py
+python -m pytest -q \
+  'tests/test_autopilot_goals.py::test_owner_proposals_do_not_stop_independent_work[propose_only-paths0]' \
+  'tests/test_autopilot_semantic_recovery.py::test_semantic_recovery_resumes_same_work_before_independent_acceptance[BLOCKED-blocked]'
+```
+
+Both CI cases passed in ten consecutive runs with Git tracing enabled.
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

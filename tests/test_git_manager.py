@@ -43,6 +43,25 @@ def test_observations_do_not_take_optional_index_locks(git_repo, tmp_path, monke
     assert run(git.summary(wt, base)) == "1 commit"
 
 
+def test_status_inventory_ignores_stat_only_binary_changes_but_keeps_owned_paths(git_repo):
+    from app.autopilot import git as autopilot_git
+
+    binary = git_repo / "blob.bin"
+    binary.write_bytes(b"a\0b")
+    run(git.commit_all(git_repo, "binary"))
+    base = sha(git_repo)
+    os.utime(binary, (1234567890, 1234567890))
+    assert not run(autopilot_git.changed_paths(git_repo, base))
+    assert not run(git.diff_stat(git_repo, base))
+    assert not run(git.diff(git_repo, base))
+    unusual = "name\twith\nlines"
+    (git_repo / unusual).touch()
+    run(git.run_git(git_repo, "add", "--", unusual))
+    (git_repo / "README.md").chmod(0o755)
+    binary.write_bytes(b"new\0contents")
+    assert run(autopilot_git.changed_paths(git_repo, base)) == {unusual, "README.md", "blob.bin"}
+
+
 def test_repo_toplevel(git_repo, tmp_path):
     assert run(git.repo_toplevel(git_repo)) == str(git_repo.resolve())
     sub = git_repo / "sub"

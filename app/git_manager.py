@@ -13,11 +13,21 @@ class GitError(Exception):
     pass
 
 
+def git_read_options(args):
+    # A stat-cache refresh by a dashboard or review reader can hold index.lock
+    # while the owner is trying to stage its work. Leave writers unchanged.
+    # Only suppress diff's separate refresh for patches. Name-only and stat
+    # output rely on it to discard unchanged files with different timestamps.
+    if args and args[0] == "diff" and "--name-only" not in args and "--stat" not in args:
+        return ("--no-optional-locks", "-c", "diff.autoRefreshIndex=false")
+    return ("--no-optional-locks",) if args and args[0] == "status" else ()
+
+
 async def run_git(cwd, *args: str, check: bool = True) -> tuple[int, str, str]:
     env = child_env({"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat"})
     try:
         proc = await asyncio.create_subprocess_exec(
-            "git", "-C", str(cwd), *args,
+            "git", "-C", str(cwd), *git_read_options(args), *args,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
