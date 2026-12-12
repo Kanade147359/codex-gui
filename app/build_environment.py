@@ -365,9 +365,10 @@ class BuildEnvironment:
         return path
 
     def _compiler_shims(self, binary, names):
-        # A relocated installation gets new shims; running tasks keep their
-        # original compiler launcher until their turn finishes.
-        directory = self.shim_root / hashlib.sha256(os.fsencode(binary)).hexdigest()[:12]
+        # Preserve the PATH of running tasks when compilers appear or disappear.
+        names = sorted(set(names))
+        identity = b"\0".join(os.fsencode(value) for value in (binary, *names))
+        directory = self.shim_root / hashlib.sha256(identity).hexdigest()[:16]
         self._directory(directory)
         for name in names:
             path = directory / name
@@ -376,6 +377,8 @@ class BuildEnvironment:
             except FileExistsError:
                 if not path.is_symlink() or os.readlink(path) != binary:
                     raise ValueError("managed compiler shim was replaced")
+        if sorted(os.listdir(directory)) != names:
+            raise ValueError("unexpected managed compiler shim")
         return directory
 
     def prepare(self, task):

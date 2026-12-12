@@ -314,6 +314,21 @@ python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py tests/test_s
   -k 'nonwritable or owners_volume or nested_cache_filesystem or upgrade_restores_previously'
 ```
 
+## Independent review of 8d00603
+
+Six failures in `b97f0ec` cover one P1 and two P2 findings. Legacy retries
+now match a running reservation even if another instruction with a larger
+ID finished in the same second. A released reservation needs unambiguous
+evidence. Tests also exercise reopening an already queued ambiguous retry
+twice. Compiler shims follow the discovered compiler set. Incomplete process
+visibility prevents both collectors from opening payloads to identify SQLite
+files, including on hosts without a no-atime read option.
+
+```sh
+python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py tests/test_scheduled_instructions.py \
+  tests/test_build_environment.py -k 'no_payload_read or shims_track_compiler or legacy_claim_order or ambiguous_legacy_claim'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

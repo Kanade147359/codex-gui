@@ -600,6 +600,8 @@ def inspect_usage(roots):
 
 def process_usage(roots):
     try:
+        if not sys.platform.startswith("linux"):
+            raise ValueError("unsupported_process_observer")
         roots = _roots(sorted({str(root) for root in roots}), local=True)
         result = inspect_usage(roots)
         last_observation.set({"source": result["source"], "unknown": result["unknown"],

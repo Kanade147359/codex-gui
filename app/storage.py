@@ -181,6 +181,7 @@ class TemporaryCollector:
                 plan.protected = protected
                 plan.probe = self.probe
                 plan.roots = {path, Path(task["worktree"])}
+            busy, unknown = snapshot
             seen = set()
             def walk(directory):
                 nonlocal latest
@@ -218,7 +219,7 @@ class TemporaryCollector:
                         elif stat.S_ISREG(info.st_mode):
                             if info.st_nlink != 1:
                                 reasons.append("hardlinked_content")
-                            elif info.st_uid == os.getuid() and sqlite_header(entry_path, info):
+                            elif not unknown and info.st_uid == os.getuid() and sqlite_header(entry_path, info):
                                 reasons.append("database")
                             inode = (info.st_dev, info.st_ino)
                             if inode not in seen:
@@ -234,7 +235,6 @@ class TemporaryCollector:
             # Do not inventory all worktrees per scratch directory when
             # the shared process observation already rules out collection.
             roots = {path, Path(task["worktree"])}
-            busy, unknown = snapshot
             if not reasons and not unknown and not roots.intersection(busy):
                 if preview is None:
                     referenced, inventory = self._worktree_refers_to(path, task)

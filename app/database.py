@@ -475,6 +475,10 @@ class Database:
                 row = self.legacy_scheduled_retry(task, pending.get("prompt"), pending.get("resume_thread"))
                 if not row:
                     continue
+                if row["id"] is None and task["status"] in ("queued", "retry_wait"):
+                    self._conn.execute("""UPDATE tasks SET status='failed', next_retry_at=NULL,
+                        finished_at=?, status_detail='Cannot identify the scheduled instruction for this retry.'
+                        WHERE id=?""", (now_iso(), task["id"]))
                 if row["status"] == "failed" and task["status"] not in ("failed", "stopped"):
                     self._conn.execute("""UPDATE scheduled_instructions SET status='running',
                         finished_at=NULL, blocked_reason='' WHERE id=? AND status='failed'
@@ -1145,21 +1149,25 @@ class Database:
         return True
 
     def legacy_scheduled_retry(self, task, prompt, thread):
-        """Match only the most recent claimed instruction and latest user message."""
+        """Prefer a live reservation. Neither creation order nor second-resolution times identify a claim."""
         if not thread or thread != task["codex_thread_id"]:
             return None
         with self._lock:
-            row = self._conn.execute("""SELECT s.id, s.status, s.prompt,
-                    m.kind AS message_kind, m.prompt AS message_prompt
-                FROM scheduled_instructions s LEFT JOIN task_messages m
-                    ON m.id = (SELECT max(id) FROM task_messages WHERE task_id = s.task_id)
-                WHERE s.task_id = ? AND s.started_at IS NOT NULL
-                ORDER BY s.started_at DESC, s.id DESC LIMIT 1""", (task["id"],)).fetchone()
-        if row and row["prompt"] == prompt and (row["status"] == "running" or (
-                row["status"] == "failed" and row["message_kind"] == "scheduled_instruction"
-                and row["message_prompt"] == prompt)):
-            return dict(row)
-        return None
+            active = self._conn.execute("""SELECT id, status, prompt FROM scheduled_instructions
+                WHERE task_id=? AND status='running' LIMIT 2""", (task["id"],)).fetchall()
+            if len(active) == 1 and active[0]["prompt"] == prompt:
+                return dict(active[0])
+            message = self._conn.execute("""SELECT kind, prompt FROM task_messages
+                WHERE task_id=? ORDER BY id DESC LIMIT 1""", (task["id"],)).fetchone()
+            if not message or message["kind"] != "scheduled_instruction" or message["prompt"] != prompt:
+                return None
+            matches = self._conn.execute("""SELECT id, status FROM scheduled_instructions
+                WHERE task_id=? AND started_at IS NOT NULL AND prompt=? LIMIT 2""",
+                (task["id"], prompt)).fetchall()
+            if not active and len(matches) == 1 and matches[0]["status"] == "failed":
+                return dict(matches[0])
+            # Never fall back to an ordinary turn without prerequisite checks.
+            return {"id": None, "status": "ambiguous"}
 
     def retry_scheduled(self, task, sid, prompt, fields):
         """A manual retry before turn start reuses the exact instruction and thread."""
@@ -1169,12 +1177,11 @@ class Database:
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             if sid is None:  # A pending turn saved before instruction IDs were recorded.
-                last = self._conn.execute("""SELECT id, prompt FROM scheduled_instructions
-                    WHERE task_id = ? AND started_at IS NOT NULL ORDER BY started_at DESC, id DESC LIMIT 1""",
-                    (task_id,)).fetchone()
-                if not last or last["prompt"] != prompt:
-                    raise InvalidTransition("scheduled instruction not found")
+                last = self.legacy_scheduled_retry(task, prompt, task["codex_thread_id"])
+                if not last or last["id"] is None:
+                    raise InvalidTransition("cannot identify scheduled instruction")
                 sid = last["id"]
+                fields = {**fields, "pending_turn": json.dumps(dict(json.loads(fields["pending_turn"]), scheduled_id=sid))}
             reservation = self._conn.execute("""UPDATE scheduled_instructions
                 SET status = 'running', finished_at = NULL, blocked_reason = ''
                 WHERE id = ? AND task_id = ? AND prompt = ? AND status IN ('failed','running')

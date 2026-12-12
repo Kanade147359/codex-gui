@@ -255,12 +255,12 @@ def test_legacy_scheduled_retry_respects_reservation(db, make_manager, tmp_path,
     go(scenario())
 
 
-def test_ambiguous_legacy_claim_requires_owner(db, make_manager, tmp_path, monkeypatch):
+def test_ambiguous_legacy_claim_requires_owner(db, make_manager, tmp_path, monkeypatch, settings):
     from app import database
     monkeypatch.setattr(database, "now_iso", lambda: "2026-12-01T00:00:00Z")
     manager = make_manager()
     row(db, "x", thread=THREAD, worktree=str(tmp_path))
-    for _ in range(2):
+    for index in range(2):
         sid = sched(db, prompt="duplicate")
         manager.tick()
         assert st(db, sid) == "running"
@@ -269,13 +269,22 @@ def test_ambiguous_legacy_claim_requires_owner(db, make_manager, tmp_path, monke
             dict(prompt="duplicate", resume_thread=THREAD, trigger="manual_retry")))
         manager._tick_scheduled()
         assert st(db, sid) == "failed"
-        if _ == 0:
+        if index == 0:
             settle(db, "x", "completed")
     calls = []
     manager._launch = lambda tid, turn: calls.append(turn)
     with pytest.raises(TaskError):
         go(manager.retry_task("x"))
     assert not calls and st(db, sid) == "failed" and db.get_task("x")["status"] == "failed"
+    # An old GUI might already have queued this retry before the upgrade.
+    db.set_status("x", "queued", claimed_by=None)
+    for _ in range(2):
+        Database(settings.db_path).close()
+        assert db.get_task("x")["status"] == "failed"
+        assert "Cannot identify" in db.get_task("x")["status_detail"]
+        with pytest.raises(TaskError):
+            go(manager.retry_task("x"))
+    assert not calls and st(db, sid) == "failed"
 
 
 @pytest.mark.parametrize("released", [False, True])

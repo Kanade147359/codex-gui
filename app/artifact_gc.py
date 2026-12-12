@@ -709,7 +709,7 @@ class Scanner:
                     if name in {"Cargo.toml", "CMakeLists.txt", "package.json", "pyproject.toml"}:
                         reasons.append("source_manifest_in_build")
                     if stat.S_ISREG(info.st_mode):
-                        if info.st_uid == os.getuid() and sqlite_header(child, info):
+                        if not process_unknown and info.st_uid == os.getuid() and sqlite_header(child, info):
                             reasons.append("protected_content")
                         if kbuild_root is not None and not kbuild_file(child, kbuild_root):
                             reasons.append("unconfirmed_kbuild_artifact")

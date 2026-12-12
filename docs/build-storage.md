@@ -47,8 +47,10 @@ task's cache server to apply a new limit.
 
 When installed, ccache shares `build-cache/ccache` with a configured size limit.
 The GUI prepends compiler-name shims to the task's PATH, including discovered
-versioned and cross-compiler names. This also works with Kbuild's normal compiler
-commands. Compiler arguments and the selected compiler are preserved.
+versioned and cross-compiler names. The ccache executable path and the set of
+compiler names determine the shim directory. A change leaves running tasks'
+shims intact. This also works with Kbuild's normal compiler commands.
+Compiler arguments and the selected compiler are preserved.
 
 Absolute compiler paths, explicit compound compiler commands, and custom ccache
 settings are respected. Those commands may bypass the managed cache. Cache hits
@@ -87,9 +89,9 @@ A terminal prerequisite failure blocks an unstarted instruction and releases
 the reservation. Manual retry after a pre-launch failure reclaims the same
 instruction on the original thread. Interrupted Git registrations that still
 carry a lock, lack an index or have missing tracked files require manual review.
-Upgrades reconcile unsubmitted legacy retries with the most recent claimed
-instruction. A queued retry with a released reservation must match the
-thread, prompt and last scheduled message before the reservation can reopen.
+Upgrades match unsubmitted legacy retries to a running reservation by thread
+and prompt. Reopening a released reservation also requires a matching last
+message and a unique failed instruction. Ambiguous retries stop for review.
 The GUI and Storage page remain available while tasks wait. A separate 32 MiB
 startup check provides a useful diagnostic before SQLite initializes WAL/SHM.
 
@@ -176,7 +178,9 @@ environment and restart the GUI through the normal update procedure.
 Linux and WSL use statvfs and the Linux process observer. macOS supports
 capacity checks and workspace scratch on plain paths. Use a canonical home
 path and keep the sccache socket path under the documented length limit.
-Without Linux procfs, GC reports unknown usage and retains the data. The
+Without Linux procfs, GC reports unknown usage and retains the data. When
+process visibility is incomplete, both collectors skip SQLite header probes
+so a preview cannot refresh file access times on macOS. The
 optional helper is Linux-only. The macOS CI job covers the storage and cache
 configuration suites with fake compilers. See [acceptance evidence and limits](storage-validation.md).
 
