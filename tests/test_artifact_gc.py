@@ -1747,6 +1747,38 @@ def test_registered_checkout_must_still_match_task(environment, tmp_path, monkey
     assert not scan(environment)["candidate_count"]
 
 
+@pytest.mark.parametrize("change", ["moved", "repository", "branch", "during_claim", "stable"])
+def test_scratch_checkout_registration(environment, tmp_path, monkeypatch, change):
+    settings, db, root, _, _ = environment
+    output = _scratch(settings, root)
+    (output / "scratch.bin").write_bytes(b"x" * 8192)
+    if change == "moved":
+        (root / "input").symlink_to(output)
+        command("git", "worktree", "move", str(root), str(tmp_path / "moved"), cwd=Path(db.get_task("owner")["repository"]))
+        root.mkdir()
+    elif change == "repository":
+        elsewhere = tmp_path / "elsewhere"
+        command("git", "init", "-q", str(elsewhere), cwd=tmp_path)
+        db.update_task("owner", repository=str(elsewhere))
+    elif change == "branch":
+        command("git", "branch", "-m", "unrelated", cwd=root)
+
+    def probe(roots):
+        if change == "during_claim" and not output.exists():
+            command("git", "branch", "-m", "unrelated", cwd=root)
+        return set(), False
+
+    service = _collection(environment, probe)
+    preview = service.run(True)
+    report = service.run(False)
+    assert preview["candidate_count"] == int(change in ("stable", "during_claim"))
+    if change == "stable":
+        assert report["released_bytes"] >= 8192 and not output.exists()
+    else:
+        assert not report["released_bytes"] and (output / "scratch.bin").exists()
+        assert not service.run(True)["candidate_count"]
+
+
 def test_unverified_git_inputs_do_not_consume_batch(environment, tmp_path):
     _, db, root, now, _ = environment
     # Worktree-specific configuration keeps the second checkout eligible.
@@ -1809,6 +1841,7 @@ def test_deletion_backlog_bounds_full_inventories(environment, monkeypatch, kind
             (parent / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\n')
             paths.append(cache(parent, now))
         else:
+            command("git", "worktree", "add", "-qb", parent.name, str(parent), cwd=root)
             db.create_task(id=parent.name, name=parent.name, repository=task["repository"],
                            worktree=str(parent), branch=parent.name, base_ref="main", base_sha="abc",
                            prompt="ok", created_at=gc.iso(now - 9 * gc.DAY), status="completed",

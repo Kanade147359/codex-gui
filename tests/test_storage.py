@@ -3,6 +3,7 @@ import asyncio
 from contextlib import nullcontext
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -231,16 +232,18 @@ class TemporaryDB:
 
 
 @pytest.fixture
-def scratch(tmp_path, monkeypatch):
+def scratch(tmp_path, monkeypatch, git_repo):
     now = time.time() + 10 * storage.DAY
     monkeypatch.setattr(storage.time, "time", lambda: now)
     wt = tmp_path / "worktrees" / "repo" / "task-1"
-    wt.mkdir(parents=True)
+    wt.parent.mkdir(parents=True)
+    subprocess.run(["git", "-C", git_repo, "worktree", "add", "-qb", "owned", wt], check=True)
     build = BuildEnvironment(Settings(home=tmp_path))
     payload = build._task_tmp(dict(id="task-1", worktree=str(wt)))
     marker = build.owner_root / "task-1.json"
     (payload / "temporary.bin").write_bytes(b"x" * 8192)
-    task = dict(id="task-1", worktree=str(wt), status="completed", task_outcome="success",
+    task = dict(id="task-1", worktree=str(wt), repository=str(git_repo), branch="owned",
+                status="completed", task_outcome="success",
                 finished_at=storage.iso(now - 6 * storage.DAY), completion_contract="{}")
     db = TemporaryDB(task)
     collector = TemporaryCollector(tmp_path, db, probe=lambda roots: (set(), False))
@@ -413,8 +416,6 @@ def test_temp_referenced_from_worktrees_is_preserved(scratch, monkeypatch, refer
         other = {**db.task, "id": "task-2", "worktree": str(worktree)}
         monkeypatch.setattr(db, "gc_tasks", lambda: [dict(db.task), dict(other)])
     elif location == "nested_worktree":
-        subprocess.run(["git", "init", "-q", "-b", "main", str(worktree)], check=True)
-        subprocess.run(["git", "-C", str(worktree), "commit", "--allow-empty", "-qm", "base"], check=True)
         nested = worktree / "agents" / "nested"
         nested.parent.mkdir()
         subprocess.run(["git", "-C", str(worktree), "worktree", "add", "-q", "-b", "nested", str(nested)], check=True)
@@ -733,8 +734,8 @@ def test_scratch_preview_shares_a_single_reverse_inventory(scratch, monkeypatch)
     tasks = [db.task]
     for name in ("two", "three"):
         wt = Path(db.task["worktree"]).parent / name
-        wt.mkdir()
-        tasks.append(dict(db.task, worktree=str(wt), id=name))
+        subprocess.run(["git", "-C", db.task["repository"], "worktree", "add", "-qb", name, wt], check=True)
+        tasks.append(dict(db.task, worktree=str(wt), branch=name, id=name))
         other = build._task_tmp(tasks[-1])
         (other / "payload").write_bytes(b"abc")
     (Path(tasks[0]["worktree"]) / "consumer").symlink_to(other / "payload")
@@ -1076,6 +1077,48 @@ def test_stop_waiting_for_checkout_lock_is_terminal(git_repo, make_manager):
             assert m.get(tid)["retry_count"] == 0
         finally:
             await m.shutdown()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["branch", "commit", "stable"])
+def test_immediate_checkout_loses_admission(git_repo, make_manager, monkeypatch, fake_codex_state, change):
+    first = make_manager()
+    checks = []
+    def check(*args, **kwargs):
+        checks.append(1)
+        return {"can_start": len(checks) == 1, "reason": "full"}
+    monkeypatch.setattr(first, "_storage_check", check)
+
+    async def scenario():
+        task = await first.create_task(repository=str(git_repo), prompt="ok")
+        tid, wt = task["id"], Path(task["worktree"])
+        assert wt.is_dir() and not task["worktree_pending"]
+        assert first.get(tid)["status_detail"].startswith(WAIT_PREFIX)
+        await first.shutdown()
+        if change == "branch":
+            subprocess.run(["git", "-C", wt, "switch", "-qc", "unrelated"], check=True)
+        elif change == "commit":
+            subprocess.run(["git", "-C", wt, "commit", "--allow-empty", "-qm", "unrelated"], check=True)
+        second = make_manager()
+        try:
+            second.recover()
+            second._tick_queue()
+            await wait_for(lambda: not second._jobs)
+            done = second.get(tid)
+            if change == "stable":
+                assert done["status"] == "completed"
+                # A later turn is expected to resume on top of changed HEAD.
+                subprocess.run(["git", "-C", wt, "commit", "--allow-empty", "-qm", "task result"], check=True)
+                await second.send_instruction(tid, "more")
+                await wait_for(lambda: not second._jobs)
+                assert second.get(tid)["status"] == "completed"
+                assert len((fake_codex_state / "invocations.jsonl").read_text().splitlines()) == 2
+            else:
+                assert done["status"] == "failed" and done["last_failure_kind"] == "git_invalid"
+                assert not (fake_codex_state / "invocations.jsonl").exists()
+        finally:
+            await second.shutdown()
+
     asyncio.run(scenario())
 
 
