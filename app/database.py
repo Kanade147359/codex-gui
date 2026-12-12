@@ -389,6 +389,10 @@ LIMIT_COLUMNS = (
 ).split()
 
 
+_STORAGE_ACTIVE = """status IN ('starting', 'running')
+                     OR (status = 'queued' AND claimed_by IS NOT NULL AND claimed_by != '')"""
+
+
 class Database:
     def __init__(self, path: Path):
         self._lock = threading.RLock()
@@ -436,6 +440,10 @@ class Database:
                 if legacy_completion_upgrade:
                     self._conn.execute("""UPDATE tasks SET task_outcome = 'success', outcome_source = 'legacy',
                         outcome_reason = 'Completed before Completion Gate was introduced.' WHERE status = 'completed'""")
+        # claimed_by may only exist after the task migration. Index just the
+        # small set reserving space, even when the unclaimed queue is large.
+        with self._lock, self._conn:
+            self._conn.execute(f"CREATE INDEX IF NOT EXISTS idx_storage_active ON tasks(id) WHERE {_STORAGE_ACTIVE}")
 
     def close(self) -> None:
         self._conn.close()
@@ -779,6 +787,12 @@ class Database:
 
     def release_claim(self, task_id: str) -> None:
         self._execute("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE id = ? AND status = 'queued'", (task_id,))
+
+    def storage_active_count(self, exclude_task_id=None) -> int:
+        with self._lock:
+            return self._conn.execute(
+                f"SELECT COUNT(*) FROM tasks INDEXED BY idx_storage_active WHERE ({_STORAGE_ACTIVE}) AND id IS NOT ?",
+                (exclude_task_id,)).fetchone()[0]
 
     def list_tasks_by_status(self, statuses) -> list[dict]:
         statuses = list(statuses)

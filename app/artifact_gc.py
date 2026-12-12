@@ -86,6 +86,16 @@ def check_mounts(path, root):
                 raise ValueError("mount_or_shared_directory")
 
 
+def check_removal_path(path, root):
+    for directory in (path, *path.parents):
+        info = directory.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError("shared_removal_path")
+        if directory == root:
+            return
+    raise ValueError("invalid_removal_path")
+
+
 def plain_path(path):
     """No symlink component, mount crossing, or lexical escape, including the managed root."""
     path = Path(path)
@@ -476,6 +486,7 @@ class Scanner:
             if not path.is_relative_to(self.root) or not plain_path(path) or not path.is_dir() or path.is_mount():
                 raise ValueError("unmanaged_or_symlink_path")
             check_mounts(path, self.root)
+            check_removal_path(path, self.root)
             owners = [t for t in self.tasks if overlaps(path, Path(t["worktree"]))]
             ancestors = [t for t in owners if Path(t["worktree"]) in path.parents]
             if not ancestors:
@@ -578,6 +589,8 @@ class Scanner:
                     info = child.lstat()
                     if info.st_uid != os.getuid():
                         reasons.append("unknown_file_owner")
+                    if info.st_mode & 0o022 and not stat.S_ISLNK(info.st_mode):
+                        reasons.append("shared_removal_path")
                     if plan is not None:
                         plan.record(child, info)
                     if info.st_dev != device or (stat.S_ISDIR(info.st_mode) and child.is_mount()):
@@ -873,12 +886,7 @@ def remove_verified(path, root, identity, *, plan=None):
                 or plan is None or plan.path != path or not plan.inventory or not plan.probe):
             raise ValueError("artifact_changed")
         parent_info = os.fstat(parent)
-        for directory in (path, *path.parents):
-            info = directory.lstat()
-            if info.st_uid != os.getuid() or info.st_mode & 0o022:
-                raise ValueError("shared_removal_path")
-            if directory == root:
-                break
+        check_removal_path(path, root)
         _walk_plan(parent, path, plan)
     location = root / (".gc-" + secrets.token_hex(16))
     tree = location / "tree"

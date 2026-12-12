@@ -30,7 +30,7 @@ from .appserver import CLOSED, AppServerClient, AppServerError
 from .codex_login import CodexLogin
 from .codex_runner import WEB_SEARCH_MODES, CodexRunner, approval_params, nested, task_config, terminate_process
 from .attachments import AttachmentError, AttachmentStore
-from .artifact_gc import ArtifactGC, launch_guard
+from .artifact_gc import ArtifactGC, launch_guard, stamp
 from .build_environment import BuildEnvironment
 from .storage import StorageGuard, TemporaryCollector, WAIT_PREFIX
 from .config import Settings
@@ -689,9 +689,7 @@ class TaskManager:
         return True
 
     def _storage_active_count(self, exclude_task_id=None):
-        return sum(task["id"] != exclude_task_id and
-                   (task["status"] in {"starting", "running"} or bool(task.get("claimed_by")))
-                   for task in self.db.list_tasks_by_status(["queued", "starting", "running"]))
+        return self.db.storage_active_count(exclude_task_id)
 
     def _storage_check(self, worktree=None, exclude_task_id=None):
         return self.storage.check(worktree, self._storage_active_count(exclude_task_id))
@@ -989,12 +987,17 @@ class TaskManager:
         turn.thread_id = thread_id
         self.db.update_task(task_id, codex_thread_id=thread_id, pending_turn=turn.to_json())
 
-    def _prepare_build_task(self, task: dict, log: TaskLog, turn: _Turn) -> Optional[dict]:
+    async def _prepare_build_task(self, task: dict, log: TaskLog, turn: _Turn) -> Optional[dict]:
         try:
-            prepared = self.build_environment.prepare(task)
+            prepared = await asyncio.to_thread(self.build_environment.prepare, task)
         except ValueError as error:
             self._settle(task["id"], log, turn, "failed", failure=Failure(
                 "build_environment", recovery.NON_RETRYABLE, str(error)[:500]))
+            return None
+        if task["id"] in self._stop_requested:
+            self._settle(task["id"], log, turn, "interrupted" if self._shutting_down else "stopped")
+            return None
+        if self._pause_for_dependencies(task["id"], turn, log):
             return None
         for note in prepared["build_environment_notes"]:
             log.add_system(note)
@@ -1020,7 +1023,7 @@ class TaskManager:
         return params
 
     async def _run_app_server_turn(self, task_id: str, log: TaskLog, turn: _Turn) -> None:
-        task = self._prepare_build_task(self.get(task_id), log, turn)
+        task = await self._prepare_build_task(self.get(task_id), log, turn)
         if task is None:
             return
         started_at = now_iso()
@@ -1278,7 +1281,7 @@ class TaskManager:
         task = self.get(task_id)
         task = {**task, "image_paths": self.attachments.paths(turn.attachment_ids),
                 "service_tier": turn.service_tier or task["service_tier"]}
-        task = self._prepare_build_task(task, log, turn)
+        task = await self._prepare_build_task(task, log, turn)
         if task is None:
             return
         try:
@@ -1861,11 +1864,8 @@ class TaskManager:
             # Pressure may justify a scan before the next daily run. Never relax
             # retention/protection rules, or repeatedly walk hundreds of GiB.
             rows = self.db.gc_history_metadata(1)
-            try:
-                last = datetime.fromisoformat(rows[0]["started_at"]).timestamp() if rows else 0
-            except (ValueError, TypeError):
-                last = time.time()
-            if time.time() - last >= 3600:
+            last = stamp(rows[0]["started_at"]) if rows else None
+            if last is not None and time.time() - last >= 3600:
                 self.start_artifact_gc(dry_run=False, trigger="storage_pressure")
 
     # ---------- scheduled instructions (a follow-up turn for an existing thread, after other tasks) ----------

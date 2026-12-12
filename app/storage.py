@@ -12,7 +12,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from .artifact_gc import (DATABASE_SUFFIXES, DAY, SOURCE_SUFFIXES, TERMINAL, check_mounts,
+from .artifact_gc import (DATABASE_SUFFIXES, DAY, SOURCE_SUFFIXES, TERMINAL, check_mounts, check_removal_path,
                           RemovalPlan, Scanner, has_keep, iso, overlaps, plain_path, process_usage, remove_verified, task_times)
 
 GIB = 1024 ** 3
@@ -115,7 +115,7 @@ class TemporaryCollector:
             raise ValueError("worktree_reference_inspection_unavailable")
         return any(overlaps(target, path) for target in scanner.inventory.paths), scanner.inventory
 
-    def _inspect(self, path, task, retention_days, now, snapshot, *, plan=None):
+    def _inspect(self, path, task, retention_days, now, snapshot, *, plan=None, preview=None):
         row = {"path": str(path), "kind": "managed_tmp", "task_ids": [path.name], "bytes": 0,
                "candidate": False, "reasons": [], "last_used_at": None, "size_complete": True}
         reasons = row["reasons"]
@@ -123,6 +123,7 @@ class TemporaryCollector:
             if path.parent != self.root or not plain_path(path) or not path.is_dir() or path.is_mount():
                 raise ValueError("unmanaged_or_symlink_temp")
             check_mounts(path, self.root)
+            check_removal_path(path, self.root)
             marker = self.owners / (path.name + ".json")
             if not plain_path(marker):
                 raise ValueError("invalid_temp_owner")
@@ -186,6 +187,8 @@ class TemporaryCollector:
                             plan.record(entry_path, info)
                         if info.st_uid != os.getuid():
                             reasons.append("unknown_file_owner")
+                        if info.st_mode & 0o022 and not stat.S_ISLNK(info.st_mode):
+                            reasons.append("shared_removal_path")
                         if entry.name == ".codex-gui-keep":
                             reasons.append("keep_marker")
                         if entry.name in {".git", ".hg", ".svn", "Cargo.toml", "pyproject.toml", "package.json", "CMakeLists.txt", "Kbuild", "Makefile"}:
@@ -220,7 +223,16 @@ class TemporaryCollector:
             roots = {path, Path(task["worktree"])}
             busy, unknown = snapshot
             if not reasons and not unknown and not roots.intersection(busy):
-                referenced, inventory = self._worktree_refers_to(path, task)
+                if preview is None:
+                    referenced, inventory = self._worktree_refers_to(path, task)
+                else:
+                    if "inventory" not in preview:
+                        preview["inventory"] = None  # A failed walk excludes the entire preview.
+                        _, preview["inventory"] = self._worktree_refers_to(path, task)
+                    inventory = preview["inventory"]
+                    if inventory is None or not Path(task["worktree"]).is_dir():
+                        raise ValueError("worktree_reference_inspection_unavailable")
+                    referenced = any(overlaps(target, path) for target in inventory.paths)
                 if plan is not None:
                     plan.inventory = inventory
                 if referenced:
@@ -251,14 +263,15 @@ class TemporaryCollector:
             report["discovery_errors"].append({"path": str(self.root), "reason": str(error)})
             return report
         tasks = {task["id"]: task for task in self.db.gc_tasks()}
-        # Share only the preview observation. Each removal needs a fresh probe
-        # after the final reference inventory and before the owner recheck.
+        # Build the entire preview before any mutations. Destructive checks
+        # below never reuse the preview inventory.
         roots = {root for path in paths if path.name in tasks
                  for root in (path, Path(tasks[path.name]["worktree"]))}
         snapshot = self.probe(roots) if roots else (set(), True)
-        for path in paths:
-            row = self._inspect(path, tasks.get(path.name), retention_days, now, snapshot)
-            report["items"].append(row)
+        preview = {}
+        report["items"] = [self._inspect(path, tasks.get(path.name), retention_days, now, snapshot,
+                                         preview=preview) for path in paths]
+        for path, row in zip(paths, report["items"]):
             if dry_run or not row["candidate"]:
                 continue
             config = self.db.get_settings("artifact_gc.")

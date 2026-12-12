@@ -45,6 +45,20 @@ file-swap test injects changes via the same parent FD as GC after detachment
 and also verifies the archived original. See the [safety boundary and recovery
 procedure](build-artifact-gc.md#deletion-boundary).
 
+## Independent review of d811d02
+
+The full PR review found five more P2 issues. All eleven new cases in
+`d42746c` failed before the fixes. The pressure scheduler now uses the
+shared UTC parser. SQLite counts only active or claimed rows using a partial
+index. Both backends prepare the compiler environment off the event loop
+and honor Stop before launch. Scratch previews share one reverse inventory.
+Build and scratch previews apply the same permission rules as removal.
+
+```sh
+python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py \
+  -k 'pressure_gc_accepts or shares_a_single or build_preparation_does or permissions_excluded or admission_counts_claimed'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed
