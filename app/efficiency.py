@@ -157,7 +157,7 @@ def turn_efficiency(turn: dict, task_model: Optional[str] = None, task_tier: Opt
            "reason": UNPRICED, "service_tier": tier or "default", "long_context_requests": 0, "per_request": False}
     for unit in ("credits", "usd"):
         sol, astra = rate(model, tier, unit), rate(COMPARE_MODEL, None, unit)
-        if sol is None or sol["model"] != SOL:  # only Sol is priced as the actual model
+        if sol is None or sol["model"] != SOL or astra is None:  # both rates must be known
             return res
         reqs, known = _requests_of(turn, inp, cached, write, out, long_context_threshold(model))
         res[unit] = _unit_figures(sol, astra, reqs)

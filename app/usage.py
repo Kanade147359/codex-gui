@@ -85,8 +85,8 @@ def parse_token_usage(token_usage: Optional[dict]) -> Optional[dict]:
     total = _ints(token_usage.get("total"))
     if not total:
         return None
-    last = token_usage.get("last") if isinstance(token_usage.get("last"), dict) else {}
-    ctx = last.get("totalTokens")
+    last = token_usage.get("last")
+    ctx = last.get("totalTokens") if isinstance(last, dict) else None
     window = token_usage.get("modelContextWindow")
     ok = lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0  # noqa: E731
     return {"total": total, "context_tokens": ctx if ok(ctx) else None, "context_window": window if ok(window) else None}
@@ -159,7 +159,8 @@ def parse_rate_limits(result: Optional[dict]) -> Optional[dict]:
     by_kind = {}
     for w in windows:
         by_kind.setdefault(w["kind"], w)
-    credits = result.get("rateLimitResetCredits") if isinstance(result.get("rateLimitResetCredits"), dict) else {}
+    credits = result.get("rateLimitResetCredits")
+    resets = credits.get("availableCount") if isinstance(credits, dict) else None
     allowed = result.get("ordinaryUsageAllowed")
     return {
         "windows": windows,
@@ -170,7 +171,7 @@ def parse_rate_limits(result: Optional[dict]) -> Optional[dict]:
         "plan_type": snap.get("planType") if isinstance(snap.get("planType"), str) else None,
         "limit_id": snap.get("limitId") if isinstance(snap.get("limitId"), str) else None,
         # Shown only. The GUI never redeems a reset (account/rateLimitResetCredit/consume is not used anywhere).
-        "available_resets": credits.get("availableCount") if isinstance(credits.get("availableCount"), int) else None,
+        "available_resets": resets if type(resets) is int else None,
     }
 
 
