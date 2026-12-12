@@ -1700,6 +1700,59 @@ def test_relative_cargo_home_is_task_local(environment, monkeypatch, kind):
 
 
 @pytest.mark.parametrize("kind", ["target", "scratch"])
+def test_unconfirmed_checkout_cannot_authorize_gc(environment, kind):
+    settings, db, root, now, _ = environment
+    db.set_status("owner", "queued")
+    db.set_status("owner", "starting")
+    db.set_status("owner", "failed", branch="expected-but-never-created", worktree_pending=1)
+    if kind == "target":
+        output = cache(root, now)
+    else:
+        output = _scratch(settings, root)
+        (output / "temp.bin").write_bytes(b"x" * 8192)
+    service = _collection(environment)
+    result = service.run(False)
+    assert output.exists() and not result["released_bytes"]
+    assert service.run(True)["candidate_count"] == 0
+    # Pending paths can still refer to another task's outputs.
+    other = _other_task(environment)
+    db.set_status("other", "completed", task_outcome="success", finished_at=gc.iso(now - 7 * gc.DAY))
+    (other / ".gitignore").write_text("target/\n")
+    victim = cache(other, now)
+    (root / "external").symlink_to(victim)
+    assert not service.run(False)["released_bytes"] and victim.exists()
+    (root / "external").unlink()
+    assert service.run(False)["released_bytes"] >= 8192 and not victim.exists() and output.exists()
+
+
+def test_unverified_git_inputs_do_not_consume_batch(environment, tmp_path):
+    _, db, root, now, _ = environment
+    # Worktree-specific configuration keeps the second checkout eligible.
+    other = _other_task(environment)
+    db.set_status("other", "completed", task_outcome="success", finished_at=gc.iso(now - 7 * gc.DAY))
+    (other / ".gitignore").write_text("target/\n")
+    small = cache(other, now)
+    command("git", "config", "extensions.worktreeConfig", "true", cwd=root)
+    rules = tmp_path / "ignore"
+    rules.write_text("target/\n")
+    link = tmp_path / "linked-ignore"
+    link.symlink_to(rules)
+    command("git", "config", "--worktree", "core.excludesFile", str(link), cwd=root)
+    for index in range(8):
+        parent = root / f"large-{index}"
+        parent.mkdir()
+        (parent / "Cargo.toml").write_text('[package]\nname="demo"\nversion="0.1.0"\n')
+        (cache(parent, now) / "extra.bin").write_bytes(b"x" * 8192)
+    service = _collection(environment)
+    preview = service.run(True)
+    for _ in range(2):
+        service.run(False)
+    assert not small.exists()
+    assert preview["candidate_count"] == 1 and preview["excluded_reasons"]["unverified_git_inputs"] == 8
+    assert len(list(root.glob("large-*/target/extra.bin"))) == 8
+
+
+@pytest.mark.parametrize("kind", ["target", "scratch"])
 def test_unrelated_telemetry_during_claim_preserves_gc_progress(environment, monkeypatch, kind):
     settings, db, root, now, _ = environment
     _other_task(environment)
