@@ -8,7 +8,8 @@ from app.main import create_app
 
 
 def create_fixture():
-    application = create_app(Settings(home=Path(os.environ['GRAPH_FIXTURE_HOME']), backend='exec'))
+    application = create_app(Settings(home=Path(os.environ['GRAPH_FIXTURE_HOME']), backend='exec',
+                                      codex_bin='/uncreated/codex'))
     m = application.state.manager
     m._dispatch = lambda task_id: False
     m.scheduler._tick = lambda: None
