@@ -1085,3 +1085,10 @@ def test_review_process_inventory_stays_consistent(proc_tree, monkeypatch, race)
     monkeypatch.setattr(processes, "_process_paths", mutate)
     result = processes.observe([root], uid, proc)
     assert patched and result["unknown"] and not result["permission_only"]
+
+
+def test_local_observation_is_not_limited_by_helper_transport(monkeypatch):
+    roots = {Path(f"/tmp/project-{i}") for i in range(processes.MAX_ROOTS + 1)}
+    monkeypatch.setattr(processes, "observe", lambda values, uid: snapshot(busy=[len(values) - 1]))
+    busy, unknown = processes.process_usage(roots)
+    assert not unknown and busy == {sorted(roots)[-1]}

@@ -1402,3 +1402,78 @@ def test_shared_cache_permissions_excluded_in_preview(environment, entry):
         result = service.run(dry)
         assert result["candidate_count"] == result["released_bytes"] == 0
         assert result["status"] == "completed" and target.exists()
+
+
+def test_staggered_pressure_workers_share_cooldown(environment):
+    settings, db, root, now, _ = environment
+    service = _collection(environment)
+    other = Database(settings.db_path)
+    try:
+        second = gc.ArtifactGC(settings.home, other)
+        assert service.run(False, trigger="storage_pressure")["status"] == "completed"
+        output = cache(root, now)
+        assert second.run(False, trigger="storage_pressure")["status"] == "not_due"
+        assert len(db.gc_history()) == 1 and output.is_dir()
+    finally:
+        other.close()
+
+
+def test_busy_pressure_worker_does_not_rewake_scheduler(environment, make_manager, monkeypatch):
+    settings, *_ = environment
+    m = make_manager()
+    m.artifact_gc.configure(5, True)
+    wakes = []
+    monkeypatch.setattr(m.scheduler, "wake", lambda: wakes.append(True))
+
+    async def scenario():
+        with gc.launch_guard(settings.home):
+            result = await m.start_artifact_gc(False, "storage_pressure")
+            await asyncio.sleep(0)
+        assert result["status"] == "busy"
+        assert not wakes
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", ["target", "scratch"])
+@pytest.mark.parametrize("phase", ["probe", "purge"])
+def test_database_available_during_slow_gc_io(environment, monkeypatch, kind, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    settings, db, root, now, _ = environment
+    if kind == "target":
+        target = cache(root, now)
+    else:
+        target = _scratch(settings, root)
+        (target / "scratch.bin").write_bytes(b"keep")
+    entered, release = threading.Event(), threading.Event()
+    original = gc._remove_file
+
+    def pause():
+        entered.set()
+        assert release.wait(10)
+
+    def probe(roots):
+        if phase == "probe" and not target.exists():
+            pause()
+        return set(), False
+
+    def purge(*args):
+        if phase == "purge":
+            pause()
+        return original(*args)
+
+    monkeypatch.setattr(gc, "process_usage", probe)
+    monkeypatch.setattr(gc, "_remove_file", purge)
+    service = _collection(environment)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        job = pool.submit(service.run, False)
+        try:
+            assert entered.wait(10)
+            assert pool.submit(db.get_task, "owner").result(timeout=2)["status"] == "completed"
+            if phase == "probe":
+                # A policy change committed during the reversible claim wins.
+                pool.submit(service.configure, 5, False).result(timeout=2)
+        finally:
+            release.set()
+        result = job.result(timeout=10)
+    assert target.is_dir() == (phase == "probe")
+    assert (result["released_bytes"] == 0) == (phase == "probe")
