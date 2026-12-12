@@ -21,7 +21,7 @@ window.ProviderUI = (() => {
       const input = (key, label, type = 'text') => `<label>${label}<input name="${key}" type="${type}" ${type === 'checkbox' ? (s[key] ? 'checked' : '') : `value="${escape(s[key])}"`} ${type === 'number' ? 'min="0" max="128"' : ''}></label>`;
       const modes = p.id === 'claude' ? p.permission_modes || [] : ['auto_review', 'never'];
       return `<form data-provider-settings="${escape(p.id)}"><h3>${p.id === 'claude' ? 'Claude Code' : 'Codex'}</h3>
-        <p>${p.available ? 'Available' : 'Unavailable'} · ${escape(p.version || 'Version unknown')} · Auth: ${p.authenticated === true ? 'signed in' : p.authenticated === false ? 'sign-in required' : 'Unknown'} · Billing detected: ${escape(p.billing)} · Quota: Unknown</p>
+        <p>${p.available ? 'Available' : 'Unavailable'} · ${escape(p.version || 'Version unknown')} · Auth: ${p.authenticated === true ? 'signed in' : p.authenticated === false ? 'sign-in required' : 'Unknown'} · Billing detected: ${escape(p.billing)}</p>
         <p class="error">${escape(p.error || '')}</p><div class="row">
         ${input('binary', 'CLI executable')}${input('default_model', 'Default model (CLI alias or full ID)')}
         ${input('default_effort', 'Default effort (default = CLI default)')}${input('max_concurrent', 'Maximum concurrent (0 = unlimited)', 'number')}</div>

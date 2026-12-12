@@ -36,10 +36,15 @@ def test_claude_create_images_continue_schedule_and_settings(browser, gui_url, g
     if width < 769:
         page.locator('[data-mobile-tab="settings"]').click()
     expect(page.locator('[data-provider-settings="claude"]')).to_contain_text('signed in')
+    expect(page.locator('#claude-limits')).to_contain_text('Unknown')
+    page.locator('#default-provider').select_option('claude')
+    expect(page.locator('#default-provider-note')).to_have_text('Saved')
     no_overflow(page)
     if width < 769:
         page.locator('[data-mobile-tab="tasks"]').click()
     page.locator('#new-task-btn').click()
+    expect(page.locator('#provider-select')).to_have_value('claude')
+    page.locator('#provider-select').select_option('codex')
     page.locator('#provider-select').select_option('claude')
     expect(page.locator('#claude-options')).to_be_visible()
     expect(page.locator('[name="service_tier"]')).not_to_be_visible()
@@ -62,6 +67,11 @@ def test_claude_create_images_continue_schedule_and_settings(browser, gui_url, g
         time.sleep(.05)
     assert task and task['task_outcome'] == 'success'
     assert task['reasoning_effort'] == 'high'
+    page.goto(url)
+    expect(page.locator('#claude-limits')).to_contain_text('60% left')
+    expect(page.locator('#claude-limits')).to_contain_text('Weekly')
+    expect(page.locator('#claude-limits')).to_contain_text('Unknown')
+    no_overflow(page)
     page.goto(f"{url}/tasks/{task['id']}")
     expect(page.locator('#meta')).to_contain_text('Claude Code')
     expect(page.locator('#provider-task-subagents')).to_contain_text('completed')

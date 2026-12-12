@@ -101,3 +101,22 @@ def test_provider_switch_requires_finishing_or_cancelling_scheduled_turns(settin
         assert done['provider'] == 'claude' and done['session_id'] != before['session_id']
         assert m.db.get_scheduled(scheduled['id'])['status'] == 'cancelled'
         client.portal.call(m.stop, parent['id'])
+
+
+def test_provider_default_is_a_form_preference_and_limits_use_observed_windows(settings, git_repo):
+    with TestClient(create_app(settings, FakeRunner(), FakeAppServer('fake'))) as c:
+        assert c.put('/api/providers/settings', json={'default_provider': 'other'}).status_code == 422
+        assert c.put('/api/providers/settings', json={'default_provider': 'claude'}).status_code == 200
+        missing = c.get('/api/providers/limits').json()['claude']
+        assert not missing['available'] and all(w['remaining_percent'] is None for w in missing['windows'])
+    with TestClient(create_app(settings, FakeRunner(), FakeAppServer('fake'))) as c:
+        assert c.get('/api/options').json()['default_provider'] == 'claude'
+        response = c.post('/api/tasks', json=dict(repository=str(git_repo), prompt='ok'))
+        assert wait_done(c, response.json()['id'])['provider'] == 'codex'
+        assert c.put('/api/providers/claude/settings', json={'settings': dict(
+            binary=FAKE, billing_mode='subscription', extra_usage_disabled_confirmed=True)}).status_code == 200
+        task = c.post('/api/tasks', json=dict(repository=str(git_repo), prompt='quota', provider='claude',
+            provider_options={'trusted_repository': True})).json()
+        assert wait_done(c, task['id'])['status'] == 'waiting-for-quota'
+        view = c.get('/api/providers/limits').json()['claude']
+        assert view['ordinary_usage_allowed'] is False and not view['available']

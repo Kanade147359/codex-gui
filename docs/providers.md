@@ -60,7 +60,13 @@ cloud credentials, `NODE_OPTIONS` and other provider variables are excluded.
 SSH agent variables remain available. Codex children do not inherit Claude/Anthropic
 variables either; persisted logs redact common credential fields and known secret values. No API/provider fallback is implicit.
 Quota stops pause the Claude queue until an explicit resume; an overage signal
-also stops execution and the provider queue. Remaining quota stays Unknown.
+also stops execution and the provider queue. The dashboard shows remaining percentages
+and resets from Codex account limits and Claude Code stream-json rate_limit_event
+observations. Each Claude window expires independently after five minutes or at
+its reset. Missing, expired or unverified data appears as Unknown. No model turn
+is requested to check usage. The display never converts tokens or cost to quota.
+The saved default provider preselects the New Task form. It cannot switch an
+existing session or change the provider of a queued task.
 CLI-reported cost is a reported API-equivalent figure, not a measured charge.
 
 ## Permissions and repository configuration

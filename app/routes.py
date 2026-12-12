@@ -320,6 +320,7 @@ async def options(request: Request):
             "backend": m.settings.backend, "subscription_only": m.settings.subscription_only,
             "default_auto_retry": m.settings.default_auto_retry, "default_max_retries": m.settings.default_max_retries,
             "context_warn_percent": m.settings.context_warn_percent, "context_efficiency": context_options(),
+            "default_provider": m.db.get_settings("providers.").get("providers.default", "codex"),
             "completion_approval": m.completion_approval_settings(),
             "completion_validation": request.app.state.completion_validation}
 
@@ -327,6 +328,22 @@ async def options(request: Request):
 @router.get("/api/providers")
 async def providers(request: Request):
     return {"providers": await manager(request).providers.describe()}
+
+
+class DefaultProvider(BaseModel):
+    default_provider: Literal["codex", "claude"]
+
+
+@router.put("/api/providers/settings")
+async def default_provider(request: Request, body: DefaultProvider):
+    # Only preselect the dashboard form. Existing sessions and API defaults stay unchanged.
+    manager(request).db.set_setting("providers.default", body.default_provider)
+    return body
+
+
+@router.get("/api/providers/limits")
+async def provider_limits(request: Request):
+    return await manager(request).provider_limits()
 
 
 class ProviderSettingsRequest(BaseModel):

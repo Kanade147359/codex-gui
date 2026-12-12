@@ -24,12 +24,20 @@
   <h2>Codex Usage <span class="muted" id="usage-plan"></span></h2>
   <div id="limits" class="muted">loading…</div>
   <p class="muted small" id="limits-note"></p>
+  <h2>Claude Code Usage</h2>
+  <div id="claude-limits" class="muted">Unknown</div>
+  <p class="muted small" id="claude-limits-note"></p>
   <p class="running-line">Running: <b id="running-count">0</b>
     <button id="resume-all-btn" hidden title="Continue every interrupted task in its existing Codex thread">Resume interrupted</button></p>
 </section>
 
 <section class="usage-box" data-mobile-panel="settings">
-  <h2>Execution providers</h2><div id="provider-settings"></div><p id="provider-settings-message" role="status"></p>
+  <h2>Execution providers</h2>
+  <label>Default provider for new tasks
+    <select id="default-provider"><option value="codex">Codex</option><option value="claude">Claude Code</option></select>
+  </label>
+  <span id="default-provider-note" role="status"></span>
+  <div id="provider-settings"></div><p id="provider-settings-message" role="status"></p>
 </section>
 
 <section class="usage-box" data-mobile-panel="settings">

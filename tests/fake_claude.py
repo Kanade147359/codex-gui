@@ -61,6 +61,9 @@ if command == 'orphan':
     import subprocess
     child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
     (fixture_dir / 'child.pid').write_text(str(child.pid))
+if command == 'subagents':
+    emit(dict(type='rate_limit_event', rate_limit_info=dict(
+        status='allowed', rateLimitType='five_hour', utilization=.4, resetsAt=time.time()+3600)))
 if command == 'quota' or (command == 'quota-once' and saved[session] == 1):
     emit(dict(type='rate_limit_event', rate_limit_info=dict(status='rejected', isUsingOverage=False)))
     sys.exit(0)

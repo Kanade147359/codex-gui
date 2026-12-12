@@ -28,6 +28,7 @@ from typing import Optional, Union
 from . import completion
 from . import git_manager as git
 from .appserver import AppServerClient, AppServerError
+from .provider_usage import ClaudeUsage, display_limits
 from .providers import ProviderRegistry, ProviderError, InvalidEnvelope, decode_event, session_id, redact
 from .codex_execution import CodexExecution
 from .codex_login import CodexLogin
@@ -154,6 +155,7 @@ class TaskManager(CodexExecution):
         self.runner.temporary_dir = settings.home / "tmp" / "probes"
         self.runner.instructions = load_instructions(settings.instructions_path)
         self.providers = ProviderRegistry(db, settings, self.runner)
+        self.claude_usage = ClaudeUsage(db)
         self.providers.get("claude").instructions = self.runner.instructions
         self._app_server = app_server
         self._jobs: dict[str, asyncio.Task] = {}
@@ -297,6 +299,16 @@ class TaskManager(CodexExecution):
         if not self._limits:
             return {"available": False, "error": "Codex did not report rate limits"}
         return {"available": True, **self._limits}
+
+    async def provider_limits(self):
+        legacy = await self.rate_limits()
+        codex = display_limits("codex", self._limits, ttl=self.settings.rate_limit_cache_seconds,
+                               error=legacy.get("error", ""), state="ready" if self._limits else "unknown")
+        info = next(p for p in await self.providers.describe() if p["id"] == "claude")
+        ready = info["available"] and info["authenticated"] and info["billing"] == "subscription"
+        claude = self.claude_usage.view(dict(version=info["version"], state="ready" if ready else "unknown",
+            error=info.get("error") or ("" if ready else "Subscription status unavailable")))
+        return {"codex": codex, "claude": claude}
 
     # ---------- creation ----------
 
@@ -1378,6 +1390,8 @@ class TaskManager(CodexExecution):
             if provider_failure is not None:
                 return
             try:
+                if task["provider"] == "claude" and event.get("type") == "rate_limit_event":
+                    self.claude_usage.update(event)
                 for item in engine.events(event):
                     data = item.data
                     if item.kind == "session":

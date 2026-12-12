@@ -294,34 +294,33 @@ function initDashboard() {
     refreshAccount();
   });
 
-  // ----- Codex usage (display only) -----
-
+  // Display provider-reported windows only. Unknown values have no inferred quota.
   async function refreshLimits() {
     try {
-      const l = await api("GET", "/api/limits");
-      renderLimits(l);
+      const {codex, claude} = await api("GET", "/api/providers/limits");
+      $("#usage-plan").textContent = codex.plan_type ? `(${codex.plan_type})` : "";
+      renderLimits($("#limits"), $("#limits-note"), codex);
+      renderLimits($("#claude-limits"), $("#claude-limits-note"), claude);
     } catch (e) {
-      $("#limits").textContent = "cannot read usage: " + e.message;
+      for (const id of ["limits", "claude-limits"]) {
+        $("#"+id).textContent = "Unknown";
+        $("#"+id+"-note").textContent = e.message;
+      }
     }
   }
-  function renderLimits(l) {
-    const box = $("#limits");
-    if (!l.available) {
-      box.innerHTML = `<span class="muted">not available${l.error ? " (" + esc(l.error) + ")" : ""}</span>`;
-      $("#limits-note").textContent = "";
-      return;
-    }
-    $("#usage-plan").textContent = l.plan_type ? `(${l.plan_type})` : "";
+  function renderLimits(box, note, data) {
     box.className = "";
-    box.innerHTML = l.windows.map((w) => `
-      <div class="limit-row"><span class="limit-label">${esc(w.label)}</span>${bar(w.used_percent)}
-        <span class="limit-pct">${Math.round(w.used_percent)}%</span>
-        <span class="muted limit-reset">${w.resets_at ? "Reset: " + esc(resetText(w.resets_at)) : ""}</span></div>`).join("") ||
-      `<span class="muted">Codex reported no usage windows</span>`;
-    const notes = [];
-    if (l.ordinary_usage_allowed === false) notes.push(`<span class="error">Ordinary usage is not available${l.reached_type ? " (" + esc(l.reached_type) + ")" : ""}.</span>`);
-    if (l.available_resets != null) notes.push(`Available resets: ${l.available_resets}`);
-    $("#limits-note").innerHTML = notes.join(" &nbsp; ");
+    box.innerHTML = data.windows.map(w => {
+      const left = w.remaining_percent;
+      const pct = left == null ? "Unknown" : (Math.floor(left * 10) / 10) + "% left";
+      const reset = w.resets_at && !w.stale && !data.error ? "Reset: " + resetText(w.resets_at) : "";
+      return `<div class="limit-row"><span class="limit-label">${esc(w.label)}</span>${bar(left, w.color)}
+        <span class="limit-pct">${pct}</span><span class="muted limit-reset">${esc(reset)}</span></div>`;
+    }).join("");
+    note.textContent = [data.error, data.ordinary_usage_allowed === false ? "Ordinary usage unavailable" : "",
+      data.reached_type, data.available_resets != null ? "Available resets: " + data.available_resets : "",
+      data.fetched_at ? "Last reported: " + dt(data.fetched_at) : "No usage reported",
+      data.stale && data.fetched_at ? "Expired" : ""].filter(Boolean).join(" · ");
   }
 
   // ----- repository bar: git state and AGENTS.md -----
@@ -640,6 +639,7 @@ function initDashboard() {
       options = await api("GET", "/api/options");
     } catch (_) {}
     codexOptions = {...options};
+    if (!f.prompt.value.trim()) f.provider.value = options.default_provider || "codex";
     await window.ProviderUI?.load();
     switchProvider();
     renderRecent();
@@ -763,6 +763,7 @@ function initDashboard() {
       options = await api("GET", "/api/options");
       $("#default-model").textContent = options.recommended_model ? modelName(options.recommended_model) : (options.default_model || "Codex default");
       $("#backend-note").textContent = options.backend === "app-server" ? "via codex app-server" : "legacy codex exec backend";
+      $("#default-provider").value = options.default_provider || "codex";
       const validation = options.completion_validation;
       if (validation) {
         $("#completion-validation-capability").textContent = validation.bwrap_available ? "✓ bwrap: Available" : "⚠ bwrap: Missing";
@@ -771,6 +772,19 @@ function initDashboard() {
       $("#completion-auto-approve").checked = options.completion_approval?.auto_approve_verified_success !== false;
     } catch (_) {}
   }
+
+  $("#default-provider").addEventListener("change", async ev => {
+    const select = ev.target;
+    select.disabled = true;
+    try {
+      const saved = await api("PUT", "/api/providers/settings", {default_provider: select.value});
+      options.default_provider = saved.default_provider;
+      $("#default-provider-note").textContent = "Saved";
+    } catch (e) {
+      select.value = options.default_provider || "codex";
+      $("#default-provider-note").textContent = e.message;
+    } finally { select.disabled = false; }
+  });
 
   $("#completion-auto-approve").addEventListener("change", async () => {
     const toggle = $("#completion-auto-approve"), enabled = toggle.checked;
