@@ -427,11 +427,17 @@ sandbox の都合で、Codex 自身は worktree の外にある `.git` に書き
 
 ## 環境変数
 
+ビルド容量は **Storage** 画面で確認できます。容量不足のタスクはキューで待機します。
+共有コンパイラキャッシュ、タスク専用TMPDIR、生成物回収の設定と制約は
+[ビルドストレージ管理](docs/build-storage.md)を参照してください。
+
 | 変数 | 既定値 | 内容 |
 | --- | --- | --- |
 | `CODEX_GUI_HOME` | `~/.local/share/codex-gui` | データ保存先 |
 | `CODEX_BIN` | `codex` | codex 実行ファイル |
 | `CODEX_GUI_MAX_CONCURRENT` | `0` (無制限) | 同時実行数。超過分は `queued` で待つ（利用枠から自動で変えることはありません） |
+| `CODEX_GUI_BUILD_CACHE` / `CODEX_GUI_BUILD_CACHE_MAX_GIB` | `1` / `20` | コンパイラキャッシュ自動設定と各キャッシュの上限GiB。既存の独自設定は尊重 |
+| `CODEX_GUI_MIN_FREE_GIB` / `CODEX_GUI_TASK_RESERVE_GIB` | `10` / `2` | タスク起動時の空き容量下限と、実行中・新規タスクあたりの予約容量GiB |
 | `CODEX_GUI_BACKEND` | `app-server` | `app-server`（thread / turn）または `exec`（従来の `codex exec`） |
 | `CODEX_GUI_SUBSCRIPTION_ONLY` | `1` | `1`: ChatGPT ログイン以外では実行せず、codex の環境から API キー変数を除く |
 | `CODEX_GUI_CONTEXT_WARN_PERCENT` | `80` | Context Guard が警告する context 使用率（%） |
