@@ -32,9 +32,10 @@
     const selected = dependencies.options.length ? [...dependencies.selectedOptions].map(option => option.value) : (draft['ap-node-dependencies'] || []);
     const note = text('option', '大タスクのメモとして保存（実行しない）'); note.value = ''; target.replaceChildren(note);
     dependencies.replaceChildren();
+    const frozen = workflow.state === 'completed' && document.body.dataset.newStarts !== 'true';
     for (const node of workflow.nodes) {
       const dependency = text('option', `${node.name} — ${node.state}`); dependency.value = node.name; dependency.selected = selected.includes(node.name); dependencies.append(dependency);
-      if (node.task_id && !['superseded', 'awaiting_replacement', 'stopped'].includes(node.state)) {
+      if (!frozen && node.task_id && !['superseded', 'awaiting_replacement', 'stopped'].includes(node.state)) {
         const unavailable = node.task?.thread_busy ? '（実行中）' : node.task && !node.task.codex_thread_id ? '（継続可能なsessionなし）' : '';
         const option = text('option', `${node.name} — ${node.state}${unavailable}`); option.value = node.name;
         option.disabled = Boolean(unavailable); target.append(option);
@@ -43,7 +44,7 @@
     if ([...target.options].some(option => option.value === wanted)) target.value = wanted;
     updateInstructionLabel();
     const stopped = workflow.state === 'stopped';
-    el('ap-instruction-send').disabled = stopped || submitting; el('ap-node-add').disabled = stopped || submitting;
+    el('ap-instruction-send').disabled = stopped || submitting; el('ap-node-add').disabled = stopped || frozen || submitting;
   }
   function renderHistory() {
     const entries = [];

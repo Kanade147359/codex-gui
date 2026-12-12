@@ -114,6 +114,7 @@ browser_only = pytest.mark.skipif(os.environ.get('CODEX_GUI_BROWSER') != '1', re
 def test_browser_repository_candidates_browse_high_and_markdown_override(gui_url, git_repo):
     playwright = pytest.importorskip('playwright.sync_api')
     url, app = gui_url
+    app.state.settings.autopilot_new_starts = True  # Explicit legacy Start coverage.
     with playwright.sync_playwright() as engine:
         browser = engine.chromium.launch()
         page = browser.new_page(viewport=dict(width=390, height=844))
@@ -229,6 +230,12 @@ def test_browser_completed_child_accepts_same_thread_instruction_and_links_to_wo
             connection.execute("UPDATE ap_workflows SET state='completed' WHERE id=?", (identity,))
             connection.execute("UPDATE ap_nodes SET state='accepted',task_id=? WHERE id=?", (task_id, identity + ':C'))
         page.goto(url + '/autopilot/workflows/' + identity)
+        page.locator('#ap-workflow-controls [data-action="reconcile"]').wait_for()
+        assert page.locator('#ap-instruction-node option[value="C"]').count() == 0
+        assert page.locator('#ap-node-add').is_disabled()
+        assert page.locator('#ap-instruction-send').is_enabled()  # notes still work
+        app.state.settings.autopilot_new_starts = True
+        page.reload()
         page.locator('#ap-instruction-node option[value="C"]').wait_for(state='attached')
         page.locator('#ap-instruction-node').select_option('C')
         page.locator('#ap-instruction-prompt').fill('追加の説明を記録してください')
