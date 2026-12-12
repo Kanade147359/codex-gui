@@ -4,7 +4,7 @@ import pytest
 
 from app import completion
 from app.main import create_app
-from conftest import FakeRunner
+from conftest import FakeRunner, mock_bwrap_lookup
 from test_ui_recovery import page_run, wait_status, pytestmark  # noqa: F401
 
 
@@ -31,7 +31,7 @@ def test_ui_shows_execution_outcome_checks_and_dependency_reason(git_repo, setti
 
 @pytest.mark.parametrize("available", [True, False])
 def test_dashboard_reports_bwrap_capability(settings, tmp_path, monkeypatch, available):
-    monkeypatch.setattr(completion.shutil, "which", lambda _: "/usr/bin/bwrap" if available else None)
+    mock_bwrap_lookup(monkeypatch, "/usr/bin/bwrap" if available else None)
     with TestClient(create_app(settings, FakeRunner())) as c:
         responses = {"/api/tasks": c.get("/api/tasks").json(), "/api/tasks/page": c.get("/api/tasks/page").json(), "/api/options": c.get("/api/options").json(),
             "/api/limits": {"available": False}, "/api/codex/account": {}, "/api/repos": {"repos": []},
@@ -43,7 +43,7 @@ def test_dashboard_reports_bwrap_capability(settings, tmp_path, monkeypatch, ava
 
 
 def test_task_detail_shows_normal_execution_and_unavailable_validation(git_repo, settings, tmp_path, monkeypatch):
-    monkeypatch.setattr(completion.shutil, "which", lambda _: None)
+    mock_bwrap_lookup(monkeypatch, None)
     with TestClient(create_app(settings, FakeRunner())) as c:
         parent = c.post("/api/tasks", json={"repository": str(git_repo), "prompt": "ok",
             "completion_contract": {"required_paths": ["README.md"], "validation_commands": [["/usr/bin/true"]]}}).json()

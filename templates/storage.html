@@ -3,8 +3,23 @@
 {% block page %}storage{% endblock %}
 {% block content %}
 <section>
-  <h1>Build artifact GC</h1>
+  <h1>Storage</h1>
+  <h2>空き容量とタスク起動</h2>
+  <p id="storage-admission" role="status" aria-live="polite">空き容量を確認しています。</p>
+  <p class="muted">空き容量が不足したタスクはキューで待機し、回復後に同じ作業を再開します。予約容量は起動判断の目安で、ディスクの使用量を強制制限するものではありません。</p>
+  <div style="overflow-x:auto">
+    <table><thead><tr><th>保存先</th><th>空き容量</th><th>起動に必要な空き</th><th>状態</th></tr></thead><tbody id="storage-volumes"></tbody></table>
+  </div>
+  <p id="storage-system-tmp" class="muted"></p>
+  <h2>共有コンパイラキャッシュ</h2>
+  <p id="storage-cache-summary"></p>
+  <div id="storage-cache-tools"></div>
+  <p class="muted">ビルド出力はworktreeごとに分離します。共有キャッシュとは別に、下のGC設定で不要な生成物と管理された一時ファイルを回収できます。</p>
+</section>
+<section>
+  <h2>Build artifact GC</h2>
   <p>終了したタスクの再生成可能なビルドキャッシュを毎日調査します。初期設定は5日保持・Dry Runです。</p>
+  <p id="gc-helper-status" class="muted" role="status"></p>
   <p class="muted">利用日時が不明、Needs Review、稼働中、共有、symlink、Git管理対象、明示的な成果物は除外します。
     残したいキャッシュには <code>.codex-gui-keep</code> を配置できます。</p>
   <form id="gc-settings" class="inline-actions">
@@ -18,14 +33,40 @@
     <button id="gc-refresh">更新</button>
   </div>
   <p id="gc-message" role="status" aria-live="polite"></p>
+  <p class="muted">「更新」は保存済み結果の再読み込みです。再スキャンするには「Dry Run」を押してください。</p>
 </section>
 <section>
   <h2>候補と除外理由</h2>
   <p id="gc-summary">Dry Runを実行すると候補を表示します。</p>
   <p id="gc-reasons" class="muted"></p>
-  <div style="overflow-x:auto">
-    <table><thead><tr><th>パス / 所有タスク</th><th>容量</th><th>最終利用日時</th><th>判定</th></tr></thead><tbody id="gc-items"></tbody></table>
-  </div>
+  <details id="gc-item-details">
+    <summary>ディレクトリ明細を表示（必要時のみ取得）</summary>
+    <p class="muted">初期状態では読み込みません。必要な場合のみ30〜100件単位で表示します。</p>
+    <div class="inline-actions">
+      <label>対象
+        <select id="gc-items-filter">
+          <option value="candidate">削除候補のみ</option>
+          <option value="all">全件</option>
+          <option value="excluded">除外された項目</option>
+        </select>
+      </label>
+      <label>表示件数
+        <select id="gc-items-page-size">
+          <option value="30">30件</option>
+          <option value="50">50件</option>
+          <option value="100">100件</option>
+        </select>
+      </label>
+    </div>
+    <p id="gc-items-status" class="muted" role="status"></p>
+    <div style="overflow-x:auto">
+      <table><thead><tr><th>パス / 所有タスク</th><th>容量</th><th>最終利用日時</th><th>判定</th></tr></thead><tbody id="gc-items"></tbody></table>
+    </div>
+    <div class="inline-actions">
+      <button id="gc-items-prev" type="button" disabled>前へ</button>
+      <button id="gc-items-next" type="button" disabled>次へ</button>
+    </div>
+  </details>
 </section>
 <section>
   <h2>実行履歴</h2>
