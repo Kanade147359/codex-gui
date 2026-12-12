@@ -92,6 +92,8 @@ def check_removal_path(path, root):
         info = directory.lstat()
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ValueError("shared_removal_path")
+        if info.st_mode & 0o700 != 0o700:
+            raise ValueError("nonwritable_removal_path")
         if directory == root:
             return
     raise ValueError("invalid_removal_path")
@@ -687,6 +689,8 @@ class Scanner:
                         reasons.append("unknown_file_owner")
                     if info.st_mode & 0o022 and not stat.S_ISLNK(info.st_mode):
                         reasons.append("shared_removal_path")
+                    if stat.S_ISDIR(info.st_mode) and info.st_mode & 0o700 != 0o700:
+                        reasons.append("nonwritable_removal_path")
                     if plan is not None:
                         plan.record(child, info)
                     if info.st_dev != device or (stat.S_ISDIR(info.st_mode) and child.is_mount()):
@@ -863,6 +867,8 @@ class RemovalPlan:
             expected = self.remaining_links.get(expected[:2], expected)
         if info.st_uid != os.getuid() or info.st_mode & 0o022 or expected != self.signature(info):
             raise ValueError("artifact_changed")
+        if stat.S_ISDIR(info.st_mode) and info.st_mode & 0o700 != 0o700:
+            raise ValueError("nonwritable_removal_path")
 
 
 _DIR_FLAGS = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY

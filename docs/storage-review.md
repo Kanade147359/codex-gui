@@ -299,6 +299,21 @@ python -m pytest -q tests/test_storage.py tests/test_scheduled_instructions.py t
   -k 'legacy_scheduled_retry or shutdown_before_scheduled or shutdown_drains_slow or send_is_refused_while'
 ```
 
+## Independent review of 7c36ba7
+
+Ten failures and four controls in `0cec039` cover a P1 and two P2
+findings. The database upgrade reconciles old queued and retry-wait
+instructions with failed reservations in one transaction. Reopening the
+database twice still results in one dispatch after prerequisite success.
+Both collectors retain non-writable directories and scratch with an
+unwritable ownership record. Restoring permissions allows collection.
+Capacity checks cover the ownership and compiler shim filesystems.
+
+```sh
+python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py tests/test_scheduled_instructions.py \
+  -k 'nonwritable or owners_volume or nested_cache_filesystem or upgrade_restores_previously'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

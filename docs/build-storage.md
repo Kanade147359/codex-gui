@@ -58,8 +58,9 @@ cache correctness or silently rewrite debug information to increase hits.
 ## Capacity policy
 
 Before creating an immediate worktree or claiming a queued task, the GUI checks
-the data, worktree, managed temporary and compiler-cache filesystems. With
-cache management enabled, probes include both tool subdirectories so a separate
+the data, worktree, managed temporary and compiler-cache filesystems.
+Both `tmp/tasks` and `tmp/owners` need space even with caching disabled. With
+cache management enabled, probes include both tool subdirectories and `ccache-bin` so a separate
 mount cannot be hidden by a healthy parent. Unreadable
 capacity information and inode exhaustion prevent dispatch. The admission
 budget on each filesystem is:
@@ -86,6 +87,9 @@ A terminal prerequisite failure blocks an unstarted instruction and releases
 the reservation. Manual retry after a pre-launch failure reclaims the same
 instruction on the original thread. Interrupted Git registrations that still
 carry a lock, lack an index or have missing tracked files require manual review.
+Upgrades reconcile unsubmitted legacy retries with the most recent claimed
+instruction. A queued retry with a released reservation must match the
+thread, prompt and last scheduled message before the reservation can reopen.
 The GUI and Storage page remain available while tasks wait. A separate 32 MiB
 startup check provides a useful diagnostic before SQLite initializes WAL/SHM.
 
@@ -112,7 +116,10 @@ process state, ownership mismatch, symlinks, external hardlinks, mounts, special
 files, source checkouts/manifests, databases, explicit artifacts and keep markers
 prevent collection. Ownership and process state are checked again before a
 whole-directory claim. Links and Cargo output paths in managed worktrees and
-scratch protect either kind of output. An unreadable or unexpectedly missing
+scratch protect either kind of output. Directory owners must have read, write
+and search permission throughout the removal tree. GC also checks that it
+can retire the scratch record before considering the directory eligible.
+An unreadable or unexpectedly missing
 source tree prevents collection. Invalid start, finish or last-turn timestamps block deletion.
 If the owner worktree was explicitly removed, `removed_owner_manual_review`
 retains its scratch. Open the excluded items in Storage, match the task ID,

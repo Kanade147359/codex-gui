@@ -669,11 +669,8 @@ class TaskManager:
         # stopping the wait may already have released the reservation.
         if (turn and turn.trigger in RETRY_TRIGGERS and not turn.started and turn.prompt != RECOVERY_PROMPT
                 and "scheduled_launch" not in json.loads(raw)):
-            row = self.db.legacy_scheduled_retry(task["id"])
-            if (row and row["prompt"] == turn.prompt and turn.resume_thread == task["codex_thread_id"]
-                    and (row["status"] == "running" or (
-                        row["status"] == "failed" and task["status"] in ("failed", "stopped")
-                        and row["message_kind"] == "scheduled_instruction" and row["message_prompt"] == turn.prompt))):
+            row = self.db.legacy_scheduled_retry(task, turn.prompt, turn.resume_thread)
+            if row:
                 turn.scheduled_launch = True
                 turn.scheduled_id = row["id"]
         return turn

@@ -350,6 +350,7 @@ def _si_deps_failed(a: str) -> str:
 
 
 _SCHEDULE_READY = ("EXISTS (SELECT 1 FROM scheduled_instructions s WHERE s.task_id = tasks.id "
+                   "AND s.id = COALESCE(json_extract(tasks.pending_turn, '$.scheduled_id'), s.id) "
                    f"AND s.status = 'running' AND {_si_deps_done('s')})")
 
 
@@ -451,6 +452,36 @@ class Database:
         # small set reserving space, even when the unclaimed queue is large.
         with self._lock, self._conn:
             self._conn.execute(f"CREATE INDEX IF NOT EXISTS idx_storage_active ON tasks(id) WHERE {_STORAGE_ACTIVE}")
+        self._migrate_scheduled_retries()
+
+    def _migrate_scheduled_retries(self):
+        """An older GUI could queue a manual retry while leaving its instruction failed."""
+        from .recovery import RECOVERY_PROMPT
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            rows = self._conn.execute("""SELECT id, status, codex_thread_id, pending_turn FROM tasks
+                WHERE status IN ('queued','starting','running','retry_wait','failed','stopped')
+                AND pending_turn IS NOT NULL AND EXISTS (SELECT 1 FROM scheduled_instructions s
+                    WHERE s.task_id=tasks.id AND s.started_at IS NOT NULL)""").fetchall()
+            for task in rows:
+                try:
+                    pending = json.loads(task["pending_turn"])
+                except (TypeError, ValueError):
+                    continue
+                if (not isinstance(pending, dict) or "scheduled_launch" in pending or pending.get("started")
+                        or pending.get("trigger") not in ("auto_retry", "restart_recovery", "manual_retry")
+                        or pending.get("prompt") == RECOVERY_PROMPT):
+                    continue
+                row = self.legacy_scheduled_retry(task, pending.get("prompt"), pending.get("resume_thread"))
+                if not row:
+                    continue
+                if row["status"] == "failed" and task["status"] not in ("failed", "stopped"):
+                    self._conn.execute("""UPDATE scheduled_instructions SET status='running',
+                        finished_at=NULL, blocked_reason='' WHERE id=? AND status='failed'
+                        AND NOT EXISTS (SELECT 1 FROM scheduled_instructions WHERE task_id=? AND status='running')""",
+                        (row["id"], task["id"]))
+                pending.update(scheduled_launch=True, scheduled_id=row["id"])
+                self._conn.execute("UPDATE tasks SET pending_turn=? WHERE id=?", (json.dumps(pending), task["id"]))
 
     def close(self) -> None:
         self._conn.close()
@@ -1113,16 +1144,22 @@ class Database:
         self._notify(row["task_id"], SCHEDULED_IDLE_TASK_STATUS, "queued")
         return True
 
-    def legacy_scheduled_retry(self, task_id):
+    def legacy_scheduled_retry(self, task, prompt, thread):
         """Match only the most recent claimed instruction and latest user message."""
+        if not thread or thread != task["codex_thread_id"]:
+            return None
         with self._lock:
             row = self._conn.execute("""SELECT s.id, s.status, s.prompt,
                     m.kind AS message_kind, m.prompt AS message_prompt
                 FROM scheduled_instructions s LEFT JOIN task_messages m
                     ON m.id = (SELECT max(id) FROM task_messages WHERE task_id = s.task_id)
                 WHERE s.task_id = ? AND s.started_at IS NOT NULL
-                ORDER BY s.started_at DESC, s.id DESC LIMIT 1""", (task_id,)).fetchone()
-        return dict(row) if row else None
+                ORDER BY s.started_at DESC, s.id DESC LIMIT 1""", (task["id"],)).fetchone()
+        if row and row["prompt"] == prompt and (row["status"] == "running" or (
+                row["status"] == "failed" and row["message_kind"] == "scheduled_instruction"
+                and row["message_prompt"] == prompt)):
+            return dict(row)
+        return None
 
     def retry_scheduled(self, task, sid, prompt, fields):
         """A manual retry before turn start reuses the exact instruction and thread."""

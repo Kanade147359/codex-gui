@@ -68,10 +68,12 @@ class StorageGuard:
         required = minimum + reserve * (max(0, active_count) + 1)
         paths = [("Data", self.settings.home),
                  ("Worktree", Path(worktree) if worktree else self.settings.worktrees_dir),
-                 ("Task temporary files", self.settings.home / "tmp" / "tasks")]
+                 ("Task temporary files", self.settings.home / "tmp" / "tasks"),
+                 ("Temporary directory ownership", self.settings.home / "tmp" / "owners")]
         if self.settings.build_cache_enabled:
             cache = self.settings.home / "build-cache"
-            paths.extend((("Compiler cache", cache), ("sccache", cache / "sccache"), ("ccache", cache / "ccache")))
+            paths.extend((("Compiler cache", cache), ("sccache", cache / "sccache"),
+                          ("ccache", cache / "ccache"), ("ccache shims", cache / "ccache-bin")))
         rows, reasons = [], []
         for label, path in paths:
             row = disk_state(path)
@@ -137,7 +139,7 @@ class TemporaryCollector:
             try:
                 info = os.fstat(fd)
                 if (not stat.S_ISREG(info.st_mode) or info.st_size > 16384 or info.st_uid != os.getuid()
-                        or info.st_nlink != 1 or info.st_mode & 0o022):
+                        or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_mode & 0o600 != 0o600):
                     raise ValueError("invalid_temp_owner")
                 owner = json.loads(os.read(fd, 16385))
             finally:
@@ -196,6 +198,8 @@ class TemporaryCollector:
                             reasons.append("unknown_file_owner")
                         if info.st_mode & 0o022 and not stat.S_ISLNK(info.st_mode):
                             reasons.append("shared_removal_path")
+                        if stat.S_ISDIR(info.st_mode) and info.st_mode & 0o700 != 0o700:
+                            reasons.append("nonwritable_removal_path")
                         if entry.name == ".codex-gui-keep":
                             reasons.append("keep_marker")
                         if entry.name in {".git", ".hg", ".svn", "Cargo.toml", "pyproject.toml", "package.json", "CMakeLists.txt", "Kbuild", "Makefile"}:
