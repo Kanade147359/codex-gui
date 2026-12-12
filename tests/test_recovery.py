@@ -211,6 +211,9 @@ def test_user_stop_is_never_retried(git_repo, make_manager, fake_codex_state):
         m.scheduler.start(0.05)
         t = await create(m, git_repo, "sleep")
         await reaches(m, t["id"], {"running"})
+        # The process is running before the fake CLI records its first invocation.
+        await wait_for(lambda: m.get(t["id"])["codex_thread_id"])
+        assert len(invocations(fake_codex_state)) == 1
         await m.stop(t["id"])
         done = await reaches(m, t["id"], {"stopped"})
         await asyncio.sleep(0.6)

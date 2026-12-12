@@ -1,6 +1,7 @@
 """HTTP routes: two HTML pages plus a small JSON API (polled by static/app.js)."""
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Literal, Optional, Union
 
@@ -19,6 +20,7 @@ from .cli_updates import UpdateSettings, UpdatesStopped
 from .dependency_graph import graph_view
 from .fs_browser import BrowseError, list_dir
 from .task_manager import TaskError, TaskManager
+from .gc_processes import _trusted_helper
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent / "templates"))
 _STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -812,13 +814,86 @@ async def artifact_gc_state(request: Request):
             "running": m._gc_job is not None and not m._gc_job.done()}
 
 
+def _gc_report_summary(report: dict) -> dict:
+    """Only bounded metadata; full reports remain persisted for audit."""
+    fields = ("scanned_at", "retention_days", "status", "dry_run",
+              "candidate_count", "candidate_bytes", "total_bytes",
+              "released_bytes", "size_complete", "released_bytes_incomplete", "last_observation")
+    return {
+        **{key: report[key] for key in fields if key in report},
+        "item_count": len(report.get("items") or []),
+        "excluded_reasons": report.get("excluded_reasons") or {},
+        "discovery_error_count": len(report.get("discovery_errors") or []),
+    }
+
+
+def _gc_saved_report(m: TaskManager, run_id: int) -> dict:
+    row = m.db.gc_report(run_id)
+    if row is None:
+        raise HTTPException(404, detail="GC run not found")
+    report = json.loads(row["report_json"])
+    if not isinstance(report, dict) or (report.get("status") is None and not report.get("items")):
+        raise HTTPException(409, detail="GC report is not finished")
+    return report
+
+
+@router.get("/api/artifact-gc/summary")
+async def artifact_gc_summary(request: Request):
+    """Small default response: historical metadata and latest report summary."""
+    m = manager(request)
+    def collect():
+        history = m.db.gc_history_metadata()
+        latest = m.db.gc_latest_report()
+        result = None
+        if latest:
+            report = json.loads(latest["report_json"])
+            result = {"id": latest["id"], "report": _gc_report_summary(report)}
+        return history, result
+    history, latest = await run_in_threadpool(collect)
+    return {"settings": m.artifact_gc.settings(), "history": history,
+            "latest": latest,
+            "running": m._gc_job is not None and not m._gc_job.done(),
+            "helper_enabled": os.environ.get("CODEX_GUI_GC_PROCESS_HELPER") == "1",
+            "helper_installed": _trusted_helper()}
+
+
+@router.get("/api/artifact-gc/runs/{run_id}/summary")
+async def artifact_gc_saved_summary(request: Request, run_id: int):
+    report = await run_in_threadpool(_gc_saved_report, manager(request), run_id)
+    return {"id": run_id, "report": _gc_report_summary(report)}
+
+
+@router.get("/api/artifact-gc/runs/{run_id}/items")
+async def artifact_gc_saved_items(
+    request: Request,
+    run_id: int,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=30, ge=1, le=100),
+    kind: Literal["all", "candidate", "excluded"] = "all",
+):
+    """Return no more than 100 rows when a user explicitly opens details."""
+    report = await run_in_threadpool(_gc_saved_report, manager(request), run_id)
+    items = report.get("items") or []
+    if kind == "candidate":
+        items = [item for item in items if item.get("candidate")]
+    elif kind == "excluded":
+        items = [item for item in items if not item.get("candidate")]
+    return {"id": run_id, "kind": kind, "offset": offset, "limit": limit,
+            "total": len(items), "items": items[offset:offset + limit]}
+
+
+@router.get("/api/storage")
+async def storage_state(request: Request):
+    return await run_in_threadpool(manager(request).storage_status)
+
+
 @router.put("/api/artifact-gc/settings")
 async def artifact_gc_settings(request: Request, body: ArtifactGCSettings):
     return manager(request).artifact_gc.configure(body.retention_days, body.auto_delete)
 
 
 @router.post("/api/artifact-gc/run")
-async def artifact_gc_run(request: Request, body: ArtifactGCRun):
+async def artifact_gc_run(request: Request, body: ArtifactGCRun, compact: bool = False):
     m = manager(request)
     if not body.dry_run and not m.artifact_gc.settings()["auto_delete"]:
         raise HTTPException(409, detail="Enable automatic deletion in Storage settings first")
@@ -830,4 +905,6 @@ async def artifact_gc_run(request: Request, body: ArtifactGCRun):
         raise HTTPException(409, detail=str(error)) from error
     if report.get("status") == "busy":
         raise HTTPException(409, detail="GC is already running in another process")
+    if compact:
+        return {"run_id": report.get("run_id"), "report": _gc_report_summary(report)}
     return report

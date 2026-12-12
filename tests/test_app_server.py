@@ -122,7 +122,8 @@ def test_web_search_modes(git_repo, make_manager, fake_codex_state):
 
 
 def test_network_access_is_on_by_default_and_can_be_turned_off(git_repo, make_manager, fake_codex_state):
-    m = make_manager(backend="app-server")
+    # Optional host compiler installations must not change this policy test.
+    m = make_manager(backend="app-server", build_cache_enabled=False)
 
     async def scenario():
         on = await create(m, git_repo)
@@ -132,10 +133,18 @@ def test_network_access_is_on_by_default_and_can_be_turned_off(git_repo, make_ma
         for t in (on, off, ro):
             await finished(m, t["id"])
         await m.shutdown()
+        return on, off, ro
 
-    go(scenario())
-    sandbox_cfgs = [c["params"]["config"].get("sandbox_workspace_write") for c in calls(fake_codex_state, "thread/start")]
-    assert sorted(sandbox_cfgs, key=lambda c: c is not None) == [None, None, {"network_access": True}]
+    on, off, ro = go(scenario())
+    params = {c["params"]["cwd"]: c["params"] for c in calls(fake_codex_state, "thread/start")}
+    sandbox_cfgs = {cwd: p["config"].get("sandbox_workspace_write") for cwd, p in params.items()}
+    assert sandbox_cfgs == {
+        on["worktree"]: {"writable_roots": [str(m.settings.home / "tmp" / "tasks" / on["id"])], "network_access": True},
+        off["worktree"]: {"writable_roots": [str(m.settings.home / "tmp" / "tasks" / off["id"])]},
+        ro["worktree"]: None,
+    }
+    assert params[ro["worktree"]]["sandbox"] == "read-only"
+    assert "shell_environment_policy" not in params[ro["worktree"]]["config"]
     assert all("danger" not in json.dumps(c["params"]) for c in calls(fake_codex_state, "thread/start"))
 
 
@@ -161,7 +170,7 @@ def test_defaults_are_standard_auto_approve_sandboxed_cached_web_search(git_repo
 
 
 def test_model_effort_tier_and_the_rest_are_passed_and_kept_for_every_turn(git_repo, make_manager, fake_codex_state):
-    m = make_manager(backend="app-server")
+    m = make_manager(backend="app-server", build_cache_enabled=False)
 
     async def scenario():
         t = await create(m, git_repo, model="gpt-6.1-sol", reasoning_effort="medium", service_tier="priority",
@@ -171,8 +180,10 @@ def test_model_effort_tier_and_the_rest_are_passed_and_kept_for_every_turn(git_r
         await m.send_instruction(t["id"], "next")
         await finished(m, t["id"])
         await m.shutdown()
+        return t
 
-    go(scenario())
+    task = go(scenario())
+    temporary = str(m.settings.home / "tmp" / "tasks" / task["id"])
     start = calls(fake_codex_state, "thread/start")[0]["params"]
     resume = calls(fake_codex_state, "thread/resume")[0]["params"]
     for p in (start, resume):  # a resumed thread gets the identical settings: nothing drifts inside a task
@@ -180,7 +191,10 @@ def test_model_effort_tier_and_the_rest_are_passed_and_kept_for_every_turn(git_r
         assert p["approvalPolicy"] == "never" and p["sandbox"] == "workspace-write"  # off: nothing may ask a human
         assert p["config"]["model_verbosity"] == "high" and p["config"]["web_search"] == "live"
         assert p["config"]["model_reasoning_effort"] == "medium"
-        assert p["config"]["sandbox_workspace_write"] == {"writable_roots": ["/data/shared"], "network_access": True}
+        assert p["config"]["sandbox_workspace_write"] == {
+            "writable_roots": ["/data/shared", temporary], "network_access": True}
+        assert p["config"]["shell_environment_policy"] == {
+            "set": {"TMPDIR": temporary, "TMP": temporary, "TEMP": temporary}}
         # the user's flag is kept; nested agents are OFF for a new task (Context Efficiency), see tests/test_ctx_manager.py
         assert p["config"]["features"]["foo"] is True and p["config"]["features"]["multi_agent"] is False
     assert [r["params"]["effort"] for r in calls(fake_codex_state, "turn/start")] == ["medium", "medium"]

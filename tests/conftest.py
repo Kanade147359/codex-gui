@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -21,6 +22,16 @@ from app.task_manager import TaskManager  # noqa: E402
 
 FAKE = str(Path(__file__).parent / "fake_codex.py")
 FAKE_APP_SERVER = str(Path(__file__).parent / "fake_app_server.py")
+
+
+def mock_bwrap_lookup(monkeypatch, result):
+    """Override only the validation sandbox lookup, preserving compiler/tool discovery."""
+    original = shutil.which
+    def which(command, *args, **kwargs):
+        if command == "bwrap":
+            return result(command) if callable(result) else result
+        return original(command, *args, **kwargs)
+    monkeypatch.setattr(shutil, "which", which)
 
 
 class FakeRunner(CodexRunner):
@@ -67,7 +78,10 @@ def git_repo(tmp_path):
 @pytest.fixture
 def settings(tmp_path):
     # The exec backend is what the older tests were written for; app-server tests ask for it via make_manager.
-    s = Settings(home=tmp_path / "home", stop_grace_seconds=1.0, git_refresh_seconds=0.2, backend="exec")
+    # Existing scheduler tests must not depend on the host filesystem's capacity.
+    # Storage admission tests enable explicit budgets and supply measured disk states.
+    s = Settings(home=tmp_path / "home", stop_grace_seconds=1.0, git_refresh_seconds=0.2, backend="exec",
+                 storage_min_free_gib=0, storage_task_reserve_gib=0)
     s.ensure_dirs()
     return s
 

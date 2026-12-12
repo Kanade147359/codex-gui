@@ -60,12 +60,18 @@ def idle(page):
 
 def run_new(page, playwright):
     page.locator('[name="prompt"]').fill('Use a shell tool to read the attached local input file and copy its exact bytes to verification.json in the current worktree. Do not copy other files. Return the required SUCCESS JSON after checking the file.')
-    page.locator('#run-btn').click()
+    # The dialog closes before the asynchronous list refresh completes.
+    # Wait for the exact consumer instead of reopening the old source row.
+    with page.expect_response(lambda r: r.request.method == "POST" and urlsplit(r.url).path == "/api/tasks") as created:
+        page.locator('#run-btn').click()
+    assert created.value.ok
+    task_id = created.value.json()["id"]
     playwright.expect(page.locator('#new-task-dialog')).not_to_be_visible()
-    page.wait_for_function('document.querySelector("#tasks-body a[href^=\\"/tasks/\\"]")')
-    page.locator('#tasks-body a[href^="/tasks/"]:visible, #task-cards .task-card-link:visible').first.click()
+    page.locator(f'#tasks-body a[href="/tasks/{task_id}"]:visible, '
+                 f'#task-cards .task-card-link[href^="/tasks/{task_id}"]:visible').click()
     idle(page)
-    return page.url.split('/tasks/')[1].split('#')[0]
+    assert urlsplit(page.url).path == f"/tasks/{task_id}"
+    return task_id
 
 
 @pytest.mark.parametrize('viewport', [{'width':1280,'height':900}, {'width':390,'height':844}], ids=['desktop','mobile'])

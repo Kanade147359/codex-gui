@@ -132,6 +132,15 @@ def test_composers_paste_drop_select_remove_enlarge_history_and_failure(gui_url,
         tid = page.url.split("/")[-1]
         history = app.state.manager.db.list_messages(tid)
         assert [len(m["attachment_ids"]) for m in history] == [2, 3]
+        # Message history is saved before asynchronous build preparation and
+        # spawn. Wait for evidence of the second turn, including its inputs.
+        page.wait_for_function("""async id => {
+            const usage = await (await fetch('/api/tasks/' + id + '/usage')).json()
+            const task = await (await fetch('/api/tasks/' + id)).json()
+            return usage.turns.length === 2 && task.status === "completed"
+        }""", arg=tid)
+        assert len(app.state.manager.runner.sent) == 2
+        assert len(app.state.manager.runner.sent[1][2]) == 3
         assert app.state.manager.runner.sent[1][1] == app.state.manager.db.get_task(tid)["codex_thread_id"]
         assert errors == []
         page.locator("#image-message-history").evaluate("el => el.closest('details').open = true")

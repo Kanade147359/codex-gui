@@ -107,9 +107,12 @@ def test_parallel_execution(git_repo, tmp_path, make_manager):
         a = await create(m, git_repo, f"meet A B {flags}", name="a")
         b = await create(m, git_repo, f"meet B A {flags}", name="b")
         c = await create(m, git_repo, "sleep", name="c")  # a third, long-lived one at the same time
-        await wait_for(lambda: all(m.get(i)["status"] == "running" for i in (a["id"], b["id"], c["id"])) or
-                       (m.get(a["id"])["status"] != "running" and m.get(a["id"])["status"]))
-        assert len({m.get(i)["pid"] for i in (a["id"], b["id"], c["id"])}) == 3
+        # Build preparation may still be in progress. The two rendezvous
+        # processes can also finish between polls. Require three actual PIDs.
+        ids = (a["id"], b["id"], c["id"])
+        await wait_for(lambda: all(m.get(i)["pid"] is not None for i in ids))
+        assert len({m.get(i)["pid"] for i in ids}) == 3
+        assert all(m.get(i)["pid"] > 0 for i in ids)
         assert (await finished(m, a["id"]))["status"] == "completed"
         assert (await finished(m, b["id"]))["status"] == "completed"
         assert m.get(c["id"])["status"] == "running"
