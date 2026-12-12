@@ -24,7 +24,7 @@ class TaskLog:
         self._f = open(self.path, "a+b")
         self._first_write = True
 
-    def _write(self, entry: dict) -> None:
+    def _write(self, entry: dict, *, original: str | None = None) -> None:
         # After an interrupted write, preserve the fragment as its own raw row.
         prefix = b""
         if self._first_write:
@@ -36,15 +36,22 @@ class TaskLog:
             line = json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n"
             data = line.encode()
         except (ValueError, RecursionError):
+            # A parsed summary can omit IDs and the offending fields. Keep the
+            # source text, or an escaped notification when there is no source line.
+            if original is None:
+                try:
+                    original = json.dumps(entry, ensure_ascii=True)
+                except (ValueError, RecursionError):
+                    original = entry["message"]
             data = (json.dumps(dict(ts=entry["ts"], stream=entry["stream"], type="raw",
-                                    message=entry["message"], event=None)) + "\n").encode()
+                                    message=original.encode(errors="backslashreplace").decode(), event=None)) + "\n").encode()
         self._f.write(prefix + data)
         self._f.flush()
 
     def add_stdout(self, line: str) -> dict:
         """Write one stdout line; returns parse_line()'s result so callers need not parse it twice."""
         parsed = parse_line(line)
-        self._write({"ts": now_iso(), "stream": "stdout", **parsed})
+        self._write({"ts": now_iso(), "stream": "stdout", **parsed}, original=line.rstrip("\n"))
         return parsed
 
     def add_event(self, etype: str, message: str, event: dict) -> None:

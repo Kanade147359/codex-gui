@@ -139,8 +139,15 @@ async def run_bounded(argv, *, cwd=None, env=None, timeout=300, stdin=None, on_s
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
-        # Resume paused pipe transports after an output-limit failure.
-        await proc.communicate()
+        # A detached helper can keep a writer open indefinitely. Dispose only
+        # our own pipes, including paused readers after an output-limit error.
+        transport = getattr(proc, "_transport", None)
+        if transport:
+            for fd in (0, 1, 2):
+                pipe = transport.get_pipe_transport(fd)
+                if pipe is not None:
+                    pipe.close()
+        await asyncio.wait_for(proc.wait(), timeout=2)
         output = redact(collected.decode(errors="replace"))
         stderr = redact(diagnostics.decode(errors="replace"))
         if log_path:
