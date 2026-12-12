@@ -150,11 +150,15 @@ def test_enclosing_index_protects_nested_output(environment, kind):
         output = cache(nested, now) / "debug/deps/libdemo.rlib"
     blob = command("git", "hash-object", "-w", "README.md", cwd=root)
     command("git", "update-index", "--add", "--cacheinfo", "100644", blob, str(output.relative_to(root)), cwd=root)
+    # Avoid the optional status refresh reading the object and changing atime.
+    command("git", "update-index", "--assume-unchanged", str(output.relative_to(root)), cwd=root)
     service = _collection(environment)
     preview, report = service.run(True), service.run(False)
     assert output.exists() and report["released_bytes"] == 0
     for result in (preview, report):
-        assert result["excluded_reasons"]["git_tracked_artifact"] >= 1
+        assert result["excluded_reasons"].get("git_tracked_artifact", 0) >= 1, report["excluded_reasons"]
+    command("git", "update-index", "--force-remove", str(output.relative_to(root)), cwd=root)
+    assert service.run(False)["released_bytes"] > 0 and not output.exists()
 
 
 def test_nested_git_worktree_discovery_preserves_dirty_state(environment):
