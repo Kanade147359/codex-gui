@@ -3,6 +3,7 @@
 python -m app.artifact_gc --home /path/to/codex-gui --output /tmp/gc-report.json
 """
 import argparse
+import ctypes
 import fcntl
 import json
 import os
@@ -17,6 +18,11 @@ from contextlib import contextmanager, nullcontext
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 from .gc_processes import _mounts, last_observation, process_usage
 
@@ -220,6 +226,100 @@ def launch_guard(home, *, exclusive=False, filename="artifact-gc.lock"):
         os.close(fd)
 
 
+CARGO_OUTPUT_ENV = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")
+
+
+def _cargo_references(config):
+    if not plain_path(config) or not stat.S_ISREG(config.lstat().st_mode):
+        raise ValueError("unsafe_cargo_configuration")
+    fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        raw = source.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("oversized_cargo_configuration")
+    data = tomllib.loads(raw.decode("utf-8"))
+    build, env = data.get("build", {}), data.get("env", {})
+    if ("include" in data or not isinstance(build, dict) or not isinstance(env, dict)
+            or any(key in env for key in (*CARGO_OUTPUT_ENV, "CARGO_HOME"))):
+        raise ValueError("unknown_cargo_configuration")
+    for key in ("target-dir", "build-dir"):
+        if key in build:
+            value = build[key]
+            if not isinstance(value, str) or not value or "{" in value or "}" in value:
+                raise ValueError("unknown_cargo_directory")
+            # Cargo resolves file-based paths relative to the parent of .cargo.
+            yield config.parent.parent / value
+
+
+class ReferenceInventory:
+    """Evidence shared by build and scratch GC, including reference-only subtrees."""
+
+    def __init__(self):
+        self.paths = set()
+        self.sources = {}
+        self.links = {}
+        self.custom_configs = set()
+        self.outputs = {}
+
+    @classmethod
+    def resolve_output(cls, path):
+        if not path.is_absolute():
+            raise ValueError("relative_output_environment")
+        # A missing leaf is normal for a configured build directory. Resolve
+        # existing components strictly, including symlinks outside the GUI.
+        base = path
+        while cls.version(base) is None:
+            base = base.parent
+        resolved = base.resolve(strict=True) / path.relative_to(base)
+        return resolved.resolve()
+
+    def output(self, path):
+        self.outputs[path] = self.resolve_output(path)
+        self.paths.add(self.outputs[path])
+
+    @staticmethod
+    def version(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    def watch(self, path):
+        if path not in self.sources:
+            self.sources[path] = self.version(path)
+        return self.sources[path]
+
+    def cargo(self, directory):
+        for name in ("config", "config.toml"):
+            cfg = directory / name
+            if self.watch(cfg) is None:
+                continue
+            refs = list(_cargo_references(cfg))
+            if refs:
+                self.custom_configs.add(directory)
+                for path in refs:
+                    self.output(path)
+
+    def validate(self, *, claimed=None, changed_parents=()):
+        for path, expected in self.sources.items():
+            if claimed is not None and path.is_relative_to(claimed):
+                continue
+            current = self.version(path)
+            if path in changed_parents and current and expected:
+                # Our mkdir and rename change the parent timestamps.
+                current, expected = current[:5], expected[:5]
+            if current != expected:
+                raise ValueError("reference_source_changed")
+        for link, target in self.links.items():
+            if link.resolve(strict=True) != target:
+                raise ValueError("reference_source_changed")
+        for path, target in self.outputs.items():
+            if self.resolve_output(path) != target:
+                raise ValueError("reference_source_changed")
+
+
 class Scanner:
     def __init__(self, home, tasks, retention_days=5, now=None, probe=None, progress=None):
         self.home = Path(home).absolute()
@@ -229,7 +329,7 @@ class Scanner:
         self.now = time.time() if now is None else now
         self.probe = probe or process_usage
         self._allocated = {}
-        self._references = set()
+        self.inventory = ReferenceInventory()
         self._kbuild_sources = {}
         self._kbuild_artifacts = {}
         self.progress = progress or (lambda event: None)
@@ -238,18 +338,29 @@ class Scanner:
         """Prune cache candidates independently of the reverse-reference inventory."""
         found = {}
         errors = []
-        self._references.clear()
+        self.inventory = inventory = ReferenceInventory()
         self._kbuild_sources.clear()
         self._kbuild_artifacts.clear()
         roots = sorted({Path(t["worktree"]) for t in self.tasks}, key=str)
+        scratch = self.home / "tmp" / "tasks"
         visited = set()
-        for root in roots:
-            if not root.is_relative_to(self.root) or not plain_path(root) or root == self.root:
+        cargo_dirs = {Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")), Path.home() / ".cargo"}
+        for directory in (self.root, scratch):
+            cargo_dirs.update(parent / ".cargo" for parent in directory.parents)
+        for root in [*roots, self.root, scratch]:
+            extra = root in (self.root, scratch) and root not in roots
+            managed = scratch if root == scratch else self.root
+            if not plain_path(root) or (not extra and (not root.is_relative_to(self.root) or root == self.root)):
                 errors.append({"path": str(root), "reason": "unmanaged_or_symlink_worktree"})
                 continue
             try:
-                if not stat.S_ISDIR(root.lstat().st_mode):
+                inventory.watch(root)
+                if not stat.S_ISDIR(root.lstat().st_mode) or root.is_mount():
                     raise ValueError("invalid_worktree")
+                if extra:
+                    for child in root.iterdir():
+                        if child.name.startswith(".gc-"):
+                            errors.append({"path": str(child), "reason": "gc_recovery_required"})
             except FileNotFoundError:
                 if any(not (t.get("worktree_removed") or t.get("worktree_pending"))
                        for t in self.tasks if Path(t["worktree"]) == root):
@@ -259,10 +370,10 @@ class Scanner:
                 errors.append({"path": str(root), "reason": "worktree_unavailable"})
                 continue
             try:
-                check_mounts(root, self.root)
+                check_mounts(root, managed)
             except (OSError, ValueError):
                 errors.append({"path": str(root), "reason": "worktree_mount_unknown"})
-            reference_only = set()
+            reference_only = {root} if extra else set()
             def onerror(error):
                 errors.append({"path": error.filename, "reason": "discovery_unreadable"})
             for current, dirs, files in os.walk(root, followlinks=False, onerror=onerror):
@@ -271,6 +382,8 @@ class Scanner:
                     dirs[:] = []
                     continue
                 visited.add(current)
+                if current.name == ".cargo":
+                    cargo_dirs.add(current)
                 references_only = current in reference_only
                 if not references_only and "Makefile" in files and ".config" in files:
                     source = kbuild_source(current, root)
@@ -285,38 +398,52 @@ class Scanner:
                 for name in dirs + files:
                     link = current / name
                     try:
-                        is_link = stat.S_ISLNK(link.lstat().st_mode)
+                        info = link.lstat()
+                        is_link = stat.S_ISLNK(info.st_mode)
+                        if is_link or stat.S_ISDIR(info.st_mode) or name in {
+                                ".git", ".gitignore", "Cargo.toml", "Makefile", ".config", "auto.conf", "autoconf.h"}:
+                            inventory.watch(link)
+                        if name == ".cargo" and (is_link or not stat.S_ISDIR(info.st_mode)):
+                            raise ValueError("uninspectable_cargo_directory")
+                    except ValueError as error:
+                        errors.append({"path": str(link), "reason": str(error)})
+                        continue
                     except OSError as error:
                         onerror(error)
                         continue
                     if is_link:
                         try:
+                            target = link.resolve(strict=True)
+                            inventory.links[link] = target
                             # Kbuild's proven local source link does not share the output cache.
-                            if name == "source" and link.resolve() == self._kbuild_sources.get(current):
+                            if name == "source" and target == self._kbuild_sources.get(current):
                                 continue
-                            self._references.add(link.resolve(strict=True))
+                            inventory.paths.add(target)
                         except (OSError, RuntimeError):
                             errors.append({"path": str(link), "reason": "unresolved_link"})
-                if current.name == ".cargo":
-                    for name in ("config", "config.toml"):
-                        cfg = current / name
-                        if cfg.is_file() and not cfg.is_symlink():
-                            try:
-                                for match in re.finditer(r'''(?m)^\s*(?:target-dir|build-dir)\s*=\s*['"]([^'"\n]+)['"]''', cfg.read_text()):
-                                    self._references.add((current.parent / match[1]).resolve())
-                            except (OSError, UnicodeError):
-                                errors.append({"path": str(cfg), "reason": "shared_configuration_unreadable"})
                 for name in list(dirs):
                     path = current / name
                     if not references_only and name in {"target", "build"}:
                         found[str(path)] = path
-                    if name == ".git" or path.is_symlink():
+                    if path.is_symlink():
                         dirs.remove(name)
                     elif path.is_mount():
                         errors.append({"path": str(path), "reason": "uninspected_mount"})
                         dirs.remove(name)
-                    elif references_only or name == "target" or path in self._kbuild_artifacts:
+                    elif references_only or name in (".git", "target") or path in self._kbuild_artifacts:
                         reference_only.add(path)
+        for directory in cargo_dirs:
+            try:
+                inventory.cargo(directory)
+            except (OSError, ValueError, RuntimeError):
+                errors.append({"path": str(directory), "reason": "shared_configuration_unreadable"})
+        try:
+            for key in CARGO_OUTPUT_ENV:
+                if os.environ.get(key):
+                    inventory.output(Path(os.environ[key]))
+            inventory.validate()
+        except (OSError, ValueError, RuntimeError):
+            errors.append({"path": str(self.home), "reason": "reference_source_changed"})
         return list(found.values()), errors
 
     def _worktrees(self, artifact, owner):
@@ -357,7 +484,9 @@ class Scanner:
             row["task_ids"] = [t["id"] for t in owners]
             if len(owners) != 1:
                 reasons.append("shared_between_tasks")
-            if any(overlaps(path, reference) for reference in self._references):
+            if plan is not None:
+                plan.inventory = self.inventory
+            if any(overlaps(path, reference) for reference in self.inventory.paths):
                 reasons.append("referenced_or_shared_directory")
             last = []
             for task in owners:
@@ -379,9 +508,17 @@ class Scanner:
                 for rel in contract.get("required_paths", []) + contract.get("required_changed_paths", []):
                     if overlaps(path, (Path(task["worktree"]) / rel).resolve()):
                         reasons.append("explicit_artifact")
-            if any((p / ".codex-gui-keep").exists() for p in (path, *path.parents) if p.is_relative_to(owner)):
+            protected = {p for p in (path, *path.parents) if p.is_relative_to(owner)}
+            if any(has_keep(p) for p in protected):
                 reasons.append("explicit_keep")
             row["worktrees"] = self._worktrees(path, owner)
+            if plan is not None:
+                plan.protected = protected
+                plan.probe = self.probe
+                plan.roots = {Path(w["path"]) for w in row["worktrees"]}
+                for repository in plan.roots:
+                    index = Path(git(repository, "rev-parse", "--absolute-git-dir")) / "index"
+                    plan.inventory.watch(index)
             repository = Path(row["worktrees"][-1]["path"])
             # Ignore rules are necessary, never sufficient, evidence. Never delete tracked/modified source.
             relative = str(path.relative_to(repository))
@@ -410,12 +547,9 @@ class Scanner:
                     reasons.append("unconfirmed_rust_target")
                 # Any custom target-dir can share caches with other workspaces. P0 excludes it.
                 config_roots = {path.parent, *path.parent.parents, Path.home()}
-                configs = {base / ".cargo" / name for base in config_roots for name in ("config", "config.toml")}
-                configs.update(Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo"))) / name for name in ("config", "config.toml"))
-                for cfg in configs:
-                    if cfg.is_file() and (cfg.is_symlink() or "target-dir" in cfg.read_text() or "build-dir" in cfg.read_text()):
-                        reasons.append("custom_or_shared_build_directory")
-                if os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR"):
+                configs = {base / ".cargo" for base in config_roots}
+                configs.add(Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")))
+                if configs & self.inventory.custom_configs or any(os.environ.get(key) for key in CARGO_OUTPUT_ENV):
                     reasons.append("custom_or_shared_build_directory")
             else:
                 cache = path / "CMakeCache.txt"
@@ -527,6 +661,10 @@ class Scanner:
                 "discovery_errors": errors, "released_bytes": 0, "dry_run": True}
 
 
+def has_keep(directory):
+    return ReferenceInventory.version(directory / ".codex-gui-keep") is not None
+
+
 class RemovalPlan:
     """In-memory allowlist. Never reconstruct it from a saved report or during removal."""
     def __init__(self, path):
@@ -535,6 +673,30 @@ class RemovalPlan:
         self.children = {}
         self.owner = None
         self.remaining_links = {}
+        self.inventory = None
+        self.probe = None
+        self.protected = set()
+        self.roots = set()
+        self.claimed = False
+
+    def matches(self, other):
+        return (self.entries == other.entries and self.owner == other.owner
+                and self.protected == other.protected and self.roots == other.roots
+                and self.inventory is not None and other.inventory is not None
+                and self.inventory.sources == other.inventory.sources
+                and self.inventory.links == other.inventory.links
+                and self.inventory.outputs == other.inventory.outputs
+                and self.inventory.paths == other.inventory.paths)
+
+    def check_protection(self):
+        if self.claimed and ReferenceInventory.version(self.path) is not None:
+            raise ValueError("artifact_path_reused")
+        if not self.protected or any(has_keep(directory) for directory in self.protected):
+            raise ValueError("explicit_keep")
+        if self.owner is not None:
+            marker, signature = self.owner
+            if not plain_path(marker) or self.owner_signature(marker.lstat()) != signature:
+                raise ValueError("invalid_temp_owner")
 
     @staticmethod
     def owner_signature(info):
@@ -556,7 +718,7 @@ class RemovalPlan:
         expected = self.entries.get(path)
         if expected and stat.S_ISREG(info.st_mode):
             expected = self.remaining_links.get(expected[:2], expected)
-        if info.st_uid != os.getuid() or expected != self.signature(info):
+        if info.st_uid != os.getuid() or info.st_mode & 0o022 or expected != self.signature(info):
             raise ValueError("artifact_changed")
 
 
@@ -571,7 +733,13 @@ def _remove_file(parent, path, plan, staging, recovery):
     os.rename(path.name, "entry", src_dir_fd=parent, dst_dir_fd=staging)
     moved = os.stat("entry", dir_fd=staging, follow_symlinks=False)
     # rename changes ctime. All other fields, including identity, must match.
-    if plan.signature(moved)[:-1] != expected[:-1]:
+    claimed_parent = recovery.parent / "tree" / path.parent.relative_to(plan.path)
+    try:
+        if (plan.signature(moved)[:-1] != expected[:-1]
+                or not os.path.samestat(claimed_parent.lstat(), os.fstat(parent))):
+            raise ValueError("artifact_changed")
+        plan.check_protection()
+    except (OSError, ValueError):
         try:
             # Restore without overwriting a concurrent replacement.
             os.link("entry", path.name, src_dir_fd=staging, dst_dir_fd=parent, follow_symlinks=False)
@@ -597,8 +765,9 @@ def _remove_file(parent, path, plan, staging, recovery):
         os.close(fd)
 
 
-def _walk_plan(parent, path, plan, staging=None, recovery=None):
-    fd = os.open(path.name, _DIR_FLAGS, dir_fd=parent)
+def _walk_plan(parent, path, plan, staging=None, recovery=None, *, entry=None):
+    entry = entry or path.name
+    fd = os.open(entry, _DIR_FLAGS, dir_fd=parent)
     try:
         directory = os.fstat(fd)
         plan.verify(path, directory)
@@ -616,53 +785,141 @@ def _walk_plan(parent, path, plan, staging=None, recovery=None):
             elif staging is not None:
                 _remove_file(fd, child, plan, staging, recovery)
         if staging is not None:
-            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            current = os.stat(entry, dir_fd=parent, follow_symlinks=False)
             if not os.path.samestat(directory, current):
                 raise ValueError("artifact_changed")
             # No recursive fallback. A new entry makes rmdir fail.
-            os.rmdir(path.name, dir_fd=parent)
+            os.rmdir(entry, dir_fd=parent)
     finally:
         os.close(fd)
 
 
+@contextmanager
+def _directory(path):
+    fd = os.open("/", _DIR_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _restore_tree(staging, parent, name):
+    # Renaming a directory with ordinary rename(2) could replace an empty
+    # directory concurrently created by the user. Never emulate NOREPLACE.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(staging, b"tree", parent, os.fsencode(name), 1)  # RENAME_NOREPLACE
+    elif sys.platform == "darwin" and hasattr(libc, "renameatx_np"):
+        result = libc.renameatx_np(staging, b"tree", parent, os.fsencode(name), 4)  # RENAME_EXCL
+    else:
+        raise ValueError("exclusive_restore_unavailable")
+    if result:
+        raise OSError(ctypes.get_errno(), "exclusive_restore_failed")
+
+
+@contextmanager
+def _staging(managed, location, path, identity):
+    os.mkdir(location.name, 0o700, dir_fd=managed)
+    fd = os.open(location.name, _DIR_FLAGS, dir_fd=managed)
+    try:
+        # Write the recovery record before detaching anything. Never trust a
+        # record found on disk as authority for a later removal or restore.
+        record = os.open("origin.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        with os.fdopen(record, "w") as journal:
+            json.dump({"path": str(path), "identity": identity}, journal)
+            journal.flush()
+            os.fsync(journal.fileno())
+        os.fsync(fd)
+        os.fsync(managed)
+        yield fd
+    finally:
+        try:
+            if (set(os.listdir(fd)) != {"origin.json"}
+                    or not os.path.samestat(os.fstat(fd), location.lstat())):
+                raise ValueError(f"GC stopped; inspect {location}")
+            os.unlink("origin.json", dir_fd=fd)
+            os.rmdir(location.name, dir_fd=managed)
+        finally:
+            os.close(fd)
+
+
+def _siblings(path, root, location):
+    # These two directories necessarily change timestamps when we claim.
+    # Bind their remaining entries too, including same-name link swaps.
+    entries = {}
+    for directory in {root, path.parent}:
+        for child in directory.iterdir():
+            if child not in (path, location):
+                version = ReferenceInventory.version(child)
+                if version is None:
+                    raise ValueError("reference_source_changed")
+                entries[child] = version[:5] if child == path.parent else version
+    return entries
+
+
 def remove_verified(path, root, identity, *, plan=None):
+    """Detach one complete tree before any unlink. Never drain an old task FD."""
     check_mounts(path, root)
     relative = path.relative_to(root)
     if not relative.parts or ".." in relative.parts or not root.is_absolute():
         raise ValueError("invalid_removal_path")
-    fd = os.open("/", _DIR_FLAGS)
-    managed = None
-    try:
-        for index, part in enumerate((*root.parts[1:], *relative.parts[:-1]), 1):
-            next_fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = next_fd
-            if index == len(root.parts) - 1:
-                managed = os.dup(fd)
-        info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+    with _directory(path.parent) as parent:
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         if ([info.st_dev, info.st_ino] != identity or not stat.S_ISDIR(info.st_mode)
-                or managed is None or plan is None or plan.path != path):
+                or plan is None or plan.path != path or not plan.inventory or not plan.probe):
             raise ValueError("artifact_changed")
-        _walk_plan(fd, path, plan)
-        if plan.owner is not None:
-            marker, signature = plan.owner
-            if not plain_path(marker) or plan.owner_signature(marker.lstat()) != signature:
-                raise ValueError("invalid_temp_owner")
-        name = ".gc-" + secrets.token_hex(16)
-        os.mkdir(name, 0o700, dir_fd=managed)
-        staging = os.open(name, _DIR_FLAGS, dir_fd=managed)
+        parent_info = os.fstat(parent)
+        for directory in (path, *path.parents):
+            info = directory.lstat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError("shared_removal_path")
+            if directory == root:
+                break
+        _walk_plan(parent, path, plan)
+    location = root / (".gc-" + secrets.token_hex(16))
+    tree = location / "tree"
+    siblings = _siblings(path, root, location)
+    plan.inventory.validate()
+    plan.check_protection()
+    with _directory(root) as managed, _staging(managed, location, path, identity) as staging:
+        with _directory(path.parent) as parent:
+            if not os.path.samestat(parent_info, os.fstat(parent)):
+                raise ValueError("artifact_parent_changed")
+            plan.inventory.validate(changed_parents=(root,))
+            plan.check_protection()
+            os.rename(path.name, "tree", src_dir_fd=parent, dst_dir_fd=staging)
         try:
-            _walk_plan(fd, path, plan, staging, root / name / "entry")
-        finally:
-            os.close(staging)
-            try:
-                os.rmdir(name, dir_fd=managed)
-            except OSError as error:
-                raise ValueError(f"GC stopped; inspect {root / name}") from error
-    finally:
-        if managed is not None:
-            os.close(managed)
-        os.close(fd)
+            plan.claimed = True
+            moved = os.stat("tree", dir_fd=staging, follow_symlinks=False)
+            # Only ctime may change on the root directory rename.
+            if plan.signature(moved)[:-1] != plan.entries[path][:-1]:
+                raise ValueError("artifact_changed")
+            plan.record(path, moved)
+            # No open GC descriptor inside any of these roots. Existing open
+            # files and cwd references now point into the detached tree.
+            busy, unknown = plan.probe(plan.roots | {path, tree})
+            if unknown or busy:
+                raise ValueError("claimed_tree_process_unknown_or_active")
+            check_mounts(tree, root)
+            _walk_plan(staging, path, plan, entry="tree")
+            plan.inventory.validate(claimed=path, changed_parents=(root, path.parent))
+            plan.check_protection()
+            if (not plain_path(tree) or not os.path.samestat(location.lstat(), os.fstat(staging))
+                    or not os.path.samestat(path.parent.lstat(), parent_info)
+                    or _siblings(path, root, location) != siblings):
+                raise ValueError("artifact_parent_changed")
+            _walk_plan(staging, path, plan, staging, location / "entry", entry="tree")
+        except BaseException:
+            # Interruptions and conflicts may leave a partial tree. Restore
+            # only into its unchanged parent and only if the name is vacant.
+            with _directory(path.parent) as parent:
+                if os.path.samestat(os.fstat(parent), parent_info):
+                    _restore_tree(staging, parent, path.name)
+            raise
 
 
 class ArtifactGC:
@@ -678,9 +935,8 @@ class ArtifactGC:
     def configure(self, retention_days, auto_delete):
         if not 1 <= retention_days <= 3650:
             raise ValueError("retention_days must be between 1 and 3650")
-        self.db.set_setting("artifact_gc.retention_days", str(retention_days))
-        self.db.set_setting("artifact_gc.auto_delete", json.dumps(bool(auto_delete)))
-        return self.settings()
+        self.db.set_gc_policy(retention_days, bool(auto_delete))
+        return {"retention_days": retention_days, "auto_delete": bool(auto_delete)}
 
     def due(self):
         rows = self.db.gc_history_metadata(1)
@@ -713,7 +969,7 @@ class ArtifactGC:
                         if not row["candidate"]:
                             continue
                         # Refresh DB, processes, Git and EVERY file immediately before removing this target.
-                        scanner = Scanner(self.home, self.db.gc_tasks(), self.settings()["retention_days"])
+                        scanner = Scanner(self.home, self.db.gc_tasks(), config["retention_days"])
                         paths, errors = scanner.discover()
                         roots = {Path(t["worktree"]) for t in scanner.tasks}
                         roots.add(Path(row["path"]).parent)
@@ -721,7 +977,8 @@ class ArtifactGC:
                         path = Path(row["path"])
                         plan = RemovalPlan(path)
                         check = scanner.inspect(path, busy, unknown, plan=plan) if path in paths and not errors else None
-                        if not self.settings()["auto_delete"] or not check or not check["candidate"] or check.get("identity") != row.get("identity"):
+                        if (self.settings() != config or not check or not check["candidate"]
+                                or check.get("identity") != row.get("identity")):
                             if check:
                                 row.update(check)
                             row.update(candidate=False, reasons=(check or {}).get("reasons") or ["changed_before_delete"])
@@ -742,20 +999,18 @@ class ArtifactGC:
                         paths, errors = scanner.discover()
                         final_plan = RemovalPlan(path)
                         final = scanner.inspect(path, busy, unknown, plan=final_plan) if path in paths and not errors else None
-                        if final != check or plan.entries != final_plan.entries:
+                        if final != check or not plan.matches(final_plan):
                             row.update(candidate=False, reasons=["changed_before_delete"])
                             continue
                         try:
                             with self.db.gc_delete_guard():
-                                latest_config = self.settings()
-                                if (self.db.gc_tasks() != scanner.tasks or not latest_config["auto_delete"]
-                                        or latest_config["retention_days"] != scanner.retention_days):
+                                if self.db.gc_tasks() != scanner.tasks or self.settings() != config:
                                     row.update(candidate=False, reasons=["changed_before_delete"])
                                     continue
                                 remove_verified(path, scanner.root, row["identity"], plan=plan)
                             row["deleted"] = True
                             report["released_bytes"] += check["bytes"]
-                        except (OSError, ValueError, sqlite3.Error) as error:
+                        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
                             row.update(deleted=False, candidate=False, reasons=[f"delete_failed: {error}"])
                             report["status"] = "partial"
                             report["released_bytes_incomplete"] = True
@@ -763,8 +1018,8 @@ class ArtifactGC:
                                   candidate_bytes=sum(r["bytes"] for r in report["items"] if r["candidate"]),
                                   excluded_reasons=dict(Counter(reason for r in report["items"] for reason in r["reasons"])))
                 if self.temporary_collector is not None:
-                    temporary = self.temporary_collector(dry_run or not self.settings()["auto_delete"],
-                                                         self.settings()["retention_days"])
+                    temporary = self.temporary_collector(dry_run or self.settings() != config,
+                                                         config["retention_days"])
                     report["items"].extend(temporary.get("items", []))
                     for key in ("total_bytes", "candidate_bytes", "candidate_count", "released_bytes"):
                         report[key] += temporary.get(key, 0)
@@ -778,8 +1033,9 @@ class ArtifactGC:
                     if temporary.get("released_bytes_incomplete"):
                         report["released_bytes_incomplete"] = True
                 return report
-            except Exception as error:
-                report.update(status="failed", error=str(error))
+            except BaseException as error:
+                status = "failed" if isinstance(error, Exception) else "interrupted"
+                report.update(status=status, error=str(error), released_bytes_incomplete=not dry_run)
                 raise
             finally:
                 report["last_observation"] = last_observation.get()

@@ -18,7 +18,34 @@ Independent approval of the revised head is a separate decision.
 | P3.1 Removed worktree | Keep scratch for manual review and explain that decision in Storage and the [operator guide](build-storage.md). | `test_removed_owner_keeps_scratch_for_manual_review` |
 | P3.2 Observer display | Separate configured preference, installation checks and the last recorded observation. Store only source and status flags. | `test_gc_recorded_observation_is_limited_and_per_run`, `test_storage_distinguishes_opt_in_from_audited_result` |
 
-## Verification
+## Review of 139e6f7
+
+The [second review](https://github.com/Kanade147359/codex-gui/pull/27#issuecomment-7645853450)
+has six reproductions. Test-only commit `ebfdb44` produced 25 failures and
+eight passing controls on the reviewed implementation.
+
+| Finding | Failing cases before the fix | Test selection |
+| --- | ---: | --- |
+| P1.1 Late protection changes | 3 | `protection_changes_inside_last_inventory` |
+| P1.2 Archived tree drained by FD | 1 | `never_follow_tree_moved_to_archive` |
+| P1.3 Scratch references | 2 | `managed_scratch_reverse_reference` |
+| P1.4 Process and mount changes | 8 | `process_inventory_stays_consistent`, `reopened_policy_and_process_churn` |
+| P2.5 Cargo spelling and unknown configuration | 9 | `cargo_reverse_reference` |
+| P2.6 Torn policy | 2 | `settings_atomic_across_connections`, `interrupted_policy_save_rolls_back` |
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py tests/test_gc_processes.py -k test_review_
+```
+
+The reopened-policy matrix covers daily, storage pressure and manual GC
+with a new PID, a busy control and two reclaimable idle outputs. Additional
+tests cover unversioned ON, conflicting restores, interruption and abrupt
+process exit after a real directory claim in each managed root. The previous
+file-swap test injects changes via the same parent FD as GC after detachment
+and also verifies the archived original. See the [safety boundary and recovery
+procedure](build-artifact-gc.md#deletion-boundary).
+
+## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed
 on the original implementation because protected files disappeared. The

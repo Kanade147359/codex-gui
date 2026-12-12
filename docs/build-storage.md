@@ -89,8 +89,10 @@ environment, while task shell processes receive the task-local TMPDIR.
 ## Retention and collection
 
 Use the existing **Dry Run** before enabling automatic deletion in Storage.
-Existing deletion preferences are preserved; deletion remains disabled by
-default and the default retention is five days. Once deletion is enabled, low
+Deletion defaults to off with five days of retention. Upgrades from the
+two-write settings format retain the duration and turn a saved ON back to
+OFF. A previous interrupted save may have paired ON with the wrong duration.
+Subsequent settings saves commit both values together. Once deletion is enabled, low
 space may trigger collection before the next daily scan, at most once an hour.
 Pressure never relaxes retention or protection rules.
 
@@ -99,9 +101,9 @@ owner finishes and retention expires. Running/pending/review work, unknown
 process state, ownership mismatch, symlinks, external hardlinks, mounts, special
 files, source checkouts/manifests, databases, explicit artifacts and keep markers
 prevent collection. Ownership and process state are checked again before a
-directory-descriptor-anchored removal. References from registered worktrees also
-protect scratch data; an unreadable or unexpectedly missing source tree prevents
-collection. Invalid start, finish or last-turn timestamps block deletion.
+whole-directory claim. Links and Cargo output paths in managed worktrees and
+scratch protect either kind of output. An unreadable or unexpectedly missing
+source tree prevents collection. Invalid start, finish or last-turn timestamps block deletion.
 If the owner worktree was explicitly removed, `removed_owner_manual_review`
 retains its scratch. Open the excluded items in Storage, match the task ID,
 path, device and inode to the record under `tmp/owners`, and verify there are

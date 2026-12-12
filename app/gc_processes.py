@@ -5,6 +5,7 @@ standalone and standard-library-only: privileged execution must never import the
 user-writable checkout, inspect Git/DB data, or open paths supplied in a request.
 """
 from contextvars import ContextVar
+import hashlib
 import json
 import os
 import re
@@ -87,9 +88,9 @@ def _mount_path(raw, *, allow_opaque_root=False):
     return os.path.normpath("/" + path.lstrip("/"))
 
 
-def _mounts(proc):
+def _mounts(proc, *, raw=None):
     """Kernel mountinfo identifies each mounted subtree by filesystem and root."""
-    lines = _read(proc / "mountinfo").splitlines()
+    lines = (raw if raw is not None else _read(proc / "mountinfo")).splitlines()
     if not lines:
         raise ValueError("missing_mountinfo")
     result = []
@@ -188,13 +189,14 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
 
     observed = {}
     mounts_by_namespace = {}
-    mount_readers = {}
+    fingerprints = {}
     for thread in threads:
         namespace = os.readlink(thread / "ns" / "mnt")
-        observed[thread.name] = namespace
         if namespace not in mounts_by_namespace:
-            mounts_by_namespace[namespace] = _mounts(thread)
-            mount_readers[namespace] = thread
+            raw = _read(thread / "mountinfo")
+            mounts_by_namespace[namespace] = _mounts(thread, raw=raw)
+            fingerprints[namespace] = hashlib.sha256(raw).digest()
+        observed[thread] = namespace, fingerprints[namespace]
         mounts = mounts_by_namespace[namespace]
         environment = set()
         references = _process_paths(thread, environment)
@@ -229,14 +231,23 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
         if unresolved and len(busy) != root_count:
             raise ValueError("unresolved_build_reference")
 
-    if identity[3] > 1:
-        current = {thread.name: os.readlink(thread / "ns" / "mnt")
-                   for thread in (proc / "task").iterdir() if thread.name.isdigit()}
-        if current != observed:
+    _check_threads(proc, observed)
+    return observed
+
+
+def _check_threads(proc, observed):
+    if len(observed) > 1:
+        current = {thread for thread in (proc / "task").iterdir() if thread.name.isdigit()}
+        if current != observed.keys():
             raise ValueError("process_threads_changed")
-    # A mount table can change even though its namespace inode stays constant.
-    for namespace, thread in mount_readers.items():
-        if _mounts(thread) != mounts_by_namespace[namespace]:
+    checked = set()
+    for thread, (namespace, fingerprint) in observed.items():
+        if os.readlink(thread / "ns" / "mnt") != namespace:
+            raise ValueError("process_threads_changed")
+        if namespace in checked:
+            continue
+        checked.add(namespace)
+        if hashlib.sha256(_read(thread / "mountinfo")).digest() != fingerprint:
             raise ValueError("process_mounts_changed")
 
 
@@ -262,7 +273,11 @@ def _observation_failure(stage, exception):
         return f"{stage}_oserror_{exception.errno if exception.errno is not None else 'unknown'}"
     return f"{stage}_invalid"
 
-def observe(roots, uid, proc_root=Path("/proc")):
+def _version(identity):
+    return identity[:2], identity[3], _dead(identity)
+
+
+def observe(roots, uid, proc_root=Path("/proc"), *, _retry_exit=True):
     """Return only matching root indexes and bounded reasons, never process data."""
     busy, errors = set(), []
     unknown = False
@@ -282,31 +297,39 @@ def observe(roots, uid, proc_root=Path("/proc")):
             error(1, "visibility_unknown")
         # Linux reserves these inodes for the initial PID and user
         # namespaces. An init name alone also matches isolated containers.
-        ns = proc_root / "self" / "ns"
-        if (os.readlink(ns / "pid") != "pid:[4026531836]"
-                or os.readlink(ns / "user") != "user:[4026531837]"
-                or b"hidepid=" in _read(proc_root / "self" / "mountinfo")):
+        namespaces = _namespaces(proc_root)
+        host_info = _read(proc_root / "self" / "mountinfo")
+        if (namespaces["pid"] != "pid:[4026531836]"
+                or namespaces["user"] != "user:[4026531837]"
+                or b"hidepid=" in host_info):
             error(0, "visibility_unknown")
-        mount_namespace = os.readlink(ns / "mnt")
-        processes = list(proc_root.iterdir())
-        host_mounts = None
+        mount_namespace = namespaces["mnt"]
+        processes = [p for p in proc_root.iterdir() if p.name.isdigit()]
         host_roots = None
     except (OSError, ValueError):
         return {"uid": uid, "busy": [], "unknown": True, "permission_only": False,
                 "permission_denied": False,
                 "errors": [{"pid": 0, "reason": "visibility_unknown"}]}
     observed_caller = False
+    identities = {}
+    observed = {}
     for proc in processes:
-        if not proc.name.isdigit():
+        try:
+            identities[proc] = _identity(proc)
+        except (FileNotFoundError, ProcessLookupError):
+            if proc.exists():
+                error(proc.name, "identity_missing_live_process_entry")
+        except PermissionError:
+            error(proc.name, "permission_denied")
+        except (OSError, ValueError, KeyError) as exception:
+            error(proc.name, _observation_failure("identity", exception))
+    for proc, before in identities.items():
+        if uid not in before[1] or _dead(before):
             continue
-        before = None
         stage = "identity"
         try:
-            before = _identity(proc)
             # Non-dumpable processes can have root-owned /proc directories even
             # though their real/effective/saved/filesystem UID is the caller's.
-            if uid not in before[1] or _dead(before):
-                continue
             if before[2] in {b"Z", b"X"}:
                 error(proc.name, "leader_exited_with_live_threads")
             stage = "mount_namespace"
@@ -315,10 +338,11 @@ def observe(roots, uid, proc_root=Path("/proc")):
             # when the group leader shares the observer's mount namespace.
             if host_roots is None:
                 stage = "host_mountinfo"
-                host_mounts = _mounts(proc_root / "self")
+                host_mounts = _mounts(proc_root / "self", raw=host_info)
                 host_roots = _host_mount_roots(roots, host_mounts)
             stage = "foreign_mountinfo" if process_namespace != mount_namespace else "local_mountinfo"
-            _observe_threads(proc, before, host_roots, busy, mount_namespace, len(roots))
+            threads = _observe_threads(proc, before, host_roots, busy, mount_namespace, len(roots))
+            observed[proc] = process_namespace, threads
             stage = "identity_recheck"
             after = _identity(proc)
             if (before[:2] != after[:2] or before[3] != after[3]
@@ -332,7 +356,7 @@ def observe(roots, uid, proc_root=Path("/proc")):
             # Missing cwd/exe/maps on a *live* process is not proof of exit.
             try:
                 after = _identity(proc)
-                if before is not None and before[:2] != after[:2]:
+                if before[:2] != after[:2]:
                     error(proc.name, "process_changed")
                 elif uid in after[1] and not _dead(after):
                     error(proc.name, stage + "_missing_live_process_entry")
@@ -346,10 +370,32 @@ def observe(roots, uid, proc_root=Path("/proc")):
         except (OSError, ValueError, KeyError) as exception:
             error(proc.name, _observation_failure(stage, exception))
     try:
-        if host_mounts is not None and _mounts(proc_root / "self") != host_mounts:
+        # A per-PID recheck alone misses changes while later PIDs are read.
+        # Repeat the whole observation once on a clean exit. A new PID or
+        # reused identity is never cleared by a partial scan.
+        current = {p for p in proc_root.iterdir() if p.name.isdigit()}
+        if not unknown and current < set(processes) and _retry_exit:
+            result = observe(roots, uid, proc_root, _retry_exit=False)
+            result["busy"] = sorted(busy.union(result["busy"]))
+            return result
+        if current != set(processes):
+            error(0, "process_inventory_changed")
+        if not unknown:
+            for proc, (namespace, threads) in observed.items():
+                _check_threads(proc, threads)
+                if os.readlink(proc / "ns" / "mnt") != namespace:
+                    error(proc.name, "process_changed")
+            for proc in current:
+                if proc not in identities or _version(_identity(proc)) != _version(identities[proc]):
+                    error(proc.name, "process_changed")
+            if {p for p in proc_root.iterdir() if p.name.isdigit()} != current:
+                error(0, "process_inventory_changed")
+        if _namespaces(proc_root) != namespaces:
+            error(0, "visibility_unknown")
+        if _read(proc_root / "self" / "mountinfo") != host_info:
             error(0, "host_mounts_changed")
-    except (OSError, ValueError) as exception:
-        error(0, _observation_failure("host_mountinfo", exception))
+    except (OSError, ValueError, KeyError) as exception:
+        error(0, _observation_failure("inventory_recheck", exception))
     if not observed_caller and not unknown:
         error(0, "caller_visibility_unknown")
     if permission_denied:

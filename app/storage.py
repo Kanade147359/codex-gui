@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 from .artifact_gc import (DATABASE_SUFFIXES, DAY, SOURCE_SUFFIXES, TERMINAL, check_mounts,
-                          RemovalPlan, iso, overlaps, plain_path, process_usage, remove_verified, task_times)
+                          RemovalPlan, Scanner, has_keep, iso, overlaps, plain_path, process_usage, remove_verified, task_times)
 
 GIB = 1024 ** 3
 WAIT_PREFIX = "Waiting for storage: "
@@ -106,60 +106,14 @@ class TemporaryCollector:
         self.probe = probe or process_usage
 
     def _worktree_refers_to(self, path, owner):
-        """Check every managed source tree, including nested/ignored paths, without following links.
-
-        Artifact discovery intentionally prunes compiler caches. Temporary storage
-        can also be referenced from those caches, so this inventory cannot prune
-        them. Unknown source state is never evidence that scratch is disposable.
-        """
         tasks = self.db.gc_tasks()
         if next((task for task in tasks if task["id"] == owner["id"]), None) != owner:
             raise ValueError("owner_changed_during_temp_inspection")
-        managed = self.home / "worktrees"
-        roots = {}
-        for task in tasks:
-            worktree = Path(task["worktree"])
-            if worktree == managed or not worktree.is_relative_to(managed) or not plain_path(worktree):
-                raise ValueError("worktree_reference_inspection_unavailable")
-            try:
-                info = worktree.lstat()
-            except FileNotFoundError:
-                if task["id"] != owner["id"] and (task.get("worktree_removed") or task.get("worktree_pending")):
-                    continue  # Explicitly removed / not-yet-created sources cannot currently refer to scratch.
-                raise ValueError("worktree_reference_source_missing")
-            if not stat.S_ISDIR(info.st_mode) or worktree.is_mount():
-                raise ValueError("worktree_reference_inspection_unavailable")
-            check_mounts(worktree, managed)
-            roots[worktree] = (info.st_dev, info.st_ino)
-        visited = set()
-        def onerror(error):
-            raise error
-        for worktree in sorted(roots, key=lambda root: len(root.parts)):
-            for current, dirs, files in os.walk(worktree, followlinks=False, onerror=onerror):
-                current = Path(current)
-                if current in visited:
-                    dirs[:] = []
-                    continue
-                if not plain_path(current):
-                    raise ValueError("worktree_reference_source_changed")
-                visited.add(current)
-                for name in dirs + files:
-                    entry = current / name
-                    info = entry.lstat()
-                    if stat.S_ISLNK(info.st_mode):
-                        if overlaps(entry.resolve(strict=True), path):
-                            return True
-                        if name in dirs:
-                            dirs.remove(name)
-                    elif stat.S_ISDIR(info.st_mode):
-                        if entry.is_mount() or info.st_dev != roots[worktree][0]:
-                            raise ValueError("worktree_reference_mount_uninspected")
-                        if name == ".git":
-                            dirs.remove(name)
-            info = worktree.lstat()
-            if roots[worktree] != (info.st_dev, info.st_ino) or not stat.S_ISDIR(info.st_mode):
-                raise ValueError("worktree_reference_source_changed")
-        return False
+        scanner = Scanner(self.home, tasks)
+        _, errors = scanner.discover()
+        if errors or not Path(owner["worktree"]).is_dir():
+            raise ValueError("worktree_reference_inspection_unavailable")
+        return any(overlaps(target, path) for target in scanner.inventory.paths), scanner.inventory
 
     def _inspect(self, path, task, retention_days, now, snapshot, *, plan=None):
         row = {"path": str(path), "kind": "managed_tmp", "task_ids": [path.name], "bytes": 0,
@@ -210,11 +164,13 @@ class TemporaryCollector:
                         artifact = Path(task["worktree"]) / artifact
                     if overlaps(artifact.resolve(), path):
                         reasons.append("explicit_artifact")
-            if (Path(task["worktree"]) / ".codex-gui-keep").exists():
+            protected = {Path(task["worktree"]), path, self.root, self.root.parent}
+            if any(has_keep(parent) for parent in protected):
                 reasons.append("keep_marker")
-            for parent in (path, self.root, self.root.parent):
-                if (parent / ".codex-gui-keep").exists():
-                    reasons.append("keep_marker")
+            if plan is not None:
+                plan.protected = protected
+                plan.probe = self.probe
+                plan.roots = {path, Path(task["worktree"])}
             seen = set()
             def walk(directory):
                 nonlocal latest
@@ -264,7 +220,10 @@ class TemporaryCollector:
             roots = {path, Path(task["worktree"])}
             busy, unknown = snapshot
             if not reasons and not unknown and not roots.intersection(busy):
-                if self._worktree_refers_to(path, task):
+                referenced, inventory = self._worktree_refers_to(path, task)
+                if plan is not None:
+                    plan.inventory = inventory
+                if referenced:
                     reasons.append("referenced_by_worktree")
             if unknown:
                 reasons.append("process_inspection_unavailable")
@@ -308,7 +267,7 @@ class TemporaryCollector:
             days = int(config.get("artifact_gc.retention_days", "5"))
             plan = RemovalPlan(path)
             check = self._inspect(path, current, days, time.time(), snapshot, plan=plan)
-            if (config.get("artifact_gc.auto_delete") != "true" or not check["candidate"]
+            if (days != retention_days or config.get("artifact_gc.auto_delete") != "true" or not check["candidate"]
                     or check.get("identity") != row.get("identity")):
                 row.update(candidate=False, reasons=check["reasons"] or ["changed_before_delete"])
                 continue
@@ -318,7 +277,7 @@ class TemporaryCollector:
                 continue
             final_plan = RemovalPlan(path)
             final = self._inspect(path, current, days, time.time(), final_usage, plan=final_plan)
-            if final != check or plan.entries != final_plan.entries or plan.owner != final_plan.owner:
+            if final != check or not plan.matches(final_plan):
                 row.update(candidate=False, reasons=final["reasons"] or ["changed_before_delete"])
                 continue
             try:
@@ -331,7 +290,7 @@ class TemporaryCollector:
                     remove_verified(path, self.root, row["identity"], plan=plan)
                 row["deleted"] = True
                 report["released_bytes"] += check["bytes"]
-            except (OSError, ValueError, sqlite3.Error) as error:
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
                 row.update(candidate=False, reasons=[f"delete_failed: {error}"])
                 report.update(status="partial", released_bytes_incomplete=True)
         report.update(total_bytes=sum(row["bytes"] for row in report["items"]),

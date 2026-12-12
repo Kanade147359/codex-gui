@@ -412,6 +412,13 @@ class Database:
         migrate(self)
 
     def _migrate(self) -> None:
+        # A pre-atomic save could have persisted a shorter retention period
+        # with the old permission. Never infer consent for that pair.
+        with self._lock, self._conn:
+            self._conn.execute("""UPDATE app_settings SET value = 'false'
+                WHERE key = 'artifact_gc.auto_delete' AND value = 'true'
+                AND NOT EXISTS (SELECT 1 FROM app_settings
+                    WHERE key = 'artifact_gc.policy_version' AND value = '1')""")
         for table, migrations in (("tasks", TASK_MIGRATIONS), ("turns", TURN_MIGRATIONS),
                                   ("attachments", [("kind", "TEXT NOT NULL DEFAULT 'image'"),
                                                    ("task_id", "TEXT"), ("sha256", "TEXT NOT NULL DEFAULT ''"),
@@ -1170,6 +1177,12 @@ class Database:
     def set_setting(self, key: str, value: str) -> None:
         self._execute("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 
+    def set_gc_policy(self, days: int, enabled: bool) -> None:
+        self._execute("""INSERT INTO app_settings (key, value) VALUES
+            ('artifact_gc.retention_days', ?), ('artifact_gc.auto_delete', ?),
+            ('artifact_gc.policy_version', '1')
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (str(days), json.dumps(enabled)))
+
     def delete_setting(self, key: str) -> None:
         self._execute("DELETE FROM app_settings WHERE key = ?", (key,))
 
@@ -1185,8 +1198,8 @@ class Database:
     def gc_delete_guard(self):
         """Serialize the last GC decision and removal with all SQLite writers.
 
-        Acquire after the launch gate. Never run Git, helpers or inventory scans
-        in this section. A failed lock acquisition must prevent removal.
+        Acquire after the launch gate and all Git/discovery passes. Keep the
+        reservation across the claim, process check, and removal or restore.
         """
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")

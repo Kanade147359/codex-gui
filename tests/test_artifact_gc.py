@@ -973,11 +973,18 @@ def test_removal_only_unlinks_validated_entries(environment, monkeypatch, race):
     def intervene(src, dest, **kwargs):
         if src == expected.name:
             injected.append(True)
+            # Race the actual parent descriptor, including after whole-tree
+            # detachment. The old public path must already be inaccessible.
+            assert not path.exists()
+            parent = kwargs["src_dir_fd"]
             if race == "swap":
-                original(expected, root / "saved")
-                expected.write_bytes(b"do not collect")
+                original(src, root / "saved", src_dir_fd=parent)
+                new_name = src
             else:
-                (expected.parent / "late.py").write_bytes(b"do not collect")
+                new_name = "late.py"
+            fd = os.open(new_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+            with os.fdopen(fd, "wb") as protected:
+                protected.write(b"do not collect")
         return original(src, dest, **kwargs)
 
     monkeypatch.setattr(os, "rename", intervene)
@@ -988,6 +995,8 @@ def test_removal_only_unlinks_validated_entries(environment, monkeypatch, race):
     assert report["released_bytes"] == 0
     protected = expected if race == "swap" else expected.parent / "late.py"
     assert protected.read_bytes() == b"do not collect"
+    if race == "swap":
+        assert (root / "saved").read_bytes() == b"x" * 8192
 
 
 def test_gc_final_decision_excludes_other_sqlite_writers(environment, monkeypatch):
@@ -1266,3 +1275,117 @@ def test_review_interrupted_policy_save_rolls_back(environment):
     with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
         service.configure(5, False)
     assert service.settings() == {"retention_days": 30, "auto_delete": True}
+
+
+def test_legacy_unpaired_auto_delete_is_held_across_restarts(environment):
+    settings, db, root, now, _ = environment
+    output = cache(root, now)
+    db.set_setting("artifact_gc.retention_days", "7")
+    db.set_setting("artifact_gc.auto_delete", "true")
+    for _ in range(2):
+        reopened = Database(settings.db_path)
+        try:
+            service = gc.ArtifactGC(settings.home, reopened)
+            assert service.settings() == {"retention_days": 7, "auto_delete": False}
+            for trigger in ("daily", "storage_pressure", "manual"):
+                with pytest.raises(ValueError, match="Enable automatic deletion"):
+                    service.run(False, trigger=trigger)
+            assert service.run()["released_bytes"] == 0 and output.is_dir()
+        finally:
+            reopened.close()
+
+
+@pytest.mark.parametrize("change", ["busy", "unknown", "keep", "link", "cargo", "reuse", "interrupt"])
+def test_claim_conflict_and_recovery(environment, monkeypatch, change):
+    settings, db, root, now, _ = environment
+    other = _other_task(environment)
+    target = cache(root, now)
+    identity = [target.stat().st_dev, target.stat().st_ino]
+    output = Path("debug/deps/libdemo.rlib")
+    config = other / ".cargo/config.toml"
+    config.parent.mkdir()
+    config.write_text("[build]\njobs = 2\n")
+    staged = []
+
+    def probe(roots):
+        if target.exists():
+            return set(), False
+        tree, = settings.worktrees_dir.glob(".gc-*/tree")
+        assert tree in roots and target in roots
+        staged.append(tree)
+        if change == "busy":
+            return {tree}, False
+        if change == "unknown":
+            return set(), True
+        if change == "interrupt":
+            raise KeyboardInterrupt
+        if change == "reuse":
+            target.mkdir()  # Ordinary rename would overwrite this empty directory.
+            staged.append(target.stat().st_ino)
+        if change == "keep":
+            (root / ".codex-gui-keep").touch()
+        if change == "link":
+            (other / "new").symlink_to(target / output)
+        if change == "cargo":
+            config.write_text(f'build.target-dir = "{target}"')
+        return set(), False
+
+    monkeypatch.setattr(gc, "process_usage", probe)
+    service = _collection(environment)
+    if change == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            service.run(False)
+        assert db.gc_history()[0]["status"] == "interrupted"
+    else:
+        result = service.run(False)
+        assert result["released_bytes"] == 0 and result["status"] == "partial"
+    assert staged
+    if change == "reuse":
+        assert target.stat().st_ino == staged[1] and not list(target.iterdir())
+        assert (staged[0] / output).read_bytes() == b"x" * 8192
+        assert json.loads((staged[0].parent / "origin.json").read_text()) == {
+            "path": str(target), "identity": identity}
+        assert str(staged[0].parent) in str(result["items"])
+    else:
+        assert (target / output).read_bytes() == b"x" * 8192
+        assert target.stat().st_ino == identity[1] and not staged[0].parent.exists()
+
+
+@pytest.mark.parametrize("kind", ["target", "scratch"])
+def test_crash_after_claim_never_replays_or_overwrites(environment, kind):
+    settings, db, root, now, _ = environment
+    if kind == "target":
+        target = cache(root, now)
+        managed, relative = settings.worktrees_dir, "debug/deps/libdemo.rlib"
+    else:
+        target = _scratch(settings, root)
+        managed, relative = target.parent, "scratch.bin"
+        (target / relative).write_bytes(b"x" * 8192)
+    service = _collection(environment)
+    worker = """
+import os, sys
+from app import artifact_gc as gc
+from app.database import Database
+from app.storage import TemporaryCollector
+from pathlib import Path
+home, database, now = sys.argv[1:]
+db = Database(Path(database))
+gc.time.time = lambda: float(now)
+def probe(roots):
+    if any(root.parent.name.startswith(".gc-") for root in roots):
+        os._exit(73)
+    return set(), False
+gc.process_usage = probe
+gc.ArtifactGC(home, db, TemporaryCollector(home, db, probe=probe).collect).run(False)
+"""
+    child = subprocess.run([sys.executable, "-c", worker, settings.home, settings.db_path, str(now)], timeout=30)
+    assert child.returncode == 73 and not target.exists()
+    recovery, = managed.glob(".gc-*")
+    assert json.loads((recovery / "origin.json").read_text())["path"] == str(target)
+    target.mkdir()
+    (target / "replacement").write_bytes(b"keep")
+    report = service.run(False)
+    assert db.gc_history()[1]["status"] == "interrupted"
+    assert any(e["reason"] == "gc_recovery_required" for e in report["discovery_errors"])
+    assert report["released_bytes"] == 0 and (target / "replacement").read_bytes() == b"keep"
+    assert (recovery / "tree" / relative).read_bytes() == b"x" * 8192

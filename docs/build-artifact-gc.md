@@ -113,27 +113,69 @@ collection gate prevents duplicate manual/daily runs without blocking dispatch
 for Dry Runs. These gates apply to GUI processes running this version; the
 standalone CLI is intentionally only an uncoordinated, read-only snapshot.
 
-Each deletion uses an in-memory list of verified files and directories.
-After a fresh process probe, GC repeats the eligibility and reference checks
-and requires the same list and metadata. A SQLite write reservation protects
-the final task, pending input and policy comparison through removal. This can
-delay other writes during large collections. Existing automatic deletion
-preferences cannot skip these checks.
+### Deletion boundary
 
-GC opens directories relative to parent descriptors without following links.
-Each file is moved to a private staging directory beneath the managed root
-and checked against the list before unlinking. Directories are removed only
-when empty. An unexpected entry or changed identity stops that removal.
-GC attempts to restore a mismatched file without overwriting its old name.
-If restoration is impossible, inspect the reported `.gc-*/entry` path manually.
-An interrupted operation may leave staged files. Previously removed files
-cannot be rolled back. The launch lock coordinates GUI jobs, but cannot freeze
-unrelated external writers. Keep deletion off when other writers may race GC.
-No Git worktree or branch operation is performed. Managed scratch uses the
-same gate and audit run. See [build storage](build-storage.md).
+All three triggers use the same eligibility policy and launch gate. Pressure
+does not shorten retention. GC checks managed worktrees, their nested output
+trees and the whole managed scratch root for reverse links and Cargo output
+paths. Only registered worktrees can supply build candidates. Both Cargo
+configuration names, ancestor directories and the GUI's Cargo home are covered.
+TOML tables, dotted keys and inline tables resolve relative to the parent of
+the configuration directory. Invalid TOML, includes, unresolved aliases,
+unsupported output templates, mounts and incomplete discovery stop collection.
 
-Settings reuse `app_settings` (`artifact_gc.retention_days`,
-`artifact_gc.auto_delete`). The idempotently created `artifact_gc_runs` table
+The collector binds the file list, device and inode, ownership, times, keep
+locations, Git index and reference sources to an in-memory plan. It requires
+two matching plans. The final SQLite write reservation serializes task,
+pending input and policy changes through the following steps. Other writers
+can wait during the process check and deletion.
+
+1. Refuse a non-owned or group/world-writable removal path. Create a private
+   mode-0700 directory under the same managed root. Flush the original path
+   and identity to `origin.json` before moving anything.
+2. Rename the **entire** directory into `tree` in one filesystem operation.
+   A user moving the original away first leaves GC without that name.
+   A replacement with another identity cannot pass the claim. No file is
+   unlinked via an open descriptor on the original task directory.
+3. Probe both names and the owner worktrees after detachment. Existing open
+   files and working directories can now appear under the staged path. The
+   observer compares PID membership, start times, UIDs, thread membership,
+   mount namespaces and mount tables across the observation. A clean exit can
+   trigger one fresh scan. Churn, missing evidence and busy roots stop removal.
+4. Check the staged inventory, original parent, remaining siblings, keep
+   markers, owner record and reverse-reference evidence. Only the detached
+   tree can be purged. Each file moves to `entry` for identity checking before
+   unlink. Only empty directories are removed. No recursive fallback exists.
+
+The exclusive GUI gate covers cooperating launches. The rename cuts off new
+lookups of the old path, which may be briefly absent even on an aborted claim.
+Neither procfs nor SQLite freezes unrelated users. Another same-UID writer can
+still act via an open descriptor, manipulate private staging, change a link or
+create a keep marker after the decision. Other users, external configuration,
+arbitrary path strings and processes outside the visible host are outside the
+guarantee. Use Dry Run only if external writers can race GC. A process snapshot
+cannot certify future inactivity. No Git worktree or branch is removed.
+
+### Interrupted collections
+
+GC tries an exclusive rename back into the unchanged parent. An occupied
+name, a changed parent or a platform without exclusive restore leaves the
+data in place for manual recovery. A crash can leave a partial tree. Previously
+unlinked bytes cannot be recovered by GC. The next run reports
+`gc_recovery_required` for leftover `.gc-*` directories in `worktrees` or
+`tmp/tasks` and blocks further deletion. It never replays a disk journal.
+Keep deletion disabled, stop competing writers, check the audit record and
+compare `origin.json` with the path and device/inode of `tree`. Preserve
+`entry` separately if present. Archive the entire recovery directory outside
+the managed roots before reconciling surviving files manually. Never overwrite
+a recreated destination or trust a journal alone as proof of ownership.
+
+### Settings and audit
+
+Retention and deletion permission share one SQLite statement with
+`artifact_gc.policy_version`. On upgrade an unversioned ON may reflect a
+torn save. The migration switches it to OFF and retains the duration. New
+atomic settings survive restarts. The idempotently created `artifact_gc_runs` table
 records mode, trigger, start/end, status, full report and released bytes. An
 unfinished previous run is marked interrupted by the next run. Partial removal
 errors are recorded, with `released_bytes_incomplete=true` rather than claiming
