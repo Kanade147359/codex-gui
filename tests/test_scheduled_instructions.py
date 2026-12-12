@@ -161,6 +161,44 @@ def test_no_dependencies_means_send_when_idle(db, make_manager):
     assert st(db, sid) == "running"
 
 
+def test_scheduled_dependency_revoked_during_storage_wait(db, make_manager, monkeypatch):
+    m = make_manager()
+    row(db, "x", thread=THREAD)
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    with monkeypatch.context() as patch:
+        patch.setattr(m, "_storage_check", lambda *a, **kw: {"can_start": False, "reason": "full"})
+        m.tick()
+        assert st(db, sid) == "ready" and db.get_task("x")["status"] == "completed"
+        settle(db, "a", "running")
+        db.set_status("a", "failed")
+    m.tick()
+    assert st(db, sid) == "blocked"
+    assert db.get_task("x")["codex_thread_id"] == THREAD and db.get_task("x")["status"] == "completed"
+
+
+def test_claimed_scheduled_instruction_rechecks_before_dispatch(db, make_manager):
+    m = make_manager()
+    row(db, "x", thread=THREAD)
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    m.tick()  # no loop yet, so the turn is queued with a thread reservation
+    assert st(db, sid) == "running"
+    settle(db, "a", "running")
+    starts = []
+    m._launch = lambda tid, turn: starts.append((tid, turn.resume_thread))
+
+    async def scenario():
+        m._tick_queue()
+        assert not starts and not db.get_task("x")["claimed_by"]
+        settle(db, "a", "completed")
+        m._tick_queue()
+        m._tick_queue()
+        assert starts == [("x", THREAD)]
+
+    go(scenario())
+
+
 def test_a_completed_dependency_that_runs_again_sends_nothing(db, make_manager):
     """ready is not a promise: the conditions are checked again inside the claim."""
     m = make_manager()

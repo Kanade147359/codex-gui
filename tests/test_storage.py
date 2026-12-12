@@ -806,6 +806,79 @@ def test_legacy_retry_crash_after_checkout_keeps_dependency_gate(git_repo, make_
     asyncio.run(scenario())
 
 
+def test_capacity_lost_while_waiting_for_checkout_lock(git_repo, make_manager, monkeypatch):
+    from app.task_manager import git
+    m = make_manager(max_concurrent=2)
+    original = git.create_worktree
+    checkouts = []
+    free = [True]
+    monkeypatch.setattr(m, "_storage_check", lambda *a, **kw: {"can_start": free[0], "reason": "full"})
+
+    async def consume(repo, wt, *args):
+        checkouts.append(str(wt))
+        await original(repo, wt, *args)
+        free[0] = False
+
+    monkeypatch.setattr(git, "create_worktree", consume)
+
+    async def scenario():
+        try:
+            with launch_guard(m.settings.home, exclusive=True):
+                tasks = [await m.create_task(repository=str(git_repo), prompt="ok") for _ in range(2)]
+            m._tick_queue()
+            assert len(m._jobs) == 2
+            await wait_for(lambda: not m._jobs)
+            assert len(checkouts) == 1
+            other, = [m.get(t["id"]) for t in tasks if t["worktree"] not in checkouts]
+            assert other["status"] == "queued" and not other["claimed_by"]
+            assert other["worktree_pending"] and other["retry_count"] == 0
+            free[0] = True
+            m._tick_queue()
+            await wait_for(lambda: all(m.get(t["id"])["status"] == "completed" for t in tasks))
+            assert sorted(checkouts) == sorted(t["worktree"] for t in tasks)
+        finally:
+            await m.shutdown()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_completed_deferred_checkout_reconciles_without_recreating(git_repo, make_manager, monkeypatch, mismatch):
+    from app.task_manager import git
+    first = make_manager(default_auto_retry=True, default_max_retries=2, retry_backoff_seconds=(3600,))
+    original = git.create_worktree
+    calls = []
+
+    async def crash(repo, path, branch, sha):
+        calls.append(branch)
+        await original(repo, path, "unrelated" if mismatch else branch, sha)
+        (Path(path) / "saved.txt").write_text("preserve")
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(git, "create_worktree", crash)
+
+    async def scenario():
+        with launch_guard(first.settings.home, exclusive=True):
+            task = await first.create_task(repository=str(git_repo), prompt="ok")
+        tid = task["id"]
+        first._tick_queue()
+        await wait_for(lambda: tid not in first._jobs)
+        assert first.get(tid)["worktree_pending"] and len(calls) == 1
+        await first.shutdown()
+        second = make_manager()
+        try:
+            second.recover()
+            assert second._start_retry(tid)
+            await wait_for(lambda: tid not in second._jobs)
+            assert calls == [task["branch"]]
+            done = second.get(tid)
+            assert done["status"] == ("failed" if mismatch else "completed")
+            assert bool(done["worktree_pending"]) == mismatch
+            assert (Path(task["worktree"]) / "saved.txt").read_text() == "preserve"
+        finally:
+            await second.shutdown()
+    asyncio.run(scenario())
+
+
 def test_concurrent_checkout_policy_migration(tmp_path, monkeypatch):
     import sqlite3
     import threading
