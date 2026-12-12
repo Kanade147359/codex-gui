@@ -6,10 +6,11 @@
   <title>{% block title %}Codex GUI{% endblock %}</title>
   <link rel="stylesheet" href="{{ static_url('style.css') if static_url is defined else '/static/style.css?v=20261005' }}">
 </head>
-<body data-page="{% block page %}{% endblock %}" {% block bodyattrs %}{% endblock %}>
+<body data-new-starts="{{ 'true' if request.app.state.settings.autopilot_new_starts else 'false' }}" data-page="{% block page %}{% endblock %}" {% block bodyattrs %}{% endblock %}>
   <header class="topbar">
     <a class="brand" href="/">Codex GUI</a>
-    <a href="/autopilot">Autopilot</a>
+    {% if request.app.state.settings.hiro_url %}<a href="{{ request.app.state.settings.hiro_url }}">HIRO</a>{% endif %}
+    <a href="/autopilot">Autopilot history</a>
     <a href="/storage">Storage</a>
     <a id="cli-notice" href="/#cli-updates" hidden></a>
     {% block topbar %}{% endblock %}

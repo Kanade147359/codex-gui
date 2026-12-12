@@ -257,11 +257,11 @@ def parse_line(line: str) -> dict:
     if stripped.startswith("{"):
         try:
             event = json.loads(stripped)
-        except ValueError:
-            event = None
-        if isinstance(event, dict):
-            etype, message = summarize_event(event)
-            return {"type": etype, "message": message, "event": event}
+            if isinstance(event, dict):
+                etype, message = summarize_event(event)
+                return {"type": etype, "message": message, "event": event}
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            pass  # Unexpected event shape: keep the original line and continue draining stdout.
     return {"type": "raw", "message": line.rstrip("\n"), "event": None}
 
 
