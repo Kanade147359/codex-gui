@@ -1,5 +1,6 @@
 """Migration freeze tests use only temporary task data and fake CLI providers."""
 import asyncio
+import json
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,7 +10,7 @@ from app.config import Settings
 from app.main import create_app
 from app.task_manager import TaskError, _Turn
 from autopilot_helpers import drive, install, plan
-from conftest import FakeRunner
+from conftest import FakeRunner, wait_for
 
 
 def test_freeze_default_and_explicit_environment_opt_in(tmp_path, monkeypatch):
@@ -64,6 +65,35 @@ def test_api_combined_start_is_atomic_and_draft_cannot_resume(settings, git_repo
         body["opt_in"] = False
         assert client.post("/api/autopilot/workflows", json=body).status_code == 400
         assert client.post(f"/api/autopilot/workflows/{identity}/start").status_code == 200
+
+
+def test_frozen_draft_cannot_claim_normal_task(make_manager, git_repo):
+    async def scenario():
+        manager = make_manager()
+        ap = install(manager)
+        manager.settings.autopilot_new_starts = False
+        manager.runner = FakeRunner()
+        try:
+            task = await manager.create_task(repository=str(git_repo), prompt="semantic MISSING")
+            tid = task["id"]
+            await wait_for(lambda: manager.get(tid)["status"] == "completed" and tid not in manager._jobs)
+            row = manager.db.get_task(tid)
+            assert row["task_outcome"] == "needs_review"
+            raw = plan(git_repo)
+            raw["nodes"][0].update(task_id=tid, contract=json.loads(row["completion_contract"]))
+            preview = await ap.dry_run(raw)
+            with pytest.raises(ValueError, match="frozen"):
+                await ap.register(raw, preview["input_digest"])
+            assert not ap.ledger.rows("workflows")
+            assert ap.ledger.node_for_task(tid) is None
+            assert ap.can_dispatch(tid)
+            await manager.send_instruction(tid, "ok continue")
+            await wait_for(lambda: manager.get(tid)["status"] == "completed" and tid not in manager._jobs)
+            assert manager.get(tid)["codex_thread_id"] == row["codex_thread_id"]
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(scenario())
 
 
 def test_direct_controller_gate_and_existing_workflow_continuation(make_manager, git_repo):

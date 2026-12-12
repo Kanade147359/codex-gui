@@ -115,6 +115,9 @@ class Autopilot:
         preview = await self.dry_run(raw)
         if preview["input_digest"] != expected_digest:
             raise ValueError("dry-run digest changed; inspect the new plan before Start")
+        # A draft takes ownership of linked tasks even if it is never started.
+        if any(node.get("task_id") for node in preview["plan"]["nodes"]):
+            self.require_new_start()
         return self.ledger.register(preview["plan"])
 
     async def control(self, workflow_id, action):
