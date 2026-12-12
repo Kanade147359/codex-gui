@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 from .artifact_gc import (DATABASE_SUFFIXES, DAY, SOURCE_SUFFIXES, TERMINAL, check_mounts, check_removal_path,
-                          RemovalPlan, Scanner, has_keep, iso, overlaps, plain_path, process_usage, remove_verified, task_times)
+                          RemovalPlan, Scanner, collect_verified, has_keep, iso, overlaps, plain_path, process_usage, remove_verified, task_times)
 
 GIB = 1024 ** 3
 WAIT_PREFIX = "Waiting for storage: "
@@ -294,13 +294,9 @@ class TemporaryCollector:
                 row.update(candidate=False, reasons=final["reasons"] or ["changed_before_delete"])
                 continue
             try:
-                with self.db.gc_delete_guard():
-                    latest_config = self.db.get_settings("artifact_gc.")
-                    if (self.db.gc_tasks() != inventory or latest_config.get("artifact_gc.auto_delete") != "true"
-                            or latest_config.get("artifact_gc.retention_days", "5") != str(days)):
-                        row.update(candidate=False, reasons=["changed_before_delete"])
-                        continue
-                    remove_verified(path, self.root, row["identity"], plan=plan)
+                if not collect_verified(self.db, inventory, days, plan, self.root, row["identity"], remove_verified):
+                    row.update(candidate=False, reasons=["changed_before_delete"])
+                    continue
                 row["deleted"] = True
                 report["released_bytes"] += check["bytes"]
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:

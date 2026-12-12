@@ -691,6 +691,7 @@ class RemovalPlan:
         self.protected = set()
         self.roots = set()
         self.claimed = False
+        self.staging = None
 
     def matches(self, other):
         return (self.entries == other.entries and self.owner == other.owner
@@ -875,7 +876,7 @@ def _siblings(path, root, location):
 
 
 def remove_verified(path, root, identity, *, plan=None):
-    """Detach one complete tree before any unlink. Never drain an old task FD."""
+    """Commit the reversible namespace change under the DB reservation."""
     check_mounts(path, root)
     relative = path.relative_to(root)
     if not relative.parts or ".." in relative.parts or not root.is_absolute():
@@ -883,10 +884,27 @@ def remove_verified(path, root, identity, *, plan=None):
     with _directory(path.parent) as parent:
         info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         if ([info.st_dev, info.st_ino] != identity or not stat.S_ISDIR(info.st_mode)
-                or plan is None or plan.path != path or not plan.inventory or not plan.probe):
+                or plan is None or plan.path != path or plan.staging is None):
             raise ValueError("artifact_changed")
-        parent_info = os.fstat(parent)
+        plan.verify(path, info)
         check_removal_path(path, root)
+        plan.check_protection()
+        os.rename(path.name, "tree", src_dir_fd=parent, dst_dir_fd=plan.staging)
+        plan.claimed = True
+
+
+def collect_verified(db, tasks, days, plan, root, identity, claim):
+    """Reserve only the claim and the final decision, never a walk or purge."""
+    def eligible():
+        config = db.get_settings("artifact_gc.")
+        return (config.get("artifact_gc.auto_delete") == "true"
+                and config.get("artifact_gc.retention_days", "5") == str(days)
+                and db.gc_tasks() == tasks)
+
+    path = plan.path
+    check_mounts(path, root)
+    with _directory(path.parent) as parent:
+        parent_info = os.fstat(parent)
         _walk_plan(parent, path, plan)
     location = root / (".gc-" + secrets.token_hex(16))
     tree = location / "tree"
@@ -894,14 +912,15 @@ def remove_verified(path, root, identity, *, plan=None):
     plan.inventory.validate()
     plan.check_protection()
     with _directory(root) as managed, _staging(managed, location, path, identity) as staging:
-        with _directory(path.parent) as parent:
-            if not os.path.samestat(parent_info, os.fstat(parent)):
-                raise ValueError("artifact_parent_changed")
-            plan.inventory.validate(changed_parents=(root,))
-            plan.check_protection()
-            os.rename(path.name, "tree", src_dir_fd=parent, dst_dir_fd=staging)
+        plan.inventory.validate(changed_parents=(root,))
         try:
-            plan.claimed = True
+            plan.staging = staging
+            with db.gc_delete_guard():
+                if not eligible():
+                    return False
+                if not os.path.samestat(parent_info, path.parent.lstat()):
+                    raise ValueError("artifact_parent_changed")
+                claim(path, root, identity, plan=plan)
             moved = os.stat("tree", dir_fd=staging, follow_symlinks=False)
             # Only ctime may change on the root directory rename.
             if plan.signature(moved)[:-1] != plan.entries[path][:-1]:
@@ -920,8 +939,18 @@ def remove_verified(path, root, identity, *, plan=None):
                     or not os.path.samestat(path.parent.lstat(), parent_info)
                     or _siblings(path, root, location) != siblings):
                 raise ValueError("artifact_parent_changed")
+            # Until this decision, concurrent task, input and policy changes
+            # can still veto removal. After it, the old path is already gone.
+            with db.gc_delete_guard():
+                if not eligible():
+                    raise ValueError("changed_during_claim")
+                plan.check_protection()
+                plan.verify(path, os.stat("tree", dir_fd=staging, follow_symlinks=False))
             _walk_plan(staging, path, plan, staging, location / "entry", entry="tree")
+            return True
         except BaseException:
+            if not plan.claimed:
+                raise
             # Interruptions and conflicts may leave a partial tree. Restore
             # only into its unchanged parent and only if the name is vacant.
             with _directory(path.parent) as parent:
@@ -946,9 +975,12 @@ class ArtifactGC:
         self.db.set_gc_policy(retention_days, bool(auto_delete))
         return {"retention_days": retention_days, "auto_delete": bool(auto_delete)}
 
-    def due(self):
+    def due(self, interval=DAY):
         rows = self.db.gc_history_metadata(1)
-        return not rows or time.time() - stamp(rows[0]["started_at"]) >= DAY
+        if not rows:
+            return True
+        last = stamp(rows[0]["started_at"])
+        return last is not None and time.time() - last >= interval
 
     def run(self, dry_run=True, trigger="manual"):
         with launch_guard(self.home, exclusive=True, filename="artifact-gc-run.lock") as acquired:
@@ -964,7 +996,8 @@ class ArtifactGC:
             config = self.settings()
             if not dry_run and not config["auto_delete"]:
                 raise ValueError("Enable automatic deletion in settings before deleting artifacts")
-            if trigger == "daily" and not self.due():
+            if ((trigger == "daily" and not self.due())
+                    or (trigger == "storage_pressure" and not self.due(3600))):
                 return {"status": "not_due"}
             run_id = self.db.gc_start(dry_run, trigger)
             token = last_observation.set(None)
@@ -1011,11 +1044,10 @@ class ArtifactGC:
                             row.update(candidate=False, reasons=["changed_before_delete"])
                             continue
                         try:
-                            with self.db.gc_delete_guard():
-                                if self.db.gc_tasks() != scanner.tasks or self.settings() != config:
-                                    row.update(candidate=False, reasons=["changed_before_delete"])
-                                    continue
-                                remove_verified(path, scanner.root, row["identity"], plan=plan)
+                            if not collect_verified(self.db, scanner.tasks, scanner.retention_days, plan,
+                                                    scanner.root, row["identity"], remove_verified):
+                                row.update(candidate=False, reasons=["changed_before_delete"])
+                                continue
                             row["deleted"] = True
                             report["released_bytes"] += check["bytes"]
                         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:

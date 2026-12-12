@@ -6,7 +6,7 @@ Independent approval of the revised head is a separate decision.
 
 | Finding | Change | Focused regression |
 | --- | --- | --- |
-| P1.1 Pending inputs | Include unbound Artifact requests in the source snapshot. Compare again under a SQLite write reservation held through removal. A committed attachment releases the hold. | `test_pending_input_survives_gc` covers storage, dependency and final-probe registration. `test_gc_final_decision_excludes_other_sqlite_writers` uses a second connection. |
+| P1.1 Pending inputs | Include unbound Artifact requests in the source snapshot. Compare under SQLite write reservations at detachment and the purge decision. A committed attachment releases the hold. | `test_pending_input_survives_gc` covers storage, dependency and final-probe registration. `test_gc_final_decision_excludes_other_sqlite_writers` uses a second connection. |
 | P1.2 Late content | Freeze an in-memory list of names and identities before the last probe. Recheck contents, references and ownership, claim only listed files in private staging and remove only empty directories. | Both `test_late_protected_*` cases, `test_removal_only_unlinks_validated_entries` and `test_scratch_owner_replaced_during_probe_is_not_authority`. |
 | P1.3 Hidden reverse links | Continue reference discovery in pruned output subtrees. Missing, unreadable, mounted or unresolved sources prevent deletion. | `test_hidden_reverse_reference_from_other_target_preserves_kbuild` |
 | P2.1 PID scope | Require initial Linux PID and user namespaces, visible procfs and a successfully observed caller process. A saved delete preference cannot bypass this. | `test_init_name_never_suffices_for_process_visibility` |
@@ -57,6 +57,21 @@ Build and scratch previews apply the same permission rules as removal.
 ```sh
 python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py \
   -k 'pressure_gc_accepts or shares_a_single or build_preparation_does or permissions_excluded or admission_counts_claimed'
+```
+
+## Independent review of 77dbc50
+
+Seven cases in `dd0aa9a` reproduced one P1 and three P2 issues. Both
+collectors allow reads during the post-claim probe and physical purge. A
+policy change during the probe restores the tree. A local observation can
+exceed the helper request limit. Busy workers avoid an immediate reschedule
+and staggered workers recheck pressure eligibility under the collection lock.
+The parallel-execution regression now waits for three distinct positive PIDs
+because compiler discovery can still be in progress when task creation returns.
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py tests/test_gc_processes.py \
+  -k 'staggered_pressure or busy_pressure or database_available_during or local_observation_is_not'
 ```
 
 ## Previous verification

@@ -30,7 +30,7 @@ from .appserver import CLOSED, AppServerClient, AppServerError
 from .codex_login import CodexLogin
 from .codex_runner import WEB_SEARCH_MODES, CodexRunner, approval_params, nested, task_config, terminate_process
 from .attachments import AttachmentError, AttachmentStore
-from .artifact_gc import ArtifactGC, launch_guard, stamp
+from .artifact_gc import ArtifactGC, launch_guard
 from .build_environment import BuildEnvironment
 from .storage import StorageGuard, TemporaryCollector, WAIT_PREFIX
 from .config import Settings
@@ -1845,9 +1845,15 @@ class TaskManager:
             raise TaskError("Build artifact GC is already running or shutting down", 409, "gc_busy")
         self._gc_job = asyncio.create_task(asyncio.to_thread(self.artifact_gc.run, dry_run, trigger))
         def finished(job):
-            if not job.cancelled() and job.exception() is not None:
+            if job.cancelled():
+                return
+            if job.exception() is not None:
                 logger.error("build artifact GC failed: %s", job.exception())
-            self.scheduler.wake()
+                return
+            # Busy workers leave history unchanged. Retry on the ordinary
+            # scheduler interval instead of spinning on the held gate.
+            if job.result().get("status") not in {"busy", "not_due"}:
+                self.scheduler.wake()
         self._gc_job.add_done_callback(finished)
         return self._gc_job
 
@@ -1863,9 +1869,7 @@ class TaskManager:
         elif self.artifact_gc.settings()["auto_delete"] and not self._storage_check()["can_start"]:
             # Pressure may justify a scan before the next daily run. Never relax
             # retention/protection rules, or repeatedly walk hundreds of GiB.
-            rows = self.db.gc_history_metadata(1)
-            last = stamp(rows[0]["started_at"]) if rows else None
-            if last is not None and time.time() - last >= 3600:
+            if self.artifact_gc.due(3600):
                 self.start_artifact_gc(dry_run=False, trigger="storage_pressure")
 
     # ---------- scheduled instructions (a follow-up turn for an existing thread, after other tasks) ----------

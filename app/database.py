@@ -1212,8 +1212,8 @@ class Database:
     def gc_delete_guard(self):
         """Serialize the last GC decision and removal with all SQLite writers.
 
-        Acquire after the launch gate and all Git/discovery passes. Keep the
-        reservation across the claim, process check, and removal or restore.
+        Use short reservations for the reversible rename and the decision to
+        purge the detached tree. Run process and filesystem walks outside.
         """
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")

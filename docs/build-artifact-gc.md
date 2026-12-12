@@ -116,7 +116,9 @@ standalone CLI is intentionally only an uncoordinated, read-only snapshot.
 ### Deletion boundary
 
 All three triggers use the same eligibility policy and launch gate. Pressure
-does not shorten retention. GC checks managed worktrees, their nested output
+does not shorten retention. The worker rechecks the hourly pressure or daily
+interval after acquiring the run lock. A busy gate leaves history unchanged
+and waits for the normal scheduler tick. GC checks managed worktrees, their nested output
 trees and the whole managed scratch root for reverse links and Cargo output
 paths. Only registered worktrees can supply build candidates. Both Cargo
 configuration names, ancestor directories and the GUI's Cargo home are covered.
@@ -126,9 +128,9 @@ unsupported output templates, mounts and incomplete discovery stop collection.
 
 The collector binds the file list, device and inode, ownership, times, keep
 locations, Git index and reference sources to an in-memory plan. It requires
-two matching plans. The final SQLite write reservation serializes task,
-pending input and policy changes through the following steps. Other writers
-can wait during the process check and deletion.
+two matching plans. Two short SQLite write reservations protect the rename
+and the decision to purge. Recursive walks, process observation and physical
+deletion run outside the database lock. The launch gate stays held.
 
 1. Refuse a non-owned or group/world-writable removal path. Create a private
    mode-0700 directory under the same managed root. Flush the original path
@@ -142,9 +144,14 @@ can wait during the process check and deletion.
    observer compares PID membership, start times, UIDs, thread membership,
    mount namespaces and mount tables across the observation. A clean exit can
    trigger one fresh scan. Churn, missing evidence and busy roots stop removal.
+   The 4,096-root transport limit applies only to the optional helper. Larger
+   local scans still require complete visibility.
 4. Check the staged inventory, original parent, remaining siblings, keep
-   markers, owner record and reverse-reference evidence. Only the detached
-   tree can be purged. Each file moves to `entry` for identity checking before
+   markers, owner record and reverse-reference evidence. A task, pending input
+   or settings change committed during verification vetoes the purge. Once
+   the second reservation ends, the original name is absent and later requests
+   cannot recover the retired data. Only the detached tree can be purged.
+   Each file moves to `entry` for identity checking before
    unlink. Only empty directories are removed. No recursive fallback exists.
 
 The exclusive GUI gate covers cooperating launches. The rename cuts off new

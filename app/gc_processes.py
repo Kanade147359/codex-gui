@@ -408,8 +408,8 @@ def observe(roots, uid, proc_root=Path("/proc"), *, _retry_exit=True):
             "errors": errors}
 
 
-def _roots(values):
-    if not isinstance(values, list) or len(values) > MAX_ROOTS:
+def _roots(values, *, local=False):
+    if not isinstance(values, list) or (not local and len(values) > MAX_ROOTS):
         raise ValueError("invalid_roots")
     roots = []
     for value in values:
@@ -479,7 +479,7 @@ def _helper_snapshot(roots):
 def inspect_usage(roots):
     local = observe(roots, os.getuid())
     local["source"] = "local"
-    if (not local["unknown"] or os.environ.get("CODEX_GUI_GC_PROCESS_HELPER") != "1"
+    if (not local["unknown"] or len(roots) > MAX_ROOTS or os.environ.get("CODEX_GUI_GC_PROCESS_HELPER") != "1"
             or local.get("permission_denied") is not True):
         return local
     try:
@@ -501,7 +501,7 @@ def inspect_usage(roots):
 
 def process_usage(roots):
     try:
-        roots = _roots(sorted({str(root) for root in roots}))
+        roots = _roots(sorted({str(root) for root in roots}), local=True)
         result = inspect_usage(roots)
         last_observation.set({"source": result["source"], "unknown": result["unknown"],
                               "helper_failed": any(e["reason"] == "helper_unavailable" for e in result["errors"])})
