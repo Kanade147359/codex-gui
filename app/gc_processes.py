@@ -211,7 +211,9 @@ def _process_paths(proc, environment):
             major, minor = fields[3].split(b":")
             if not re.fullmatch(rb"[0-9a-f]+-[0-9a-f]+", fields[0]):
                 raise ValueError("unmapped_process_reference")
-            mappings[(path, (int(major, 16), int(minor, 16)), int(fields[4]))] = fields[0].decode()
+            # maps pads low addresses with zeros. map_files uses unpadded hex.
+            region = "-".join(f"{int(address, 16):x}" for address in fields[0].split(b"-"))
+            mappings[(path, (int(major, 16), int(minor, 16)), int(fields[4]))] = region
     for value in _read(proc / "environ").split(b"\0"):
         if value.startswith(ENV_PATHS):
             ref = os.fsdecode(value.split(b"=", 1)[1])
@@ -259,20 +261,27 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
         mounts, by_id = mounts_by_namespace[namespace]
         environment = set()
         references, descriptors, mappings = _process_paths(thread, environment)
+        mapping_error = None
         for (path, device, inode), region in mappings.items():
             if device not in mapped:
                 continue
             # A lazy unmount can make maps report a path relative to the
             # detached mount. Confirm the kernel identity in the process view.
             # A privileged observer never resolves caller-controlled paths.
-            if os.geteuid() == 0:
-                descriptors.add((path, _magic_mount_id(thread / "map_files" / region)))
-            else:
-                if ".." in Path(path).parts:
-                    raise ValueError("unmapped_process_reference")
-                info = (thread / "root" / path.lstrip("/")).stat()
-                if ((os.major(info.st_dev), os.minor(info.st_dev)) != device or info.st_ino != inode):
-                    raise ValueError("unmapped_process_reference")
+            try:
+                if os.geteuid() == 0:
+                    descriptors.add((path, _magic_mount_id(thread / "map_files" / region)))
+                else:
+                    if ".." in Path(path).parts:
+                        raise ValueError("unmapped_process_reference")
+                    info = (thread / "root" / path.lstrip("/")).stat()
+                    if ((os.major(info.st_dev), os.minor(info.st_dev)) != device or info.st_ino != inode):
+                        raise ValueError("unmapped_process_reference")
+            except (OSError, ValueError) as error:
+                # Report an incomplete snapshot after recording positive
+                # evidence, even if access to map_files is restricted.
+                mapping_error = error
+                break
         unresolved = False
         for raw in environment:
             # Only the unprivileged local observer may resolve environment
@@ -314,6 +323,8 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
                 fs_path = os.path.dirname(fs_path)
         if unmapped:
             raise ValueError("unmapped_process_reference")
+        if mapping_error is not None:
+            raise mapping_error
         if unresolved and len(busy) != root_count:
             raise ValueError("unresolved_build_reference")
 

@@ -164,7 +164,7 @@ class TaskManager:
         self._active_turns: dict[str, dict] = {}   # task id -> {"thread", "turn"} of the turn being run (app-server)
         self._completion_locks: dict[str, asyncio.Lock] = {}
         self._stop_requested: set[str] = set()
-        self._shutdown_checkouts: set[str] = set()
+        self._shutdown_starts: set[str] = set()
         self._stop_deadline: dict[str, float] = {}
         self._repo_locks: dict[str, asyncio.Lock] = {}
         self._shutting_down = False
@@ -793,7 +793,7 @@ class TaskManager:
                 self._procs.pop(task_id, None)
                 self._active_turns.pop(task_id, None)
                 self._stop_requested.discard(task_id)
-                self._shutdown_checkouts.discard(task_id)
+                self._shutdown_starts.discard(task_id)
                 self._guard_stops.pop(task_id, None)
                 self._stop_deadline.pop(task_id, None)
                 self._attempts.pop(task_id, None)
@@ -816,11 +816,11 @@ class TaskManager:
         return True
 
     def _requeue_start(self, task_id, turn, log, result, detail):
-        if task_id in self._stop_requested and task_id not in self._shutdown_checkouts:
+        if task_id in self._stop_requested and task_id not in self._shutdown_starts:
             self._settle(task_id, log, turn, "stopped")
             return
-        if task_id in self._shutdown_checkouts:
-            detail = "Waiting to resume first launch after shutdown."
+        if task_id in self._shutdown_starts:
+            detail = "Waiting to submit the pending turn after shutdown."
         self._end_attempt(task_id, result, turn)
         if self.get(task_id)["status"] == "queued":
             self.db.release_claim(task_id)
@@ -835,11 +835,10 @@ class TaskManager:
     def _cancel_before_launch(self, task_id, turn, log):
         if task_id not in self._stop_requested:
             return False
-        if task_id in self._shutdown_checkouts:
+        if task_id in self._shutdown_starts:
             self._requeue_start(task_id, turn, log, "shutdown", "")
         else:
-            interrupted = self._shutting_down and not turn.first_launch
-            self._settle(task_id, log, turn, "interrupted" if interrupted else "stopped")
+            self._settle(task_id, log, turn, "stopped")
         return True
 
     async def _prepare(self, task_id: str, log: TaskLog, turn: _Turn) -> bool:
@@ -1770,13 +1769,14 @@ class TaskManager:
         for task_id in list(self._jobs):
             task = self.db.get_task(task_id)
             if task and task["status"] in ACTIVE_STATUSES:
-                if (task_id not in self._stop_requested and task["status"] in ("queued", "starting")
-                        and (task["worktree_pending"] or self._pending_turn(task).first_launch)):
+                # Only the code before submission may requeue the pending
+                # turn. Once spawn or turn/start is in flight, never replay it.
+                if task_id not in self._stop_requested and task["status"] in ("queued", "starting"):
                     if task["status"] == "queued":
                         self._jobs[task_id].cancel()
                         self.db.release_claim(task_id)
                         continue
-                    self._shutdown_checkouts.add(task_id)
+                    self._shutdown_starts.add(task_id)
                 try:
                     await self.stop(task_id)
                 except TaskError:

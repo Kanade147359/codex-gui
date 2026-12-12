@@ -224,6 +224,7 @@ def test_scheduled_dependency_revoked_between_claim_and_job_start(db, make_manag
 def test_shutdown_before_scheduled_submission_keeps_reservation(db, make_manager, tmp_path, monkeypatch,
                                                                backend, explicit_stop):
     import threading
+    from app.artifact_gc import launch_guard
     first = make_manager(backend=backend)
     row(db, "x", thread=THREAD, worktree=str(tmp_path))
     row(db, "a")
@@ -263,7 +264,10 @@ def test_shutdown_before_scheduled_submission_keeps_reservation(db, make_manager
                 return
             assert db.get_task("x")["status"] == "queued"
             assert db.get_task("x")["pending_turn"] == original and st(db, sid) == "running"
-            settle(db, "a", "running")
+            # Simulate a prerequisite launched by another instance without
+            # dispatching the transient queued fixture on this manager.
+            with launch_guard(second.settings.home, exclusive=True):
+                settle(db, "a", "running")
             second.tick()
             assert not launches
             settle(db, "a", "completed")

@@ -241,6 +241,26 @@ python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py tests/test_a
   -k 'external_bind_reverse or stop_during_git_add or revoked_scheduled_owner or T11_scheduled'
 ```
 
+## Independent review of 833ff06
+
+The isolated mount check and independent review identified two P2
+observation problems. Three failures in `7c897b4` cover zero-padded
+addresses in Linux maps and loss of positive FD evidence when a mapping
+cannot be verified. The observer now uses unpadded map_files names and
+reports both known use and incomplete visibility.
+
+Four failures in `bd321ab` reproduced a P1 shutdown issue on both
+backends. Shutdown queues an unsubmitted turn with its prompt, speed,
+thread and instruction reservation intact. The restarted manager waits
+for prerequisite success and dispatches once. Explicit Stop remains final.
+The test simulates a prerequisite running elsewhere while holding the
+launch gate so the recorder only observes the scheduled target.
+
+```sh
+python -m pytest -q tests/test_gc_processes.py tests/test_scheduled_instructions.py \
+  -k 'padded_mapping or shutdown_before_scheduled'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed
