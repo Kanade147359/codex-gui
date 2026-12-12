@@ -1096,6 +1096,49 @@ class Database:
 
     # ---------- turns (token usage) ----------
 
+    def recommendation_samples(self, since: str, until: str, retry_triggers: tuple) -> list[dict]:
+        """One gate outcome per task. Aggregate attempts and usage separately to avoid a cross product."""
+        with self._lock:
+            rows = self._conn.execute(f"""
+                WITH recent AS (
+                    SELECT id, model, reasoning_effort, task_outcome, evidence_result,
+                           substr(trim(prompt), 1, 512) AS beginning, length(trim(prompt)) AS size
+                    FROM tasks
+                    WHERE status = 'completed' AND completion_pending = 0 AND manual_override = 0
+                      AND outcome_source != 'legacy' AND completion_checked_at BETWEEN ? AND ?
+                ), usage AS (
+                    SELECT t.task_id, count(*) AS turns,
+                           min(t.model) AS model, min(t.reasoning_effort) AS effort,
+                           count(DISTINCT coalesce(t.model, '')) AS models,
+                           count(DISTINCT coalesce(t.reasoning_effort, '')) AS efforts,
+                           sum(input_tokens) AS input_tokens, sum(cached_input_tokens) AS cached_input_tokens,
+                           sum(output_tokens) AS output_tokens,
+                           CASE WHEN count(reasoning_output_tokens) = count(*)
+                                THEN sum(reasoning_output_tokens) END AS reasoning_output_tokens,
+                           min(input_tokens >= cached_input_tokens AND cached_input_tokens >= 0
+                               AND output_tokens >= 0) AS valid
+                    FROM recent r JOIN turns t ON t.task_id = r.id GROUP BY t.task_id
+                ), runs AS (
+                    SELECT a.task_id, count(*) AS attempts,
+                           sum(trigger_kind IN ({", ".join("?" for _ in retry_triggers)})) AS retries,
+                           min(nullif(a.reasoning_effort, 'default')) AS min_effort,
+                           max(nullif(a.reasoning_effort, 'default')) AS max_effort,
+                           CASE WHEN min(coalesce(julianday(finished_at) - julianday(started_at), -1)) >= 0
+                                THEN round(sum(julianday(finished_at) - julianday(started_at)) * 86400) END AS seconds
+                    FROM recent r JOIN task_attempts a ON a.task_id = r.id GROUP BY a.task_id
+                )
+                SELECT r.beginning, r.size, coalesce(u.model, r.model) AS model,
+                       coalesce(u.effort, r.reasoning_effort) AS effort,
+                       r.task_outcome = 'success' AND evidence_result = 'PASS' AS passed,
+                       a.retries, a.seconds, u.turns = a.attempts AND u.valid AS measured,
+                       u.input_tokens, u.cached_input_tokens, u.output_tokens, u.reasoning_output_tokens
+                FROM recent r LEFT JOIN usage u ON u.task_id = r.id LEFT JOIN runs a ON a.task_id = r.id
+                WHERE (u.turns IS NULL OR (u.models = 1 AND u.efforts = 1))
+                  AND (a.min_effort IS NULL OR (a.min_effort = a.max_effort
+                       AND a.min_effort = coalesce(u.effort, r.reasoning_effort)))
+                """, (since, until, *retry_triggers)).fetchall()
+        return [dict(row) for row in rows]
+
     def add_turn(self, **fields) -> dict:
         unknown = set(fields) - set(TURN_COLUMNS)
         if unknown or "task_id" not in fields:

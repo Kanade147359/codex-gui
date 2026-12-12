@@ -31,7 +31,7 @@
 
 注意: このマシンの `~/.codex/config.toml` は `model = "gpt-6-sol"`、`model_reasoning_effort = "high"` です。
 そのため「Codex default」を選ぶと **high** になります。GUI は reasoning を既定で `Low` と明示的に指定します（`Auto` を選ぶと Codex 側の既定）。
-GUI は `gpt-6.1-sol` を **この codex が一覧に出しているときだけ** 推奨モデルにします（`CODEX_GUI_PREFERRED_MODEL` で変更可）。
+現在の [Recommended model](../README.ja.md#recommended-model) は CLI の一覧と実測値から動的に決定します。`CODEX_GUI_PREFERRED_MODEL` は手動の初期選択に使います。
 
 ## app-server の使い方（GUI が実際に使っているもの）
 

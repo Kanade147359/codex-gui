@@ -147,6 +147,11 @@ a.button:hover { border-color: var(--accent); text-decoration: none; }
 /* control center */
 .center h1 { font-size: 20px; }
 .defaults { margin: 4px 0 14px; }
+.recommendation { border-left: 3px solid var(--accent); padding: 6px 10px; background: var(--panel); margin: 8px 0; overflow-wrap: anywhere; }
+.recommendation strong { color: var(--accent); }
+.recommendation details, .recommendation li { margin-top: 4px; }
+.recommendation ul { margin: 0; padding-left: 18px; }
+dialog .model-row label { min-width: 0; }
 .usage-box { margin-bottom: 18px; max-width: 760px; }
 details.usage-box > summary { color: var(--text); }
 details.usage-box > summary h2 { display: inline; }
