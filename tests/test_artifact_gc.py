@@ -1389,3 +1389,16 @@ gc.ArtifactGC(home, db, TemporaryCollector(home, db, probe=probe).collect).run(F
     assert any(e["reason"] == "gc_recovery_required" for e in report["discovery_errors"])
     assert report["released_bytes"] == 0 and (target / "replacement").read_bytes() == b"keep"
     assert (recovery / "tree" / relative).read_bytes() == b"x" * 8192
+
+
+@pytest.mark.parametrize("entry", ["file", "directory", "ancestor"])
+def test_shared_cache_permissions_excluded_in_preview(environment, entry):
+    settings, db, root, now, _ = environment
+    target = cache(root, now)
+    path = {"file": target / ".rustc_info.json", "directory": target / "debug", "ancestor": root}[entry]
+    path.chmod(path.stat().st_mode | 0o002)
+    service = _collection(environment)
+    for dry in (True, False):
+        result = service.run(dry)
+        assert result["candidate_count"] == result["released_bytes"] == 0
+        assert result["status"] == "completed" and target.exists()

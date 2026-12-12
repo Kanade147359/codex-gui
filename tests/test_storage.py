@@ -566,3 +566,120 @@ def test_scratch_owner_replaced_during_probe_is_not_authority(scratch):
     collector.probe = probe
     assert collector.collect(False, 5)["released_bytes"] == 0
     assert payload.is_dir()
+
+
+def test_pressure_gc_accepts_saved_utc_suffix_on_python310(make_manager, monkeypatch):
+    from app import task_manager
+    from datetime import datetime
+
+    class LegacyDatetime(datetime):
+        @classmethod
+        def fromisoformat(cls, value):
+            if value.endswith("Z"):
+                raise ValueError("unsupported UTC suffix")
+            return super().fromisoformat(value)
+
+    m = make_manager()
+    m.artifact_gc.configure(5, True)
+    run = m.db.gc_start(True, "daily")
+    m.db.gc_finish(run, {"status": "completed"})
+    saved = m.db.gc_history_metadata(1)[0]["started_at"]
+    assert saved.endswith("Z")
+    monkeypatch.setattr(task_manager, "datetime", LegacyDatetime)
+    monkeypatch.setattr(m, "_storage_check", lambda: {"can_start": False})
+    calls = []
+    monkeypatch.setattr(m, "start_artifact_gc", lambda **kwargs: calls.append(kwargs))
+
+    async def scenario():
+        initial = time.time()
+        for elapsed in (60, 7200, 90000):
+            monkeypatch.setattr(time, "time", lambda: initial + elapsed)
+            m._tick_artifact_gc()
+        assert calls == [{"dry_run": False, "trigger": "storage_pressure"},
+                         {"dry_run": False, "trigger": "daily"}]
+    asyncio.run(scenario())
+
+
+def test_scratch_preview_shares_a_single_reverse_inventory(scratch, monkeypatch):
+    from app import artifact_gc
+    collector, db, payload, owner = scratch
+    tasks = [db.task]
+    for name in ("two", "three"):
+        other = payload.parent / name
+        other.mkdir()
+        (other / "payload").write_bytes(b"abc")
+        wt = Path(db.task["worktree"]).parent / name
+        wt.mkdir()
+        tasks.append(dict(db.task, worktree=str(wt), id=name))
+        record = dict(json.loads(owner.read_text()), worktree=str(wt), id=name,
+                      task_id=name, path=str(other), inode=other.stat().st_ino)
+        (owner.parent / f"{name}.json").write_text(json.dumps(record))
+    (Path(tasks[0]["worktree"]) / "consumer").symlink_to(other / "payload")
+    monkeypatch.setattr(db, "gc_tasks", lambda: tasks)
+    calls = []
+    original = artifact_gc.Scanner.discover
+    monkeypatch.setattr(artifact_gc.Scanner, "discover", lambda scanner: calls.append(1) or original(scanner))
+    report = collector.collect(True, 5)
+    assert report["candidate_count"] == 2
+    assert report["excluded_reasons"]["referenced_by_worktree"] == 1
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("backend", ["app-server", "exec"])
+def test_build_preparation_does_not_block_stop(git_repo, make_manager, monkeypatch, backend):
+    import threading
+    m = make_manager(backend=backend)
+    waiting, release = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+    threads = []
+    original = m.build_environment.prepare
+
+    def prepare(task):
+        threads.append(threading.get_ident())
+        waiting.set()
+        if threads[-1] != loop_thread:
+            assert release.wait(timeout=5)
+        return original(task)
+
+    monkeypatch.setattr(m.build_environment, "prepare", prepare)
+
+    async def scenario():
+        try:
+            task = await m.create_task(repository=str(git_repo), prompt="ok")
+            await wait_for(waiting.is_set)
+            assert threads and loop_thread not in threads
+            assert m.get(task["id"])["status"] == "starting"
+            await m.stop(task["id"])
+            release.set()
+            await wait_for(lambda: m.get(task["id"])["status"] == "stopped")
+            assert not m.get(task["id"])["codex_thread_id"]
+            assert len(m.db.list_attempts(task["id"])) == 1
+        finally:
+            release.set()
+            await m.shutdown()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("entry", ["file", "directory", "ancestor"])
+def test_shared_scratch_permissions_excluded_in_preview(scratch, entry):
+    collector, _, payload, _ = scratch
+    path = {"file": payload / "temporary.bin", "directory": payload, "ancestor": payload.parent}[entry]
+    path.chmod(path.stat().st_mode | 0o020)
+    for dry_run in (True, False):
+        result = collector.collect(dry_run, 5)
+        assert result["candidate_count"] == result["released_bytes"] == 0
+        assert result["status"] == "completed" and payload.exists()
+
+
+def test_storage_admission_counts_claimed_without_loading_payloads(make_manager, db, monkeypatch, tmp_path):
+    m = make_manager()
+    for name, status, claim in (("wait", "queued", None), ("claimed", "queued", "other"),
+                                ("starting", "starting", None), ("active", "running", "other"),
+                                ("done", "completed", "historical")):
+        db.create_task(id=name, name=name, repository=str(tmp_path), worktree=str(tmp_path / name),
+                       branch=name, base_ref="main", base_sha="abc", prompt="payload",
+                       created_at=storage.iso(time.time()), status=status, claimed_by=claim)
+    monkeypatch.setattr(db, "list_tasks_by_status", lambda *_: pytest.fail("loaded all task payloads"))
+    assert m._storage_active_count() == 3
+    assert m._storage_active_count("wait") == 3
+    assert m._storage_active_count("claimed") == 2
