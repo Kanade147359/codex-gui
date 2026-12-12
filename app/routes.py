@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal, Optional, Union
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -18,6 +18,7 @@ from .codex_login import LoginError
 from .dependency_graph import graph_view
 from .fs_browser import BrowseError, list_dir
 from .task_manager import TaskError, TaskManager
+from .logstore import log_page
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent / "templates"))
 _STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -386,12 +387,20 @@ async def get_task(request: Request, task_id: str):
 
 
 @router.get("/api/tasks/{task_id}/log")
-async def get_log(request: Request, task_id: str, offset: int = 0):
+def get_log(request: Request, task_id: str, offset: int = 0,
+            view: Literal["full", "tail", "older", "newer", "entry"] = "full"):
+    m = manager(request)
+    offset = max(offset, 0)
     try:
-        entries, next_offset = manager(request).read_log(task_id, max(offset, 0))
+        if view == "full":
+            entries, next_offset = m.read_log(task_id, offset)
+            data = {"entries": entries, "offset": next_offset}
+        else:
+            m.get(task_id)
+            data = log_page(m.log_path(task_id), view, offset)
     except TaskError as e:
         raise api_error(e)
-    return {"entries": entries, "offset": next_offset}
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/api/tasks/{task_id}/git")
