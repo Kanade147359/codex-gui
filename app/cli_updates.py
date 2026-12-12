@@ -35,6 +35,12 @@ CACHE_KEY = "cli_updates.cache"
 CLI_TIMEOUT = 5
 NETWORK_TIMEOUT = 10
 VERSION_BYTES = 4096
+REAP_TIMEOUT = 0.5
+STOP_TIMEOUT = 1.0
+
+
+class UpdatesStopped(RuntimeError):
+    """The application is shutting down and cannot accept another check."""
 
 
 class UpdateSettings(BaseModel):
@@ -87,10 +93,9 @@ def locate(command: str) -> tuple[str, str, str] | None:
     return str(path), source, f"{target}:{stat.st_ino}:{stat.st_mtime_ns}"
 
 
-async def _version_output(proc: asyncio.subprocess.Process) -> bytearray:
-    assert proc.stdout is not None
+async def _version_output(proc: asyncio.subprocess.Process, reader: asyncio.StreamReader) -> bytearray:
     output = bytearray()
-    while chunk := await proc.stdout.read(VERSION_BYTES):
+    while chunk := await reader.read(VERSION_BYTES):
         output.extend(chunk)
         if len(output) > VERSION_BYTES:
             raise ValueError("Unexpected CLI version size")
@@ -99,19 +104,33 @@ async def _version_output(proc: asyncio.subprocess.Process) -> bytearray:
 
 
 async def installed_version(path: str) -> Version:
-    proc = await asyncio.create_subprocess_exec(
-        path, "--version", start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=VERSION_BYTES,
-        env={k: os.environ[k] for k in ("HOME", "PATH", "LANG", "CODEX_HOME") if k in os.environ})
+    # Own the read end separately. asyncio's subprocess PIPE can keep wait() blocked
+    # after the direct child exits if a detached descendant inherited its stdout.
+    reader = asyncio.StreamReader(limit=VERSION_BYTES)
+    read_fd, write_fd = os.pipe()
+    pipe = os.fdopen(read_fd, "rb", buffering=0)
+    transport = None
     try:
-        output = await asyncio.wait_for(_version_output(proc), CLI_TIMEOUT)
-    except (asyncio.CancelledError, asyncio.TimeoutError, ValueError):
-        # npm launchers may leave a child holding the output pipe. Only stop this probe's session.
-        with suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        # Drain the bounded pipe after termination so a paused reader cannot block wait().
-        await proc.communicate()
-        raise
+        with os.fdopen(write_fd, "wb") as writer:
+            transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(reader), pipe)
+            proc = await asyncio.create_subprocess_exec(
+                path, "--version", start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
+                stdout=writer, stderr=asyncio.subprocess.DEVNULL,
+                env={k: os.environ[k] for k in ("HOME", "PATH", "LANG", "CODEX_HOME") if k in os.environ})
+        try:
+            output = await asyncio.wait_for(_version_output(proc, reader), CLI_TIMEOUT)
+        finally:
+            if proc.returncode is None:
+                # Only the group created for this probe. Never follow a detached child.
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await asyncio.wait_for(proc.wait(), REAP_TIMEOUT)
+    finally:
+        if transport is None:
+            pipe.close()
+        else:
+            transport.close()
     if proc.returncode:
         raise OSError("Codex version probe failed")
     version = output.decode().strip().removeprefix("codex-cli ").removeprefix("codex ")
@@ -165,6 +184,8 @@ class CLIUpdates:
         self._validating_cache = self.result.checked_at is not None
         self.wake = asyncio.Event()
         self._inflight: asyncio.Task | None = None
+        self._periodic: asyncio.Task | None = None
+        self._stopping = False
 
     def configure(self, settings: UpdateSettings):
         self.db.set_setting(SETTINGS_KEY, settings.model_dump_json())
@@ -188,7 +209,14 @@ class CLIUpdates:
             interval = min(interval, 300 * 2 ** (result.failures - 1))
         return max(0, result.checked_at + interval - now)
 
+    def start(self):
+        if not self._stopping and self._periodic is None:
+            self._periodic = asyncio.create_task(self.run())
+
     async def run(self):
+        if self._stopping:
+            return
+        self._periodic = asyncio.current_task()
         # A replacement, changed PATH or new CODEX_BIN invalidates even a fresh cache.
         cached = self.result
         if cached.checked_at is not None:
@@ -200,7 +228,7 @@ class CLIUpdates:
             if cached is self.result and identity != previous:
                 self.result = CheckResult()
             self._validating_cache = False
-        while True:
+        while not self._stopping:
             self.wake.clear()
             delay = self.delay()
             if delay == 0:
@@ -212,26 +240,43 @@ class CLIUpdates:
                 pass
 
     async def stop(self):
-        if self._inflight and not self._inflight.done():
-            self._inflight.cancel()
-            await asyncio.gather(self._inflight, return_exceptions=True)
+        # Close admission before yielding. Repeated shutdown must not cancel a reap in progress.
+        tasks = [t for t in (self._periodic, self._inflight) if t and not t.done()]
+        if not self._stopping:
+            self._stopping = True
+            self._validating_cache = False
+            for task in tasks:
+                task.cancel()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=STOP_TIMEOUT)
+            if pending:
+                log.warning("CLI update shutdown exceeded its deadline")
 
-    async def check(self):
+    def request_check(self) -> asyncio.Task:
         # The loop and all HTTP handlers share one event loop. Publish before yielding.
+        if self._stopping:
+            raise UpdatesStopped()
         if self._inflight is None or self._inflight.done():
             self._inflight = asyncio.create_task(self._refresh())
-        await asyncio.shield(self._inflight)
+        return self._inflight
+
+    async def check(self):
+        await asyncio.shield(self.request_check())
         return self.snapshot()
 
     async def _refresh(self):
         result = CheckResult()
         try:
             identity = await asyncio.to_thread(locate, self.command)
+            if self._stopping:
+                return
             if identity is None:
                 result.status = "missing"
             else:
                 result.path, result.source, result.executable = identity
                 current = await installed_version(result.path)
+                if self._stopping:
+                    return
                 result.current = str(current)
                 latest = await asyncio.wait_for(fetch_latest(result.source), NETWORK_TIMEOUT)
                 result.latest = str(latest)
@@ -243,6 +288,8 @@ class CLIUpdates:
         except Exception:
             log.exception("Codex CLI update check failed")
             result.status = "check_error"
+        if self._stopping:
+            return  # A late result must not write to the closing database.
         if result.status not in ("available", "current"):
             result.failures = min(10, self.result.failures + 1)
         result.checked_at = time.time()

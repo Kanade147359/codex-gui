@@ -250,7 +250,13 @@ def test_api_offline_and_task_execution(settings, executable, git_repo):
     cli.fetch_latest.side_effect = httpx.ConnectError("offline")
     url = "/api/cli-updates"
     with TestClient(create_app(settings, FakeRunner())) as client:
-        result = client.post(url + "/check").json()
+        accepted = client.post(url + "/check")
+        assert accepted.status_code == 202 and accepted.json()["checking"]
+        for _ in range(100):
+            result = client.get(url).json()
+            if not result["checking"]:
+                break
+            time.sleep(.01)
         assert result["status"] == "network_error"
         assert result["current"] == "0.9.9" and result["latest"] is None
         assert result["path"] == executable and result["checked_at"]

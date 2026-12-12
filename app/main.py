@@ -51,12 +51,10 @@ def create_app(settings: Optional[Settings] = None, runner: Optional[CodexRunner
             repos = list(dict.fromkeys([str(Path.cwd()), *db.recent_repos(5)]))
             diagnostics = asyncio.create_task(
                 ssh_agent.log_diagnostics(repos, github_test=ssh_agent.github_test_enabled()))
-        updates = asyncio.create_task(app.state.cli_updates.run())
+        app.state.cli_updates.start()
         try:
             yield
         finally:
-            updates.cancel()
-            await asyncio.gather(updates, return_exceptions=True)
             await app.state.cli_updates.stop()
             if diagnostics:
                 diagnostics.cancel()
