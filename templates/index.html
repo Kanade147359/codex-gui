@@ -13,6 +13,7 @@
   <p class="defaults" id="defaults">Model default: <b id="default-model">…</b> &nbsp; Speed: <b>Standard</b>
     &nbsp; <span class="muted" id="backend-note"></span>
     &nbsp; <span class="muted" id="codex-account"></span></p>
+  <div class="recommendation" id="dashboard-recommendation" hidden></div>
 </section>
 
 <section class="usage-box" id="codex-login" data-mobile-panel="tasks settings" hidden>
@@ -190,7 +191,8 @@
             running (you can then Run Anyway or retry the failed one). Its worktree is created just before it runs.</p>
         </div>
       </fieldset>
-      <div class="row">
+      <div class="recommendation" id="task-recommendation" aria-live="polite" hidden></div>
+      <div class="row model-row">
         <label>Model
           <select name="model_choice" id="model-select"></select>
           <input name="model_custom" id="model-custom" placeholder="model id" hidden>

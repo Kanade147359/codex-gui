@@ -5,7 +5,7 @@
 A local web GUI for running several Codex CLI instances at once and managing them from a single screen. Codex is driven through **`codex app-server`** (threads / turns).
 
 - 1 task = 1 Git branch = 1 Git worktree = 1 Codex thread. A follow-up instruction is simply the next turn of the same thread (`thread/resume` + `turn/start`), so Codex keeps the conversation history and the prompt cache (cached input) stays effective. The GUI never re-pastes history
-- Defaults chosen to make the most of a flat-rate plan (GPT-6.1 Sol / Standard / Low / low verbosity / web search left at Codex's own default, cached), plus cache hit, context and usage-limit displays ([Usage Optimization](#usage-optimization))
+- Defaults chosen to make the most of a flat-rate plan (Codex default model / Standard / low verbosity / web search left at Codex's own default, cached), plus cache hit, context and usage-limit displays ([Usage Optimization](#usage-optimization))
 - Edit `AGENTS.md` for the repository and for each task worktree in the browser ([AGENTS.md Editor](#agentsmd-editor))
 - Worktrees are managed by the GUI (Codex's `--worktree` is not used)
 - Run multiple Codex processes in parallel, watch logs in real time, and inspect Git status / diff / log
@@ -75,7 +75,7 @@ Settings can be changed with environment variables ([Environment Variables](#env
    - **Repository:** Pick a folder on the server with `Browse…` (git repositories carry a `git` badge). Recently used repositories are available as one-click chips. After you choose one, `Git: clean` / `AGENTS.md: Found | Not found` is shown
    - **Base ref:** Choose from the repository's branches / existing worktrees / remote branches / tags (`Custom…` accepts any ref or commit).
      If you pick a worktree, the new task branches from its **committed state** (uncommitted changes are not included)
-   - **Model / Reasoning / Speed:** Defaults are GPT-6.1 Sol (when this codex recognises it) / Low / Standard. The choices follow `codex debug models` (efforts and tiers supported per model)
+   - **Model / Reasoning / Speed:** Recommended suggests a model and effort without changing the selection. Speed defaults to Standard. The choices follow `codex debug models` (efforts and tiers supported per model)
    - **Auto approve / Web search / Network access / Adaptive reasoning / Context guard**, and **Advanced settings** (output verbosity, sandbox, extra writable directories, feature flags)
    - **Run & add another:** Keep the form open and add the next task. You can **run multiple tasks in parallel on the same repository** (each task gets its own branch and worktree)
    - **After other tasks complete:** Start automatically once other tasks have finished ([Task Dependencies](#task-dependencies))
@@ -189,12 +189,20 @@ The real-image check uses subscription auth in an isolated `CODEX_HOME` and veri
 The goal is not frugality but to **reduce wasted context sending, session re-creation, unnecessary high reasoning, and uncached input**.
 There is no usage-limit evasion, automatic fallback to an API key, multi-account support, automatic pacing to "burn through the allowance", or parallelism computed from the usage limit.
 
+### Recommended model
+
+Dashboard shows the most common comparable group over the last 90 days. New Task matches the draft locally by English or Japanese keywords in the first 512 characters and by prompt length (up to 200, up to 1,000, or longer). These are proxies for task type and size. No draft is sent for analysis. Recommendations never change the selected model, effort or speed.
+
+- The CLI catalog supplies supported choices. New models are reevaluated on refresh. Without matched history the UI defers the recommendation and preserves the manual selection.
+- Compare at least two configurations with five or more tasks each and complete usage records. Require a Completion Gate pass rate of at least 90% and within five percentage points of the best. Minimize total input plus output across all measured attempts divided by gate passes. Cached input and reasoning output are already included. Plan limits never enter the calculation.
+- Compare standalone, single-request tasks only. Additional messages, attachments, dependencies, new sessions and unresolved execution settings defer the recommendation. Require the same set of prompts, repository revisions, working directories, speed, sandbox, search, tool profiles and completion criteria. Normalized repeats, incomplete measurements, failed or interrupted runs and mixed configurations prevent ranking. Confidence reflects matched sample count only. The UI shows comparisons without sending prompts or paths to the browser.
+
 ### Defaults
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| Model | GPT-6.1 Sol (when this codex lists it), otherwise Codex default | `Use Codex default` / `Other…` are also selectable |
-| Reasoning | **Low** | `Auto` = the Codex / model default. Only values supported by the model can be chosen (Low–Ultra) |
+| Model | Codex default or explicit `CODEX_GUI_PREFERRED_MODEL` | `Use Codex default` / `Other…` are also selectable |
+| Reasoning | Configured Codex effort for the default model, otherwise **Low** when supported | `Auto` = the Codex / model default. Only values supported by the model can be chosen (Low–Ultra) |
 | Speed | **Standard** | Choosing Fast shows a small note: *Fast mode consumes included usage more quickly.* |
 | Output verbosity | **Low** (Advanced) | `model_verbosity` |
 | Auto approve | **ON** | Equivalent to `--approve-for-me` ([Auto Approval and Network Access](#auto-approval-and-network-access)) |
@@ -440,7 +448,7 @@ retention, and compatibility limits.
 | `CODEX_GUI_BACKEND` | `app-server` | `app-server` (thread / turn) or `exec` (legacy `codex exec`) |
 | `CODEX_GUI_SUBSCRIPTION_ONLY` | `1` | `1`: run only with a ChatGPT login, and strip API-key variables from codex's environment |
 | `CODEX_GUI_CONTEXT_WARN_PERCENT` | `80` | Context usage (%) at which Context Guard warns |
-| `CODEX_GUI_PREFERRED_MODEL` | `gpt-6.1-sol` | Preferred model. Falls back to "Codex default" if it is not in `codex debug models` |
+| `CODEX_GUI_PREFERRED_MODEL` | unset | Explicit initial selection. Falls back to "Codex default" if it is not in `codex debug models` |
 | `CODEX_GUI_HOST` / `CODEX_GUI_PORT` | `127.0.0.1` / `8765` | Listen address |
 | `CODEX_GUI_AUTO_RETRY` / `CODEX_GUI_MAX_RETRIES` | `1` / `3` | Defaults for automatic retry after unexpected stops (changeable per task) |
 | `CODEX_GUI_RETRY_BACKOFF` | `10,30,60` | Seconds to wait before retries (comma-separated; the last value is reused afterwards) |

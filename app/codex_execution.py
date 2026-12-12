@@ -227,8 +227,12 @@ class CodexExecution:
         finally:
             client.unsubscribe(thread_id)
 
+        # Keep resolved effort as usage metadata without pinning later turns.
+        effort = task["reasoning_effort"]
+        if effort == "default" and isinstance(res.get("reasoningEffort"), str) and res["reasoningEffort"]:
+            effort = res["reasoningEffort"]
         await self._finish_app_server_turn(task_id, log, turn, final, error, lost, usage, started_at, model,
-                                           observer=observer, turn_tier=turn_tier)
+                                           effort, observer=observer, turn_tier=turn_tier)
 
     async def _interrupt(self, task_id: str) -> None:
         info = self._active_turns.get(task_id)
@@ -241,7 +245,7 @@ class CodexExecution:
             pass  # the deadline in the event loop ends the turn anyway
 
     async def _finish_app_server_turn(self, task_id, log, turn, final, error, lost, usage, started_at, model,
-                                      observer=None, turn_tier=None) -> None:
+                                      effort, observer=None, turn_tier=None) -> None:
         task = self.get(task_id)
         guard_stop = self._guard_stops.get(task_id)
         compact = turn.kind == "compact"
@@ -250,7 +254,7 @@ class CodexExecution:
         if usage:
             self._store_turn(task_id, log, turn.thread_id or "", usage["total"], kind=turn.kind,
                              status=(final or {}).get("status", "interrupted"), turn_id=self._active_turns.get(task_id, {}).get("turn"),
-                             started_at=started_at, model=model, effort=task["reasoning_effort"],
+                             started_at=started_at, model=model, effort=effort,
                              context=None if compact else usage, turn_tier=turn_tier or turn.service_tier, observer=observer)
             if not compact and usage.get("context_tokens") is not None:
                 self.ctx.record_zone_change(self.get(task_id), usage["context_tokens"], model or task["model"], usage.get("context_window"))

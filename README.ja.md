@@ -5,7 +5,7 @@
 Codex CLI を複数同時に動かして一画面で管理する、ローカル Web GUI。Codex は **`codex app-server`**（thread / turn）経由で動かします。
 
 - 1 タスク = 1 Git branch = 1 Git worktree = 1 Codex thread。追加指示は同じ thread の次の turn（`thread/resume` + `turn/start`）なので、会話履歴は Codex が持ち続け、prompt cache（cached input）が効きます。GUI が履歴を貼り直すことはありません
-- 定額枠をできるだけ有効に使うための既定値（GPT-6.1 Sol / Standard / Low / 低 verbosity / web search は Codex の既定どおり cached）、cache hit・context・利用枠の表示（[使用量の最適化](#使用量の最適化)）
+- 定額枠をできるだけ有効に使うための既定値（Codex 既定モデル / Standard / 低 verbosity / web search は Codex の既定どおり cached）、cache hit・context・利用枠の表示（[使用量の最適化](#使用量の最適化)）
 - リポジトリと Task worktree の `AGENTS.md` をブラウザで編集（[AGENTS.md エディタ](#agentsmd-エディタ)）
 - worktree は GUI 側が管理（Codex の `--worktree` は使わない）
 - 複数 Codex プロセスの並列実行、ログのリアルタイム表示、Git status / diff / log の確認
@@ -76,7 +76,7 @@ cd codex-gui
    - **Repository:** `Browse…` でサーバー側のフォルダを辿って選択（git リポジトリは `git` バッジ付き）。最近使ったリポジトリはチップで 1 クリック。選ぶと `Git: clean` / `AGENTS.md: Found | Not found` が出ます
    - **Base ref:** 選んだリポジトリのブランチ / 既存 worktree / リモートブランチ / タグから選択（`Custom…` で任意の ref やコミットも可）。
      worktree を選んだ場合は **commit 済みの状態** から分岐します（未コミットの変更は含まれません）
-   - **Model / Reasoning / Speed:** 既定は GPT-6.1 Sol（この codex が認識しているとき）/ Low / Standard。選択肢は `codex debug models` の内容（モデルごとの対応 effort・tier）に連動
+   - **Model / Reasoning / Speed:** Recommended はモデルと推論強度を提案し、選択値は変更しません。速度の既定は Standard。選択肢は `codex debug models` の内容（モデルごとの対応 effort・tier）に連動
    - **Auto approve / Web search / Network access / Adaptive reasoning / Context guard**、**Advanced settings**（Output verbosity・Sandbox・追加の書き込み可能ディレクトリ・feature flags）
    - **Run & add another:** フォームを開いたまま次のタスクを追加。**同じリポジトリで複数タスクを並列実行**できます（タスクごとに別 branch・別 worktree）
    - **After other tasks complete:** ほかの Task が終わってから自動で開始します（[Task の依存関係](#task-の依存関係)）
@@ -186,12 +186,20 @@ CODEX_GUI_BROWSER=1 .venv/bin/python -m pytest tests/test_ui_attachments_browser
 目的は節約ではなく、**無駄な context 送信・session 再作成・不要な高 reasoning・非 cache の入力を減らす**ことです。
 利用枠の回避・API キーへの自動 fallback・複数アカウント・「枠を使い切るペース」の自動制御・利用枠からの並列数計算はありません。
 
+### Recommended model
+
+Dashboard には直近90日で比較対象が最も多いグループを表示します。New Task では冒頭512文字の英日キーワードと文字数（200字以下、1,000字以下、それ以上）を種類と規模の目安にします。下書きの判定はブラウザ内で完結します。モデル・推論強度・速度の選択は変更しません。
+
+- CLI のカタログを更新すると新しい候補も評価します。同等の履歴がなければ推奨を保留し、手動選択を維持します。
+- 各5件以上で全試行の使用量がそろった構成を2つ以上比較します。Completion Gate 通過率が90%以上かつ最高値から5ポイント以内の構成を対象に、再試行や未通過分を含む入力と出力の合計を通過件数で割り、最小の構成を提案します。キャッシュ入力と推論出力は内数です。サブスクリプション利用枠は計算に使いません。
+- 単独の初回依頼だけを対象とし、追加指示、添付、依存、別セッション、実行設定の未確定があれば保留します。依頼文、リポジトリとリビジョン、作業ディレクトリ、速度、サンドボックス、検索、ツール設定、完了条件が一致する履歴を比較します。正規化後の重複、欠測、失敗や中断、構成の混在があれば判定を保留します。信頼度は比較件数に基づく目安です。履歴の依頼文やパスは比較結果に含めません。
+
 ### 既定値
 
 | 設定 | 既定 | 備考 |
 | --- | --- | --- |
-| Model | GPT-6.1 Sol（この codex が一覧に出しているとき）、無ければ Codex default | `Use Codex default` / `Other…` も選べる |
-| Reasoning | **Low** | `Auto` = Codex / モデルの既定。選べるのはそのモデルが対応する値だけ（Low〜Ultra） |
+| Model | Codex default または明示した `CODEX_GUI_PREFERRED_MODEL` | `Use Codex default` / `Other…` も選べる |
+| Reasoning | 既定モデルでは Codex の設定を優先。未設定時は対応していれば **Low** | `Auto` = Codex / モデルの既定。選べるのはそのモデルが対応する値だけ（Low〜Ultra） |
 | Speed | **Standard** | Fast を選ぶと小さく *Fast mode consumes included usage more quickly.* |
 | Output verbosity | **Low**（Advanced） | `model_verbosity` |
 | Auto approve | **ON** | `--approve-for-me` 相当（[自動承認とネットワーク](#自動承認とネットワーク)） |
@@ -451,7 +459,7 @@ sandbox の都合で、Codex 自身は worktree の外にある `.git` に書き
 | `CODEX_GUI_BACKEND` | `app-server` | `app-server`（thread / turn）または `exec`（従来の `codex exec`） |
 | `CODEX_GUI_SUBSCRIPTION_ONLY` | `1` | `1`: ChatGPT ログイン以外では実行せず、codex の環境から API キー変数を除く |
 | `CODEX_GUI_CONTEXT_WARN_PERCENT` | `80` | Context Guard が警告する context 使用率（%） |
-| `CODEX_GUI_PREFERRED_MODEL` | `gpt-6.1-sol` | 推奨モデル。`codex debug models` に無ければ「Codex default」 |
+| `CODEX_GUI_PREFERRED_MODEL` | 未設定 | 明示的な初期選択。`codex debug models` に無ければ「Codex default」 |
 | `CODEX_GUI_HOST` / `CODEX_GUI_PORT` | `127.0.0.1` / `8765` | 待ち受け先 |
 | `CODEX_GUI_AUTO_RETRY` / `CODEX_GUI_MAX_RETRIES` | `1` / `3` | 予期しない停止の自動リトライの既定（Task ごとに変更可） |
 | `CODEX_GUI_RETRY_BACKOFF` | `10,30,60` | リトライまでの待ち秒数（カンマ区切り。最後の値を以降も使う） |

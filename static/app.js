@@ -225,7 +225,7 @@ function initDashboard() {
   let pageTasks = [], taskCounts = {}, repositories = [], taskPage = 1, totalPages = 1, taskTotal = 0;
   let requestVersion = 0, activeRequest = null, pollTimer = null, searchTimer = null;
   let lastTableHtml = "", pageClosed = false;
-  let options = { models: [], default_model: "", default_effort: "", recommended_model: "", repos: [] };
+  let options = { models: [], default_model: "", default_effort: "", preferred_model: "", repos: [] };
 
   const store = {
     get(k) { try { return localStorage.getItem(k) || ""; } catch (_) { return ""; } },
@@ -488,7 +488,7 @@ function initDashboard() {
   function switchProvider() {
     const id = f.provider.value;
     const p = window.ProviderUI?.info(id);
-    options = id === 'codex' ? {...codexOptions, default_model:p?.settings.default_model || codexOptions?.default_model || '', default_effort:p?.settings.default_effort === 'default' ? codexOptions?.default_effort || '' : p?.settings.default_effort || ''} : {...codexOptions, models: p?.models || [], recommended_model: '',
+    options = id === 'codex' ? {...codexOptions, default_model:p?.settings.default_model || codexOptions?.default_model || '', default_effort:p?.settings.default_effort === 'default' ? codexOptions?.default_effort || '' : p?.settings.default_effort || ''} : {...codexOptions, models: p?.models || [], preferred_model: '',
       default_model: p?.settings.default_model || '', default_effort: p?.settings.default_effort || 'default'};
     $('#claude-options').hidden = id !== 'claude';
     for (const name of ['service_tier', 'auto_approval', 'web_search', 'network_access', 'adaptive_reasoning', 'context_guard', 'model_verbosity', 'sandbox', 'writable_dirs', 'feature_flags']) {
@@ -506,23 +506,95 @@ function initDashboard() {
       f.claude_subagents.checked = p?.settings.default_subagents || false;
       $('#claude-provider-note').textContent = `${p?.available ? p.version : 'CLI unavailable'} · Billing: ${p?.billing || 'Unknown'} · Model: manual CLI alias/full ID. Confirm subscription and extra usage disabled in Settings.`;
     }
-    buildModelSelect();
+    buildModelSelect(modelSel.dataset.provider !== id);
+    modelSel.dataset.provider = id;
   }
   f.provider.addEventListener('change', switchProvider);
 
-  function buildModelSelect() {
-    // "Use provider default" / the recommended model (GPT-6.1 Sol when this codex lists it) / the rest / Other…
-    const rec = options.recommended_model;
+  let report = null, reportVersion = 0, lastProfile = null;
+
+  function recommendationHtml(key) {
+    const rec = report.profiles[key] || report.fallback[key.split(" / ")[1] || ""];
+    const name = options.models.find((m) => m.slug === rec.model)?.name || rec.model;
+    const choice = name ? esc(name) + " · " + esc(effortLabel(rec.effort)) : "Recommendation deferred";
+    const added = report.new_models.length ? " · New in Codex: " + esc(report.new_models.join(", ")) : "";
+    const rows = (rec.stats || []).map((s) =>
+      `<li><b>${esc(s.model)} · ${esc(effortLabel(s.effort))}</b> — Gate ${s.passed}/${s.samples} (${(100*s.gate_pass_rate).toFixed(1)}%)` +
+      ` · ${num(s.retries)} retries · ${num(s.seconds)} s · ${s.measured}/${s.samples} measured<br>` +
+      `Input ${num(s.input_tokens)} (cached ${num(s.cached_input_tokens)}) · Output ${num(s.output_tokens)} (reasoning ${num(s.reasoning_output_tokens)})` +
+      ` · Total ${num(s.total_tokens)} · Successful tasks ${num(s.completion_tokens)} · Per gate pass ${num(s.tokens_per_pass)}</li>`
+    ).join("");
+    return `<strong>${name ? "Recommended" : "Model comparison"}</strong> &nbsp;<b>${choice}</b> · ${esc(key || "Codex catalog")}` +
+      `<div class="small">${esc(rec.reason)}</div>` +
+      `<div class="small muted">${rec.samples} samples · Last ${report.days} days · Confidence ${esc(rec.confidence)}${added}</div>` +
+      (rows ? `<details class="small"><summary>Compare measurements · ${report.since.slice(0,10)} – ${report.until.slice(0,10)} UTC</summary>` +
+        `<ul>${rows}</ul>Totals include retries. A dash means unavailable. Token counts are separate from plan limits.</details>` : "");
+  }
+
+  function showTaskRecommendation() {
+    if (f.provider.value !== "codex") {
+      $("#task-recommendation").hidden = true;
+      return;
+    }
+    if (!report) return;
+    const prompt = Array.from(f.prompt.value.trim().replace(/\s+/gu, " "));
+    const beginning = prompt.slice(0, 512).join("").toLowerCase();
+    const kind = Object.keys(report.kinds).find(k => report.kinds[k].some(w => beginning.includes(w))) || "other";
+    const size = Object.keys(report.sizes).find(k => prompt.length <= report.sizes[k]) || "large";
+    const key = prompt.length ? kind + " / " + size : report.dashboard;
+    if (lastProfile === key) return;
+    lastProfile = key;
+    const box = $("#task-recommendation");
+    box.innerHTML = recommendationHtml(key);
+    box.hidden = false;
+    markRecommendation(report.profiles[key] || report.fallback[prompt.length ? size : ""]);
+  }
+
+  function markRecommendation(rec) {
+    // Only relabel existing options. A recommendation never selects a model or effort.
+    for (const opt of modelSel.options) {
+      if (opt.dataset.label) opt.textContent = opt.dataset.label + (rec?.model && opt.value === rec.model ? " — Recommended · " + effortLabel(rec.effort) : "");
+    }
+  }
+  f.prompt.addEventListener("input", showTaskRecommendation);
+
+  async function refreshRecommendations() {
+    const version = ++reportVersion;
+    try {
+      const next = await api("GET", "/api/recommendations");
+      if (version !== reportVersion) return;
+      report = next;
+      const box = $("#dashboard-recommendation");
+      box.innerHTML = recommendationHtml(report.dashboard);
+      box.hidden = false;
+      lastProfile = null;
+      showTaskRecommendation();
+    } catch (_) {
+      if (version !== reportVersion) return;
+      report = null;
+      markRecommendation(null);
+      $("#dashboard-recommendation").hidden = $("#task-recommendation").hidden = true;
+    }
+  }
+
+  function buildModelSelect(reset) {
+    const previous = !reset && modelSel.options.length ? modelSel.value : options.preferred_model || "";
     const def = options.default_model ? ` (${options.default_model})` : "";
-    const recInfo = options.models.find((m) => m.slug === rec);
-    const rest = options.models.filter((m) => m.slug !== rec);
-    modelSel.innerHTML =
-      (recInfo ? `<option value="${esc(rec)}">${esc(recInfo.name)} — recommended</option>` : "") +
-      `<option value="">Use provider default${esc(def)}</option>` +
-      rest.map((m) => `<option value="${esc(m.slug)}">${esc(m.name)} — ${esc(m.slug)}</option>`).join("") +
-      `<option value="${CUSTOM}">Other…</option>`;
-    modelSel.value = recInfo ? rec : "";
-    buildEffortSelect(true);
+    modelSel.innerHTML = `<option value="">Use provider default${esc(def)}</option>`;
+    for (const m of options.models) {
+      const opt = new Option(m.name + " — " + m.slug, m.slug);
+      opt.dataset.label = opt.textContent;
+      modelSel.add(opt);
+    }
+    modelSel.add(new Option("Other…", CUSTOM));
+    modelSel.value = previous;
+    if (modelSel.selectedIndex < 0) {
+      modelSel.value = CUSTOM;
+      f.model_custom.value = previous;
+    }
+    buildEffortSelect(reset || !effortSel.options.length);
+    lastProfile = null;
+    showTaskRecommendation();
   }
 
   function currentModelInfo() {
@@ -534,7 +606,7 @@ function initDashboard() {
     // Inherit configured provider defaults; retain Codex's existing Low fallback otherwise.
     const info = currentModelInfo();
     const efforts = f.provider.value === "claude" ? window.ProviderUI?.info("claude")?.efforts || [] : info && info.efforts.length ? info.efforts : FALLBACK_EFFORTS;
-    const prev = reset ? "" : effortSel.value;
+    const prev = reset ? (!modelSel.value && options.default_effort ? "default" : "") : effortSel.value;
     const configured = window.ProviderUI?.info(f.provider.value)?.settings.default_effort;
     const providerDefault = configured && configured !== "default" ? configured : "";
     const cliDefault = options.default_effort && options.default_effort !== "default" ? options.default_effort : "";
@@ -709,6 +781,7 @@ function initDashboard() {
     if (!f.prompt.value.trim()) f.provider.value = options.default_provider || "codex";
     await window.ProviderUI?.load();
     switchProvider();
+    refreshRecommendations();
     renderRecent();
     renderDepChoices();
     f.auto_retry.checked = options.default_auto_retry !== false;
@@ -801,6 +874,7 @@ function initDashboard() {
           tool_profile:'full', tool_output:'default', tool_output_limit:null, skills:'default', skills_budget:null, feature_flags:'', writable_dirs:''} : {}),
       });
       f.prompt.value = "";
+      showTaskRecommendation();
       images?.clear();
       f.name.value = "";
       if (keepOpen) {
@@ -828,7 +902,7 @@ function initDashboard() {
   async function loadOptions() {
     try {
       options = await api("GET", "/api/options");
-      $("#default-model").textContent = options.recommended_model ? modelName(options.recommended_model) : (options.default_model || "Codex default");
+      $("#default-model").textContent = options.preferred_model ? modelName(options.preferred_model) : (options.default_model || "Codex default");
       $("#backend-note").textContent = options.backend === "app-server" ? "via codex app-server" : "legacy codex exec backend";
       $("#default-provider").value = options.default_provider || "codex";
       const validation = options.completion_validation;
@@ -866,7 +940,10 @@ function initDashboard() {
     } finally { toggle.disabled = false; }
   });
 
-  loadOptions().then(() => { renderTasks(); });
+  loadOptions().then(() => { renderTasks(); refreshRecommendations(); });
+  setInterval(() => {
+    if (!dialog.open && !document.hidden) refreshRecommendations();
+  }, 600000);
   refresh();
   refreshLimits();
   setInterval(refreshLimits, 15000);

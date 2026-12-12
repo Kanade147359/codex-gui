@@ -13,13 +13,13 @@ from starlette.concurrency import run_in_threadpool
 
 from .attachments import AttachmentError, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSAGE_BYTES, MAX_DIMENSION, MAX_PIXELS
 
-from . import agents_audit, agents_md, completion, ctx_config
+from . import agents_audit, agents_md, completion, ctx_config, recommendations
 from . import git_manager as git
 from .codex_login import LoginError
 from .cli_updates import UpdateSettings, UpdatesStopped
 from .dependency_graph import graph_view
 from .fs_browser import BrowseError, list_dir
-from .task_manager import TaskError, TaskManager
+from .task_manager import RETRY_TRIGGERS, TaskError, TaskManager
 from .logstore import log_page
 from .gc_processes import _trusted_helper
 
@@ -310,6 +310,12 @@ async def graph_page(request: Request):
 @router.get('/api/dependency-graph')
 async def graph_data(request: Request):
     return graph_view(manager(request).db)
+
+
+@router.get("/api/recommendations")
+async def model_recommendations(request: Request):
+    catalog = await request.app.state.catalog.get()
+    return await run_in_threadpool(recommendations.report, manager(request).db, catalog, RETRY_TRIGGERS)
 
 
 @router.get("/api/options")
