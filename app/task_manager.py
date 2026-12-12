@@ -32,7 +32,7 @@ from .codex_runner import WEB_SEARCH_MODES, CodexRunner, approval_params, nested
 from .attachments import AttachmentError, AttachmentStore
 from .artifact_gc import ArtifactGC, launch_guard
 from .build_environment import BuildEnvironment
-from .storage import StorageGuard, TemporaryCollector, WAIT_PREFIX
+from .storage import CheckoutDeferred, StorageGuard, TemporaryCollector, WAIT_PREFIX
 from .config import Settings
 from .database import Database, DependencyError, ScheduledError
 from .instructions import load_instructions
@@ -293,7 +293,8 @@ class TaskManager:
                           skills: str = "default", skills_budget: Optional[int] = None,
                           allow_subagents: bool = False, tool_profile: str = "full", cwd_subdir: str = "",
                           completion_contract: Optional[dict] = None, attachment_ids=(), artifact_refs=(),
-                          _defer_dispatch: bool = False, _task_id: Optional[str] = None, _branch: Optional[str] = None) -> dict:
+                          _defer_dispatch: bool = False, _require_checkout: bool = False,
+                          _task_id: Optional[str] = None, _branch: Optional[str] = None) -> dict:
         try:
             rules = completion.contract(completion_contract)
         except ValueError as e:
@@ -374,6 +375,8 @@ class TaskManager:
             async with self._repo_locks.setdefault(repo, asyncio.Lock()):
                 with launch_guard(self.settings.home, exclusive=True) as acquired:
                     defer_worktree = not acquired or not self._storage_check(str(wt))["can_start"]
+                    if defer_worktree and _require_checkout:
+                        raise CheckoutDeferred("Waiting for storage or checkout gate")
                     if not defer_worktree:
                         try:
                             await git.create_worktree(repo, wt, branch, base_sha)
@@ -393,6 +396,7 @@ class TaskManager:
                 writable_dirs="\n".join(dirs), feature_flags=" ".join(flags), last_prompt=prompt,
                 status="waiting_dependencies" if deps else "queued",
                 git_summary="not started" if defer_worktree else "clean", worktree_pending=int(defer_worktree),
+                checkout_pinned=int(defer_worktree and not deps),
                 dependency_policy=dependency_policy, auto_retry_enabled=int(auto_retry), max_retries=max_retries,
                 pending_turn=_Turn(prompt, trigger="initial", attachment_ids=list(attachment_ids)).to_json(), created_at=now_iso(), **ctx_fields,
                 completion_contract=json.dumps(rules),
@@ -831,8 +835,8 @@ class TaskManager:
                 try:
                     # Only dependency waits follow the moving ref. Storage and gate
                     # contention must not change an ordinary task's validated input.
-                    sha = (await git.resolve_commit(repo, task["base_ref"])
-                           if self.db.dependencies_of(task["id"]) else task["base_sha"])
+                    sha = (task["base_sha"] if task["checkout_pinned"]
+                           else await git.resolve_commit(repo, task["base_ref"]))
                     if sha is None:
                         return Failure("git_invalid", recovery.NON_RETRYABLE, f"base ref not found: {task['base_ref']}")
                     try:

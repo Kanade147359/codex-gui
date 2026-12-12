@@ -220,7 +220,7 @@ TASK_COLUMNS = (
     "five_hour_used_before five_hour_used_after weekly_used_before weekly_used_after quota_overlap "
     "last_prompt status_detail failure_source "
     "dependency_policy auto_retry_enabled max_retries retry_count next_retry_at last_failure_kind last_failure_message "
-    "last_exit_code last_retry_at pending_turn claimed_by claimed_at worktree_pending proc_identity "
+    "last_exit_code last_retry_at pending_turn claimed_by claimed_at worktree_pending checkout_pinned proc_identity "
     "allow_subagents tool_output_preset tool_output_limit skills_preset skills_budget tool_profile tool_profile_config "
     "tool_profile_check cwd_subdir stop_reason compactions last_cache_activity_at last_request_input long_context_ack "
     "task_outcome outcome_reason outcome_source completion_checked_at manual_override manual_override_at manual_override_by "
@@ -300,8 +300,10 @@ TASK_MIGRATIONS = [
     ("pending_turn", "TEXT"),
     # which GUI process claimed this queued task (atomic: only one claim succeeds), and when
     ("claimed_by", "TEXT"), ("claimed_at", "TEXT"),
-    # 1: the worktree is created just before the first run (tasks that wait for dependencies)
+    # Older pending tasks waited for dependencies and follow the ref at first checkout.
     ("worktree_pending", "INTEGER NOT NULL DEFAULT 0"),
+    # Only storage or gate deferral preserves the commit validated at submission.
+    ("checkout_pinned", "INTEGER NOT NULL DEFAULT 0"),
     # "<boot id>:<start ticks>" of the process `pid` refers to (see procinfo): a bare pid can be reused
     ("proc_identity", "TEXT"),
     # Context Efficiency. Frozen at task creation: the same Codex config goes into every thread/start|resume of the task.

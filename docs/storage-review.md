@@ -90,6 +90,21 @@ python -m pytest -q tests/test_artifact_gc.py tests/test_storage.py tests/test_b
   -k 'relative_cargo_home or competing_creators or pending_inputs_snapshot or deferred_checkout_retry'
 ```
 
+## Independent review of 0d3133e
+
+Eight cases in `1e0fdef` reproduced two P1 and two P2 issues. Worktree
+links and Cargo paths through external bind mounts protect both kinds of
+output. An unrelated mount on the same device still allows collection.
+Reading Cargo configuration leaves scratch file access times unchanged.
+Autopilot retries admission before creating a task or materializing inputs.
+The checkout policy now survives removing the last dependency. A migrated
+pending checkout follows the base ref as it did on main.
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py tests/test_storage.py tests/test_autopilot.py \
+  -k 'retries_checkout_before or external_bind_reverse or scratch_config_read or deferred_checkout_uses'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

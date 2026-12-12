@@ -125,6 +125,11 @@ configuration names, ancestor directories and the GUI's Cargo home are covered.
 TOML tables, dotted keys and inline tables resolve relative to the parent of
 the configuration directory. Invalid TOML, includes, unresolved aliases,
 unsupported output templates, mounts and incomplete discovery stop collection.
+Cargo metadata reads require no-atime support so a preview cannot extend
+retention. On Linux, reverse links and configured paths are compared by
+device and filesystem-relative path as well as by resolved name. This covers
+external bind aliases in the observer's mount namespace. A change to the
+mapping during verification invalidates the plan.
 
 The collector binds the file list, device and inode, ownership, times, keep
 locations, Git index and reference sources to an in-memory plan. It requires

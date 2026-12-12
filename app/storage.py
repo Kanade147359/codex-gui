@@ -19,6 +19,10 @@ GIB = 1024 ** 3
 WAIT_PREFIX = "Waiting for storage: "
 
 
+class CheckoutDeferred(Exception):
+    """The caller requires a checkout but no Git or task side effect has started."""
+
+
 def disk_state(path):
     """Inspect the filesystem of a path that may not have been created yet."""
     requested = Path(path).absolute()
@@ -113,7 +117,7 @@ class TemporaryCollector:
         _, errors = scanner.discover()
         if errors or not Path(owner["worktree"]).is_dir():
             raise ValueError("worktree_reference_inspection_unavailable")
-        return any(overlaps(target, path) for target in scanner.inventory.paths), scanner.inventory
+        return scanner.inventory.refers_to(path), scanner.inventory
 
     def _inspect(self, path, task, retention_days, now, snapshot, *, plan=None, preview=None):
         row = {"path": str(path), "kind": "managed_tmp", "task_ids": [path.name], "bytes": 0,
@@ -232,7 +236,7 @@ class TemporaryCollector:
                     inventory = preview["inventory"]
                     if inventory is None or not Path(task["worktree"]).is_dir():
                         raise ValueError("worktree_reference_inspection_unavailable")
-                    referenced = any(overlaps(target, path) for target in inventory.paths)
+                    referenced = inventory.refers_to(path)
                 if plan is not None:
                     plan.inventory = inventory
                 if referenced:

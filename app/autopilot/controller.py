@@ -11,6 +11,7 @@ import uuid
 from app import completion
 from app.models import now_iso, make_task_id, ACTIVE_STATUSES, WAITING_STATUSES
 from app.procinfo import process_identity, same_process
+from app.storage import CheckoutDeferred
 from . import git, inputs as fixed_inputs, decisions, planning, goals, replanning, mentoring, recovery as semantic_recovery
 from .ledger import Ledger, unpack
 from .policy import canonical, digest, manifest, input_digest
@@ -363,13 +364,19 @@ class Autopilot:
         def done(j):
             if self.jobs.get(n["id"]) is j:
                 self.jobs.pop(n["id"], None)
-            self.manager.scheduler.wake()
+            # Retry storage admission on the regular tick, without a busy loop.
+            if j.cancelled() or j.exception() or j.result() is not False:
+                self.manager.scheduler.wake()
 
         job.add_done_callback(done)
 
     async def _guarded(self, nid, work):
         try:
             await work(self.ledger.get("nodes", nid))
+        except CheckoutDeferred as e:
+            # Only the intent exists. No task, branch or checkout was created.
+            self.ledger.transition(nid, "launching", "pending", task_id=None, reason=str(e))
+            return False
         except asyncio.CancelledError:
             # Durable pending operations are reconciled, never blindly relaunched.
             raise
@@ -590,7 +597,7 @@ class Autopilot:
         bundle = await fixed_inputs.requirements(self, pinned_node, w)
         task_id = make_task_id()
         # Persist the intended task before worktree/process side effects. Crash = reconcile, not a new task.
-        self.ledger.transition(n["id"], "launching", "launching", task_id=task_id, inputs=inputs)
+        self.ledger.transition(n["id"], "launching", "launching", task_id=task_id, inputs=inputs, reason="")
         prompt = (
             n["spec"]["prompt"]
             + "\nEdit ownership: "
@@ -612,6 +619,7 @@ class Autopilot:
             service_tier="default",
             **task_fields(n["spec"], w["plan"]),
             _defer_dispatch=True,
+            _require_checkout=True,
             _task_id=task_id,
             _branch=f"autopilot/{w['id']}/integration/{n['name']}" if n["spec"]["kind"] == "integration" else None,
         )

@@ -25,7 +25,7 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
 from .ctx_config import task_cwd
-from .gc_processes import _mounts, last_observation, process_usage
+from .gc_processes import _host_mount_roots, _mounts, last_observation, process_usage
 
 DAY = 86400
 TERMINAL = {"completed", "failed", "stopped", "blocked"}
@@ -243,12 +243,7 @@ CARGO_OUTPUT_ENV = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_B
 def _cargo_references(config):
     if not plain_path(config) or not stat.S_ISREG(config.lstat().st_mode):
         raise ValueError("unsafe_cargo_configuration")
-    fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as source:
-        raw = source.read(1024 * 1024 + 1)
-    if len(raw) > 1024 * 1024:
-        raise ValueError("oversized_cargo_configuration")
-    data = tomllib.loads(raw.decode("utf-8"))
+    data = tomllib.loads(metadata_text(config))
     build, env = data.get("build", {}), data.get("env", {})
     if ("include" in data or not isinstance(build, dict) or not isinstance(env, dict)
             or any(key in env for key in (*CARGO_OUTPUT_ENV, "CARGO_HOME"))):
@@ -271,6 +266,23 @@ class ReferenceInventory:
         self.links = {}
         self.custom_configs = set()
         self.outputs = {}
+        self.mounts = None
+        self.mapped = {}
+
+    def index_mounts(self):
+        if sys.platform.startswith("linux") and self.paths:
+            self.mounts = _mounts(Path("/proc/self"))
+            self.mapped = _host_mount_roots(self.paths, self.mounts)
+
+    def refers_to(self, path):
+        if any(overlaps(path, target) for target in self.paths):
+            return True
+        if self.mounts is None:
+            return False
+        # realpath does not canonicalize a bind mount outside the managed roots.
+        roots = _host_mount_roots([path], self.mounts)
+        return any(overlaps(root, target) for dev, paths in roots.items()
+                   for root in paths for target in self.mapped.get(dev, ()))
 
     @classmethod
     def resolve_output(cls, path):
@@ -314,6 +326,8 @@ class ReferenceInventory:
                     self.output(path)
 
     def validate(self, *, claimed=None, changed_parents=()):
+        if self.mounts is not None and self.mounts != _mounts(Path("/proc/self")):
+            raise ValueError("reference_mounts_changed")
         for path, expected in self.sources.items():
             if claimed is not None and path.is_relative_to(claimed):
                 continue
@@ -463,6 +477,7 @@ class Scanner:
             for key in CARGO_OUTPUT_ENV:
                 if os.environ.get(key):
                     inventory.output(Path(os.environ[key]))
+            inventory.index_mounts()
             inventory.validate()
         except (OSError, ValueError, RuntimeError):
             errors.append({"path": str(self.home), "reason": "reference_source_changed"})
@@ -509,7 +524,7 @@ class Scanner:
                 reasons.append("shared_between_tasks")
             if plan is not None:
                 plan.inventory = self.inventory
-            if any(overlaps(path, reference) for reference in self.inventory.paths):
+            if self.inventory.refers_to(path):
                 reasons.append("referenced_or_shared_directory")
             last = []
             for task in owners:
@@ -711,6 +726,7 @@ class RemovalPlan:
                 and self.inventory is not None and other.inventory is not None
                 and self.inventory.sources == other.inventory.sources
                 and self.inventory.links == other.inventory.links
+                and self.inventory.mounts == other.inventory.mounts
                 and self.inventory.outputs == other.inventory.outputs
                 and self.inventory.paths == other.inventory.paths)
 
