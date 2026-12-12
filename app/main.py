@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 
 from .appserver import AppServerClient
 from .catalog import ModelCatalog
+from .cli_updates import CLIUpdates
 from .codex_runner import CodexRunner
 from .config import Settings
 from .database import Database
@@ -50,11 +51,17 @@ def create_app(settings: Optional[Settings] = None, runner: Optional[CodexRunner
             repos = list(dict.fromkeys([str(Path.cwd()), *db.recent_repos(5)]))
             diagnostics = asyncio.create_task(
                 ssh_agent.log_diagnostics(repos, github_test=ssh_agent.github_test_enabled()))
-        yield
-        if diagnostics:
-            diagnostics.cancel()
-        await app.state.manager.shutdown()
-        db.close()
+        updates = asyncio.create_task(app.state.cli_updates.run())
+        try:
+            yield
+        finally:
+            updates.cancel()
+            await asyncio.gather(updates, return_exceptions=True)
+            await app.state.cli_updates.stop()
+            if diagnostics:
+                diagnostics.cancel()
+            await app.state.manager.shutdown()
+            db.close()
 
     app = FastAPI(title="Codex GUI", lifespan=lifespan)
     @app.exception_handler(FileError)
@@ -67,6 +74,7 @@ def create_app(settings: Optional[Settings] = None, runner: Optional[CodexRunner
     app.state.completion_validation = completion.validation_capability()
     app.state.manager = TaskManager(settings, db, runner, app_server)
     app.state.catalog = ModelCatalog(settings.codex_bin)
+    app.state.cli_updates = CLIUpdates(db, settings.codex_bin)
     app.include_router(router)
     app.include_router(file_router)
     app.include_router(autopilot_router)

@@ -28,6 +28,32 @@
     <button id="resume-all-btn" hidden title="Continue every interrupted task in its existing Codex thread">Resume interrupted</button></p>
 </section>
 
+<section class="usage-box" id="cli-updates" data-mobile-panel="tasks settings">
+  <h2>Codex CLI <span id="cli-status" role="status">読み込み中…</span></h2>
+  <div class="cli-row">
+    <span>現在 <b id="cli-current">—</b></span>
+    <span>最新安定版 <b id="cli-latest">—</b> <span class="muted" id="cli-source"></span></span>
+    <a id="cli-notes" href="https://github.com/openai/codex/releases" target="_blank" rel="noreferrer noopener">リリースノート ↗</a>
+  </div>
+  <div class="small muted" id="cli-path"></div>
+  <div class="cli-row">
+    <button id="cli-check" disabled>今すぐ確認</button>
+    <span class="small muted">最終チェック <time id="cli-time">—</time></span>
+  </div>
+  <div class="cli-row">
+    <label class="check"><input type="checkbox" id="cli-enabled" disabled> 自動チェック</label>
+    <label>間隔
+      <select id="cli-interval" disabled>
+        {% for hours in [1, 3, 6, 12, 24] %}
+        <option value="{{ hours }}">{{ hours }} 時間</option>
+        {% endfor %}
+      </select>
+    </label>
+    <span class="small muted">通知のみ。インストール・更新は行いません。</span>
+  </div>
+  <div class="error small" role="alert" id="cli-error"></div>
+</section>
+
 <section class="usage-box" data-mobile-panel="settings">
   <h2>Completion validation</h2>
   <p id="completion-validation-capability" class="muted">bwrap: Checking…</p>

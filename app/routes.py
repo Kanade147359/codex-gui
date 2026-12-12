@@ -15,6 +15,7 @@ from .attachments import AttachmentError, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSA
 from . import agents_audit, agents_md, completion, ctx_config
 from . import git_manager as git
 from .codex_login import LoginError
+from .cli_updates import UpdateSettings
 from .dependency_graph import graph_view
 from .fs_browser import BrowseError, list_dir
 from .task_manager import TaskError, TaskManager
@@ -308,6 +309,23 @@ async def options(request: Request):
             "context_warn_percent": m.settings.context_warn_percent, "context_efficiency": context_options(),
             "completion_approval": m.completion_approval_settings(),
             "completion_validation": request.app.state.completion_validation}
+
+
+@router.get("/api/cli-updates")
+async def cli_updates(request: Request):
+    return request.app.state.cli_updates.snapshot()
+
+
+@router.put("/api/cli-updates/settings")
+async def configure_cli_updates(request: Request, body: UpdateSettings):
+    updates = request.app.state.cli_updates
+    updates.configure(body)
+    return updates.snapshot()
+
+
+@router.post("/api/cli-updates/check")
+async def check_cli_updates(request: Request):
+    return await request.app.state.cli_updates.check()
 
 
 class CompletionApprovalSettings(BaseModel):

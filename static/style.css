@@ -148,6 +148,12 @@ a.button:hover { border-color: var(--accent); text-decoration: none; }
 .center h1 { font-size: 20px; }
 .defaults { margin: 4px 0 14px; }
 .usage-box { margin-bottom: 18px; max-width: 760px; }
+#cli-notice, #cli-status[data-status="available"] { color: var(--yellow); }
+#cli-status[data-status="current"] { color: var(--green); }
+#cli-status { margin-left: 8px; letter-spacing: normal; }
+.cli-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-top: 8px; }
+#cli-interval { width: auto; }
+#cli-path, #cli-notice { overflow-wrap: anywhere; }
 details.usage-box > summary { color: var(--text); }
 details.usage-box > summary h2 { display: inline; }
 .limit-row { display: flex; align-items: center; gap: 12px; margin: 3px 0; }

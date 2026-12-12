@@ -28,6 +28,7 @@ Codex CLI を複数同時に動かして一画面で管理する、ローカル 
 **機能**
 
 5. [Codex へのサインイン](#codex-へのサインイン)
+    - [Codex CLI の更新通知](#codex-cli-の更新通知)
 6. [追加指示](#追加指示)
     - [画像添付](#画像添付)
 7. [使用量の最適化](#使用量の最適化)
@@ -108,6 +109,16 @@ Codex が ChatGPT アカウントにサインインしていないとき（ま�
 - パスワードやトークンは GUI を通りません。ブラウザが OpenAI と直接やりとりし、結果は Codex 自身の保管場所（`~/.codex`）に保存されます。GUI は何も保存しません。
 - 失敗したときは理由を表示します。API キーでのサインインはできません（`CODEX_GUI_SUBSCRIPTION_ONLY=1` の既定では、API キー認証だと Task も開始しません）。サインアウトの操作はありません（必要なら `codex logout`）。
 - 実体は app-server の `account/read` / `account/login/start`（`chatgpt` / `chatgptDeviceCode`）/ `account/login/completed` / `account/login/cancel` です。API は `GET /api/codex/account`、`POST /api/codex/login`（`{"method": "browser" | "device"}`）、`POST /api/codex/login/cancel`。
+
+## Codex CLI の更新通知
+
+Dashboard の **Codex CLI** に、タスクと共通の `CODEX_BIN`（既定は PATH 上の `codex`）の実行パス、現在のバージョン、配布元の最新安定版、更新の有無、最終チェック日時とリリースノートを表示します。更新があれば各ページのヘッダーから Dashboard に移動できます。**今すぐ確認** は自動チェックが OFF でも使えます。
+
+自動チェックは既定で ON です。起動時にキャッシュを確認し、以後は **1・3・6・12・24 時間**（既定 6 時間）の選択間隔でバックグラウンド実行します。設定と結果は GUI の DB に保存します。CLI の差し替えや PATH の変更を再起動時に検出すると、キャッシュを破棄します。手動チェックはキャッシュを更新し、同時のチェックは 1 回にまとめます。
+
+Linux・WSL・macOS で実行ファイルのリンク先から配布元を判定します。npm 版は [@openai/codex の latest](https://registry.npmjs.org/@openai%2fcodex/latest)、Homebrew 版は [codex cask](https://formulae.brew.sh/cask/codex)、standalone 版や判別できないラッパーは [OpenAI の GitHub Releases](https://github.com/openai/codex/releases/latest) と比較します。配布時期は異なることがあります。SemVer のプレリリースは通知対象外です。
+
+CLI 未検出、実行失敗、通信失敗、解析失敗を「更新なし」と区別します。実行は 5 秒、通信は 10 秒でタイムアウトし、自動再試行は 5 分から設定間隔を上限に倍増します。プロキシ環境変数は使わず、認証情報やプロジェクト情報を送信しません。実行するのは `--version` のみで、モデルの利用枠は消費しません。GUI 自体の更新とは独立しており、CLI のインストールや更新、app-server の再起動は行いません。
 
 ## 追加指示
 
