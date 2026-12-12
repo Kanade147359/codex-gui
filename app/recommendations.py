@@ -44,32 +44,37 @@ def aggregate(rows):
                 seconds=sum(r["seconds"] for r in rows) if all(r["seconds"] is not None for r in rows) else None)
 
 
-def recommend(models, stats, scale=""):
-    comparable = [s for s in stats if s["samples"] >= MIN_SAMPLES and s["measured"] == s["samples"]]
-    best_rate = max((s["gate_pass_rate"] for s in comparable), default=0)
-    eligible = [s for s in comparable if s["gate_pass_rate"] >= max(MIN_PASS_RATE, best_rate - 0.05)]
-    if len(comparable) >= 2 and eligible:
+def deferred(reason):
+    return dict(source="deferred", model="", effort="", samples=0, confidence="unavailable", reason=reason)
+
+
+def recommend(pairs, stats, excluded):
+    if excluded:
+        return deferred(f"{excluded} failed, stopped, interrupted or mixed tasks prevent a fair comparison.")
+    if len(pairs) < 2 or any(s["measured"] != s["samples"] for s in stats):
+        return deferred("Need complete measurements for two or more choices.")
+    reference = None
+    for rows in pairs.values():
+        prompts = {row["normalized"] for row in rows}
+        if len(prompts) < MIN_SAMPLES or len(prompts) != len(rows):
+            return deferred(f"Need at least {MIN_SAMPLES} distinct prompts per choice without repeats.")
+        conditions = {(r["prompt"], r["repository"], r["base_sha"], r["service_tier"],
+                       r["completion_contract"], r["cwd_subdir"], r["tool_profile"], r["sandbox"],
+                       r["web_search_mode"]) for r in rows}
+        if reference is not None and reference != conditions:
+            return deferred("The tasks, execution settings or completion criteria differ.")
+        reference = conditions
+    best_rate = max((s["gate_pass_rate"] for s in stats), default=0)
+    eligible = [s for s in stats if s["gate_pass_rate"] >= max(MIN_PASS_RATE, best_rate - 0.05)]
+    if eligible:
         best = min(eligible, key=lambda s: (s["tokens_per_pass"], -s["gate_pass_rate"], -s["samples"],
                                             s["model"], s["effort"]))
         return dict(source="history", model=best["model"], effort=best["effort"], samples=best["samples"],
-                    confidence="high" if min(s["samples"] for s in comparable) >= 20 else "medium",
+                    confidence="high" if min(s["samples"] for s in stats) >= 20 else "medium",
                     reason=f'Lowest tokens per gate pass among qualifying choices ({best["tokens_per_pass"]:,.0f}). '
-                           f'Completion Gate {best["passed"]}/{best["samples"]} · {len(comparable)} compared.')
+                           f'Completion Gate {best["passed"]}/{best["samples"]} · {len(stats)} compared.')
 
-    # The CLI orders the visible catalog by priority and reports each model's default effort.
-    # https://developers.openai.com/codex/models/ — use lighter effort for scoped work, higher for complex work.
-    for m in models:
-        wanted = {"small": "low", "large": "high"}.get(scale, "medium" if scale else "")
-        effort = wanted if wanted and wanted in m["efforts"] else m["default_effort"]
-        if not effort or effort not in m["efforts"]:
-            continue
-        count = next((s["samples"] for s in stats if (s["model"], s["effort"]) == (m["slug"], effort)), 0)
-        reason = (f"Need {MIN_SAMPLES} fully measured tasks each for two choices." if len(comparable) < 2
-                  else "No choice meets the 90% Completion Gate minimum.")
-        return dict(source="catalog", model=m["slug"], effort=effort, samples=count, confidence="low",
-                    reason=reason + " Using Codex priority and " + ("task size." if effort == wanted else "default effort."))
-    return dict(source="unavailable", model="", effort="", samples=0, confidence="unavailable",
-                reason="Codex did not list a supported model and effort.")
+    return deferred("No choice meets the Completion Gate threshold.")
 
 
 def report(db, catalog, retry_triggers, now=None):
@@ -78,17 +83,25 @@ def report(db, catalog, retry_triggers, now=None):
     models = catalog["models"]
     supported = {(m["slug"], e) for m in models for e in m["efforts"]}
     groups = defaultdict(lambda: defaultdict(list))
+    excluded = defaultdict(int)
     for row in db.recommendation_samples(since, until, retry_triggers):
         pair = row["model"], row["effort"]
-        if pair in supported:
-            groups[profile(row["beginning"], row["size"])][pair].append(row)
+        # Match full prompts locally. Never return prompts or repository paths to the browser.
+        text = " ".join(row["prompt"].split())
+        key = profile(text[:512], len(text))
+        row["normalized"] = text.casefold()
+        if row["status"] != "completed" or not row["consistent"]:
+            excluded[key] += 1
+        elif pair in supported:
+            groups[key][pair].append(row)
 
     profiles = {}
     for key, pairs in groups.items():
         stats = [aggregate(rows) for rows in pairs.values()]
-        profiles[key] = dict(recommend(models, stats, key.split()[-1]), stats=stats,
+        profiles[key] = dict(recommend(pairs, stats, excluded[key]), stats=stats,
                              tasks=sum(s["samples"] for s in stats))
     most_common = max(profiles, key=lambda k: (profiles[k]["tasks"], k), default="")
     return dict(since=since, until=until, days=DAYS, profiles=profiles, dashboard=most_common,
-                fallback={s: recommend(models, [], s) for s in ("", *SIZES, "large")},
+                fallback={s: deferred("No matched history. See the Codex catalog for available choices.")
+                          for s in ("", *SIZES, "large")},
                 kinds=KINDS, sizes=SIZES, new_models=catalog.get("new_models", []))

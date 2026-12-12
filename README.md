@@ -178,9 +178,9 @@ There is no usage-limit evasion, automatic fallback to an API key, multi-account
 
 Dashboard shows the most common comparable group over the last 90 days. New Task matches the draft locally by English or Japanese keywords in the first 512 characters and by prompt length (up to 200, up to 1,000, or longer). These are proxies for task type and size. No draft is sent for analysis. Recommendations never change the selected model, effort or speed.
 
-- The [Codex model guide](https://developers.openai.com/codex/models/) informs the starting effort. The first visible model by CLI priority uses its default effort without a task, or Low, Medium or High by size when supported. The CLI catalog refreshes after ten minutes. New entries participate immediately on refresh.
+- The CLI catalog supplies supported choices. New models are reevaluated on refresh. Without matched history the UI defers the recommendation and preserves the manual selection.
 - Compare at least two configurations with five or more tasks each and complete usage records. Require a Completion Gate pass rate of at least 90% and within five percentage points of the best. Minimize total input plus output across all measured attempts divided by gate passes. Cached input and reasoning output are already included. Plan limits never enter the calculation.
-- Compare measurements shows full-task totals, successful-task tokens, retries and active runtime. Only completed, gate-checked tasks with one known, available model and effort count. Manual overrides and legacy outcomes are excluded. Missing usage counts toward gate results but prevents ranking. Confidence reflects sample coverage (low for catalog fallback, medium for comparisons, high from 20 tasks per compared configuration). It does not guarantee future quality.
+- Require the same set of prompts, repository revisions, working directories, speed, sandbox, search, tool profiles and completion criteria. Normalized repeats, incomplete measurements, failed or interrupted runs and mixed configurations prevent ranking. Confidence reflects matched sample count only. The UI shows comparisons without sending prompts or paths to the browser.
 
 ### Defaults
 

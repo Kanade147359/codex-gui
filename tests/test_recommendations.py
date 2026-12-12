@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime, timezone
 
+import pytest
+
 from app.catalog import ModelCatalog
 from app.recommendations import report
 from app.task_manager import RETRY_TRIGGERS
@@ -19,10 +21,11 @@ def model(slug):
 CATALOG = dict(models=[model("alpha"), model("beta")])
 
 
-def sample(db, key, slug="alpha", effort="low", prompt="Fix the dialog", outcome="success",
+def sample(db, key, slug="alpha", effort="low", prompt=None, outcome="success",
            costs=(100,), reasoning=3, at=END, **fields):
     new_task(db, key, status="completed", task_outcome=outcome, model=slug, reasoning_effort=effort,
-             evidence_result="PASS", prompt=prompt, completion_checked_at=at, **fields)
+             evidence_result="PASS", prompt=prompt or f"Fix dialog {key[1:]}",
+             completion_checked_at=at, **fields)
     for n, cost in enumerate(costs, 1):
         db.start_attempt(task_id=key, trigger_kind="initial" if n == 1 else "auto_retry",
                          started_at=AT, finished_at=END, reasoning_effort=effort, result="completed")
@@ -72,7 +75,7 @@ def test_match_type_and_size_then_protect_quality(db):
     pick = results["fix / small"]
     assert (pick["source"], pick["model"], pick["effort"], pick["confidence"]) == ("history", "beta", "medium", "medium")
     assert pick["samples"] == 5 and "260" in pick["reason"]
-    assert results["fix / large"]["source"] == "catalog" and results["fix / large"]["effort"] == "high"
+    assert results["fix / large"]["source"] == "deferred" and not results["fix / large"]["effort"]
 
 
 def test_missing_usage_is_unknown_and_cannot_win(db):
@@ -83,17 +86,17 @@ def test_missing_usage_is_unknown_and_cannot_win(db):
     other = next(s for s in pick["stats"] if s["model"] == "beta")
     assert other["samples"] == other["retries"] == 5 and other["measured"] == 0
     assert other["tokens_per_pass"] is other["total_tokens"] is other["input_tokens"] is None
-    assert pick["source"] == "catalog" and pick["confidence"] == "low"
+    assert pick["source"] == "deferred" and not pick["model"]
 
 
-def test_empty_and_sparse_catalog_fallback(db):
+def test_empty_and_sparse_history_defers(db):
     result = compare(db)
-    assert result["profiles"] == {} and result["fallback"][""]["effort"] == "medium"
-    assert result["fallback"]["small"]["model"] == "alpha"
-    assert report(db, {"models": []}, RETRY_TRIGGERS, NOW)["fallback"][""]["source"] == "unavailable"
+    assert result["profiles"] == {} and not result["fallback"][""]["effort"]
+    assert not result["fallback"]["small"]["model"]
+    assert report(db, {"models": []}, RETRY_TRIGGERS, NOW)["fallback"][""]["source"] == "deferred"
     sample(db, "a")
     sample(db, "b", "beta", costs=(1,))
-    assert compare(db)["profiles"]["fix / small"]["source"] == "catalog"
+    assert compare(db)["profiles"]["fix / small"]["source"] == "deferred"
 
 
 def test_catalog_refresh_detects_new_candidate_and_reranks(db, monkeypatch):
@@ -111,13 +114,13 @@ def test_catalog_refresh_detects_new_candidate_and_reranks(db, monkeypatch):
     async def check():
         first = await catalog.get()
         assert not first["new_models"] and await catalog.get() is first
-        assert report(db, first, RETRY_TRIGGERS, NOW)["profiles"]["fix / small"]["source"] == "catalog"
+        assert report(db, first, RETRY_TRIGGERS, NOW)["profiles"]["fix / small"]["source"] == "deferred"
         catalog._fetched_at -= 601
         updated = report(db, await catalog.get(), RETRY_TRIGGERS, NOW)
         assert updated["new_models"] == ["beta"]
         assert updated["profiles"]["fix / small"]["model"] == "beta"
         catalog._fetched_at -= 601
-        assert report(db, await catalog.get(), RETRY_TRIGGERS, NOW)["profiles"]["fix / small"]["model"] == "alpha"
+        assert report(db, await catalog.get(), RETRY_TRIGGERS, NOW)["profiles"]["fix / small"]["source"] == "deferred"
 
     asyncio.run(check())
 
@@ -183,3 +186,32 @@ def test_concurrent_refresh_shares_one_new_model_snapshot(monkeypatch):
         assert all(s["new_models"] == ["beta"] for s in snapshots)
 
     asyncio.run(scenario())
+
+@pytest.mark.parametrize("difference", [
+    "same", "spaces", "unbalanced", "different", "repository", "revision", "tier", "contract",
+    "failed", "interrupted", "stopped", "no_pass", "tools", "subdir",
+])
+def test_unmatched_history_defers_without_exposing_prompt(db, difference):
+    for i in range(20):
+        text = f"Fix private dialog {i}"
+        if difference == "same":
+            text = "Fix private dialog"
+        elif difference == "spaces":
+            text = "Fix" + " " * (i + 1) + "private dialog"
+        outcome = "blocked" if difference == "no_pass" else "success"
+        sample(db, f"a{i}", prompt=text, outcome=outcome)
+        other = f"Fix private panel {i}" if difference == "different" else text
+        sample(db, f"b{i}", "beta", prompt=other, costs=(1,), outcome=outcome)
+    if difference == "unbalanced":
+        sample(db, "extra", prompt="Fix private dialog 1")
+    if difference in ("failed", "interrupted", "stopped"):
+        sample(db, "extra", "beta", prompt="Fix private dialog 1")
+        db._execute("UPDATE tasks SET status=? WHERE id='extra'", (difference,))
+    for field, key in (("repository", "repository"), ("revision", "base_sha"), ("tier", "service_tier"),
+                       ("contract", "completion_contract"), ("tools", "tool_profile"), ("subdir", "cwd_subdir")):
+        if difference == field:
+            db._execute(f"UPDATE tasks SET {key}=? WHERE id='a0'", ("priority" if field == "tier" else "other",))
+    result = compare(db)
+    pick = result["profiles"]["fix / small"]
+    assert pick["source"] == "deferred" and not pick["model"] and not pick["effort"]
+    assert "private" not in str(result)

@@ -1102,12 +1102,16 @@ class Database:
             rows = self._conn.execute(f"""
                 WITH recent AS (
                     SELECT id, model, reasoning_effort, task_outcome, evidence_result,
-                           substr(trim(prompt), 1, 512) AS beginning, length(trim(prompt)) AS size
+                           prompt, repository, base_sha, completion_contract, service_tier, status,
+                           cwd_subdir, tool_profile, sandbox, web_search_mode
                     FROM tasks
-                    WHERE status = 'completed' AND completion_pending = 0 AND manual_override = 0
-                      AND outcome_source != 'legacy' AND completion_checked_at BETWEEN ? AND ?
+                    WHERE status IN ('completed','failed','stopped','interrupted')
+                      AND completion_pending = 0 AND manual_override = 0 AND outcome_source != 'legacy'
+                      AND coalesce(nullif(completion_checked_at,''), finished_at, created_at) BETWEEN ? AND ?
                 ), usage AS (
                     SELECT t.task_id, count(*) AS turns,
+                           count(DISTINCT coalesce(t.service_tier, r.service_tier)) AS tiers,
+                           min(coalesce(t.service_tier, r.service_tier)) AS tier,
                            min(t.model) AS model, min(t.reasoning_effort) AS effort,
                            count(DISTINCT coalesce(t.model, '')) AS models,
                            count(DISTINCT coalesce(t.reasoning_effort, '')) AS efforts,
@@ -1127,15 +1131,18 @@ class Database:
                                 THEN round(sum(julianday(finished_at) - julianday(started_at)) * 86400) END AS seconds
                     FROM recent r JOIN task_attempts a ON a.task_id = r.id GROUP BY a.task_id
                 )
-                SELECT r.beginning, r.size, coalesce(u.model, r.model) AS model,
+                SELECT r.prompt, r.repository, r.base_sha, r.completion_contract, r.service_tier, r.status,
+                       r.cwd_subdir, r.tool_profile, r.sandbox, r.web_search_mode,
+                       coalesce(u.model, r.model) AS model,
                        coalesce(u.effort, r.reasoning_effort) AS effort,
                        r.task_outcome = 'success' AND evidence_result = 'PASS' AS passed,
-                       a.retries, a.seconds, u.turns = a.attempts AND u.valid AS measured,
-                       u.input_tokens, u.cached_input_tokens, u.output_tokens, u.reasoning_output_tokens
-                FROM recent r LEFT JOIN usage u ON u.task_id = r.id LEFT JOIN runs a ON a.task_id = r.id
-                WHERE (u.turns IS NULL OR (u.models = 1 AND u.efforts = 1))
+                       a.retries, a.seconds, u.turns = a.attempts AND u.valid AND u.tiers = 1
+                           AND u.tier = r.service_tier AS measured,
+                       u.input_tokens, u.cached_input_tokens, u.output_tokens, u.reasoning_output_tokens,
+                (u.turns IS NULL OR (u.models = 1 AND u.efforts = 1))
                   AND (a.min_effort IS NULL OR (a.min_effort = a.max_effort
-                       AND a.min_effort = coalesce(u.effort, r.reasoning_effort)))
+                       AND a.min_effort = coalesce(u.effort, r.reasoning_effort))) AS consistent
+                FROM recent r LEFT JOIN usage u ON u.task_id = r.id LEFT JOIN runs a ON a.task_id = r.id
                 """, (since, until, *retry_triggers)).fetchall()
         return [dict(row) for row in rows]
 

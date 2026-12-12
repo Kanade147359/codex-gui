@@ -423,7 +423,7 @@ function initDashboard() {
   function recommendationHtml(key) {
     const rec = report.profiles[key] || report.fallback[key.split(" / ")[1] || ""];
     const name = options.models.find((m) => m.slug === rec.model)?.name || rec.model;
-    const choice = name ? esc(name) + " · " + esc(effortLabel(rec.effort)) : "Unavailable";
+    const choice = name ? esc(name) + " · " + esc(effortLabel(rec.effort)) : "Recommendation deferred";
     const added = report.new_models.length ? " · New in Codex: " + esc(report.new_models.join(", ")) : "";
     const rows = (rec.stats || []).map((s) =>
       `<li><b>${esc(s.model)} · ${esc(effortLabel(s.effort))}</b> — Gate ${s.passed}/${s.samples} (${(100*s.gate_pass_rate).toFixed(1)}%)` +
@@ -431,7 +431,7 @@ function initDashboard() {
       `Input ${num(s.input_tokens)} (cached ${num(s.cached_input_tokens)}) · Output ${num(s.output_tokens)} (reasoning ${num(s.reasoning_output_tokens)})` +
       ` · Total ${num(s.total_tokens)} · Successful tasks ${num(s.completion_tokens)} · Per gate pass ${num(s.tokens_per_pass)}</li>`
     ).join("");
-    return `<strong>Recommended</strong> &nbsp;<b>${choice}</b> · ${esc(key || "Codex catalog")}` +
+    return `<strong>${name ? "Recommended" : "Model comparison"}</strong> &nbsp;<b>${choice}</b> · ${esc(key || "Codex catalog")}` +
       `<div class="small">${esc(rec.reason)}</div>` +
       `<div class="small muted">${rec.samples} samples · Last ${report.days} days · Confidence ${esc(rec.confidence)}${added}</div>` +
       (rows ? `<details class="small"><summary>Compare measurements · ${report.since.slice(0,10)} – ${report.until.slice(0,10)} UTC</summary>` +
@@ -440,7 +440,7 @@ function initDashboard() {
 
   function showTaskRecommendation() {
     if (!report) return;
-    const prompt = Array.from(f.prompt.value.trim());
+    const prompt = Array.from(f.prompt.value.trim().replace(/\s+/gu, " "));
     const beginning = prompt.slice(0, 512).join("").toLowerCase();
     const kind = Object.keys(report.kinds).find(k => report.kinds[k].some(w => beginning.includes(w))) || "other";
     const size = Object.keys(report.sizes).find(k => prompt.length <= report.sizes[k]) || "large";
@@ -456,7 +456,7 @@ function initDashboard() {
   function markRecommendation(rec) {
     // Only relabel existing options. A recommendation never selects a model or effort.
     for (const opt of modelSel.options) {
-      if (opt.dataset.label) opt.textContent = opt.dataset.label + (opt.value === rec?.model ? " — Recommended · " + effortLabel(rec.effort) : "");
+      if (opt.dataset.label) opt.textContent = opt.dataset.label + (rec?.model && opt.value === rec.model ? " — Recommended · " + effortLabel(rec.effort) : "");
     }
   }
   f.prompt.addEventListener("input", showTaskRecommendation);
