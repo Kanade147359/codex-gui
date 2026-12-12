@@ -113,9 +113,13 @@ def test_web_search_modes(git_repo, make_manager, fake_codex_state):
             ("cached", "cached", 1), ("live", "live", 1), ("disabled", "disabled", 0), (True, "live", 1), (False, "disabled", 0)]
         with pytest.raises(TaskError, match="invalid web search mode"):
             await create(m, git_repo, web_search="yes")
-        for t in made.values():
-            await finished(m, t["id"])
-        await m.shutdown()
+        try:
+            for t in made.values():
+                done = await finished(m, t["id"])
+                assert done["status"] == "completed", (t["id"], done["status"], done["status_detail"],
+                                                       done["last_failure_message"], messages(m, t["id"]))
+        finally:
+            await m.shutdown()
 
     go(scenario())
     assert [c["params"]["config"]["web_search"] for c in calls(fake_codex_state, "thread/start")].count("live") == 2
@@ -624,3 +628,25 @@ def test_compact_refuses_without_a_thread_or_with_exec(git_repo, make_manager):
         assert ei.value.code == "unsupported"
 
     go(scenario())
+
+
+def test_rate_limit_read_sees_complete_snapshot_during_turn_save(fake_codex_state, monkeypatch):
+    """A second task asks for limits while a turn worker is writing new totals."""
+    import io
+    import runpy
+    from pathlib import Path
+
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    server = runpy.run_path(str(Path(__file__).with_name("fake_app_server.py")))
+    server["save"]("first", {"turns": 1})
+    dump = json.dump
+    observed = []
+
+    def read_during_write(data, stream):
+        observed.append(server["rate_limits"]()["rateLimits"]["primary"]["usedPercent"])
+        dump(data, stream)
+
+    monkeypatch.setattr(json, "dump", read_during_write)
+    server["save"]("first", {"turns": 2})
+    assert observed == [31]
+    assert server["rate_limits"]()["rateLimits"]["primary"]["usedPercent"] == 32

@@ -58,8 +58,15 @@ def load(tid):
 
 
 def save(tid, data):
-    with open(thread_path(tid), "w") as f:
-        json.dump(data, f)
+    # rate_limits scans threads/ concurrently. Publish only complete snapshots.
+    pending = os.path.join(STATE, uuid.uuid4().hex + ".tmp")
+    try:
+        with open(pending, "x") as f:
+            json.dump(data, f)
+        os.replace(pending, thread_path(tid))
+    finally:
+        if os.path.exists(pending):
+            os.unlink(pending)
 
 
 def notify(method, **params):
