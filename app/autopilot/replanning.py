@@ -183,6 +183,12 @@ async def run(ap, node):
                 with ap.ledger.transaction() as c:
                     current = c.execute("SELECT state FROM ap_replans WHERE id=?", (record["id"],)).fetchone()
                     live = unpack(c.execute("SELECT * FROM ap_workflows WHERE id=?", (node["workflow_id"],)).fetchone())
+                    if (current["state"] == "queued" and live["state"] == "paused"
+                            and digest(live["plan"]) == fixed["expected_plan"]):
+                        c.execute("UPDATE ap_nodes SET state='replan_queued' WHERE id=? AND state='replanning' "
+                                  "AND candidate_id=? AND generation=?",
+                                  (node["id"], node["candidate_id"], node["generation"]))
+                        return
                     if current["state"] != "queued" or live["state"] != "running" or digest(live["plan"]) != fixed["expected_plan"]:
                         raise ValueError("stale replan dispatch")
                     c.execute("UPDATE ap_replans SET state='running',payload=? WHERE id=?", (canonical(dict(record["payload"], fixed_input=fixed)), record["id"]))

@@ -334,9 +334,11 @@ def test_legacy_claim_order_uses_reservation_not_id(db, make_manager, settings, 
 
 
 @pytest.mark.parametrize("status", ["queued", "retry_wait"])
-def test_upgrade_restores_previously_requeued_scheduled_retry(db, make_manager, tmp_path, settings, status):
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_upgrade_restores_previously_requeued_scheduled_retry(db, make_manager, tmp_path, settings, status, provider):
     first = make_manager()
-    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "x", provider=provider, worktree=str(tmp_path),
+        **({"provider_session_id": THREAD} if provider == "claude" else {"thread": THREAD}))
     row(db, "a")
     sid = sched(db, deps=["a"])
     first.tick()

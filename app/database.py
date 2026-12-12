@@ -478,7 +478,7 @@ class Database:
         from .recovery import RECOVERY_PROMPT
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            rows = self._conn.execute("""SELECT id, status, codex_thread_id, pending_turn FROM tasks
+            rows = self._conn.execute("""SELECT id, status, provider, provider_session_id, codex_thread_id, pending_turn FROM tasks
                 WHERE status IN ('queued','starting','running','retry_wait','failed','stopped')
                 AND pending_turn IS NOT NULL AND EXISTS (SELECT 1 FROM scheduled_instructions s
                     WHERE s.task_id=tasks.id AND s.started_at IS NOT NULL)""").fetchall()
@@ -491,7 +491,7 @@ class Database:
                         or pending.get("trigger") not in ("auto_retry", "restart_recovery", "manual_retry")
                         or pending.get("prompt") == RECOVERY_PROMPT):
                     continue
-                row = self.legacy_scheduled_retry(task, pending.get("prompt"), pending.get("resume_thread"))
+                row = self.legacy_scheduled_retry(dict(task), pending.get("prompt"), pending.get("resume_thread"))
                 if not row:
                     continue
                 if row["id"] is None and task["status"] in ("queued", "retry_wait"):

@@ -524,7 +524,8 @@ def test_interrupted_replanner_does_not_restart_or_create_tasks(make_manager, gi
     asyncio.run(run())
 
 
-def test_planner_pause_before_submission_preserves_one_reservation(make_manager, git_repo, monkeypatch):
+@pytest.mark.parametrize("pause", ["provider", "workflow"])
+def test_planner_pause_before_submission_preserves_one_reservation(make_manager, git_repo, monkeypatch, pause):
     from app.autopilot import replanning
 
     m = make_manager()
@@ -536,7 +537,10 @@ def test_planner_pause_before_submission_preserves_one_reservation(make_manager,
         result = await original(*args)
         prepares.append(True)
         if len(prepares) == 1:
-            m.providers.pause("codex")
+            if pause == "provider":
+                m.providers.pause("codex")
+            else:
+                await ap.control(args[1]["workflow_id"], "pause")
         return result
 
     monkeypatch.setattr(replanning, "fixed_input", pause_before_slot)
@@ -551,7 +555,10 @@ def test_planner_pause_before_submission_preserves_one_reservation(make_manager,
             assert ap.ledger.get("nodes", wid + ":A")["state"] == "replan_queued"
             assert [r["state"] for r in ap.ledger.rows("replans")] == ["queued"]
             assert len(prepares) == 1 and not planner.replans
-            m.providers.pause("codex", False)
+            if pause == "provider":
+                m.providers.pause("codex", False)
+            else:
+                await ap.control(wid, "resume")
             await drive(m, lambda: ap.ledger.view(wid)["state"] == "completed")
             assert len(planner.replans) == len(ap.ledger.rows("replans")) == 1
         finally:
