@@ -233,7 +233,7 @@ TASK_COLUMNS = (
 
 # Deliberately omit prompts, completion artifacts, tool configuration and process/session state.
 TASK_LIST_COLUMNS = (
-    "id name repository branch model reasoning_effort service_tier status git_summary branch_deleted "
+    "id name repository branch provider model reasoning_effort service_tier status git_summary branch_deleted "
     "created_at started_at finished_at last_turn_at context_tokens context_window context_guard compactions "
     "status_detail task_outcome outcome_reason retry_count max_retries next_retry_at last_failure_message"
 ).split()

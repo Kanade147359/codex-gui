@@ -135,3 +135,18 @@ def test_api_validation_legacy_compatibility_and_resume_filters(settings, monkey
         assert seen[-1] == ["task-001"]
         client.post("/api/tasks/resume-interrupted", json={})
         assert seen[-1] is None
+
+
+def test_page_preserves_provider_without_loading_session_details(db, make_manager):
+    seed_tasks(db, 2)
+    db.update_task("task-001", provider="claude", model="selected", provider_session_id="private",
+                   provider_usage='{"cost":1}', provider_subagents='[{"id":"child"}]')
+    db.add_turn(task_id="task-001", turn=1, session=1, thread_id="previous", created_at="now",
+                provider="codex", input_tokens=100, cached_input_tokens=75, output_tokens=5,
+                total_json="{}", kind="turn", model="previous-model")
+    first, second = make_manager().task_page_view()["tasks"]
+    assert (first["provider"], first["backend"], second["provider"]) == ("claude", "claude-exec", "codex")
+    assert first["effective_model"] == "selected" and first["cache_hit_rate"] is None
+    for row in (first, second):
+        assert not {"session_id", "provider_session_id", "provider_usage", "provider_options",
+                    "provider_subagents", "capabilities"}.intersection(row)

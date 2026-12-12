@@ -2413,11 +2413,14 @@ class TaskManager(CodexExecution):
         task["context"] = context_status(task["context_tokens"], task["context_window"],
                                          self.settings.context_warn_percent, bool(task["context_guard"]))
         task["backend"] = self.settings.backend if task["provider"] == "codex" else "claude-exec"
-        task["session_id"] = session_id(task)
-        task["capabilities"] = asdict(self.providers.get(task["provider"]).capabilities)
-        task["provider_usage"] = json.loads(task["provider_usage"] or "{}")
-        task["provider_subagents"] = json.loads(task["provider_subagents"] or "[]")
-        task["provider_options"] = json.loads(task["provider_options"] or "{}")
+        # A page contains only the provider identifier. Session and usage details
+        # are returned by the full task endpoints.
+        if "provider_options" in task:
+            task["session_id"] = session_id(task)
+            task["capabilities"] = asdict(self.providers.get(task["provider"]).capabilities)
+            task["provider_usage"] = json.loads(task["provider_usage"] or "{}")
+            task["provider_subagents"] = json.loads(task["provider_subagents"] or "[]")
+            task["provider_options"] = json.loads(task["provider_options"] or "{}")
         sched = (scheduled or {}).get(task["id"], {})
         task["scheduled_pending"], task["scheduled_ready"] = sched.get("pending", 0), sched.get("ready", 0)
         zone = ctx_guard.context_zone(task["context_tokens"], task["effective_model"] or task["model"], task["context_window"])
