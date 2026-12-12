@@ -270,8 +270,7 @@ class ReferenceInventory:
         self.mapped = {}
 
     def index_mounts(self):
-        if sys.platform.startswith("linux") and self.paths:
-            self.mounts = _mounts(Path("/proc/self"))
+        if self.mounts is not None and self.paths:
             # A link to a directory exposes mounted subtrees below it too.
             reachable = set(self.paths)
             for _, _, mountpoint in self.mounts:
@@ -373,6 +372,16 @@ class Scanner:
         self._kbuild_artifacts.clear()
         roots = sorted({Path(t["worktree"]) for t in self.tasks}, key=str)
         scratch = self.home / "tmp" / "tasks"
+        mountpoints = set()
+        if sys.platform.startswith("linux"):
+            try:
+                inventory.mounts = _mounts(Path("/proc/self"))
+            except (OSError, ValueError):
+                return [], [{"path": str(self.home), "reason": "worktree_mount_unknown"}]
+            for _, _, point in inventory.mounts:
+                if Path(point).is_relative_to(self.root) or Path(point).is_relative_to(scratch):
+                    mountpoints.add(Path(point))
+                    errors.append({"path": point, "reason": "uninspected_mount"})
         visited = set()
         cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
         cargo_dirs = {Path.home() / ".cargo"}
@@ -387,8 +396,9 @@ class Scanner:
         for directory in (self.root, scratch):
             cargo_dirs.update(parent / ".cargo" for parent in directory.parents)
         for root in [*roots, self.root, scratch]:
+            if any(root.is_relative_to(point) for point in mountpoints):
+                continue
             extra = root in (self.root, scratch) and root not in roots
-            managed = scratch if root == scratch else self.root
             if not plain_path(root) or (not extra and (not root.is_relative_to(self.root) or root == self.root)):
                 errors.append({"path": str(root), "reason": "unmanaged_or_symlink_worktree"})
                 continue
@@ -408,10 +418,6 @@ class Scanner:
             except (OSError, ValueError):
                 errors.append({"path": str(root), "reason": "worktree_unavailable"})
                 continue
-            try:
-                check_mounts(root, managed)
-            except (OSError, ValueError):
-                errors.append({"path": str(root), "reason": "worktree_mount_unknown"})
             reference_only = {root} if extra else set()
             def onerror(error):
                 errors.append({"path": error.filename, "reason": "discovery_unreadable"})
@@ -421,11 +427,15 @@ class Scanner:
                     dirs[:] = []
                     continue
                 visited.add(current)
+                if mountpoints:
+                    dirs[:] = [name for name in dirs if current / name not in mountpoints]
+                    files[:] = [name for name in files if current / name not in mountpoints]
                 if current.name == ".cargo" or (not cargo_home.is_absolute()
                                                  and current.parts[-len(cargo_home.parts):] == cargo_home.parts):
                     cargo_dirs.add(current)
                 references_only = current in reference_only
-                if not references_only and "Makefile" in files and ".config" in files:
+                if (not references_only and "Makefile" in files and ".config" in files
+                        and not any(point.is_relative_to(current) for point in mountpoints)):
                     source = kbuild_source(current, root)
                     if source is not None:
                         self._kbuild_sources[current] = source
@@ -474,6 +484,8 @@ class Scanner:
                     elif references_only or name in (".git", "target") or path in self._kbuild_artifacts:
                         reference_only.add(path)
         for directory in cargo_dirs:
+            if any(overlaps(directory, point) for point in mountpoints):
+                continue
             try:
                 inventory.cargo(directory)
             except (OSError, ValueError, RuntimeError):

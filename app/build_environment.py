@@ -4,6 +4,7 @@ Compiler outputs stay in their individual worktrees. Only compiler caches are
 shared; their directory, the compiler shims and task ownership records are kept
 separate so a task never receives write access to another task's metadata.
 """
+import errno
 import hashlib
 import json
 import os
@@ -312,6 +313,8 @@ class BuildEnvironment:
             finally:
                 os.close(fd)
         except OSError as error:
+            if error.errno != errno.ELOOP:
+                raise
             raise ValueError("managed sccache configuration was replaced") from error
         return path
 

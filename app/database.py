@@ -432,12 +432,11 @@ class Database:
                                                    ("task_id", "TEXT"), ("sha256", "TEXT NOT NULL DEFAULT ''"),
                                                    ("artifact_id", "TEXT")]),
                                   ("scheduled_instructions", [("attachment_ids", "TEXT NOT NULL DEFAULT '[]'")])):
-            have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
-            legacy_completion_upgrade = table == "tasks" and "task_outcome" not in have
             with self._lock, self._conn:
-                # Adding the outcome column and preserving historical success must commit together.
-                if legacy_completion_upgrade:
-                    self._conn.execute("BEGIN")
+                # Serialize schema inspection with ALTER across GUI processes.
+                self._conn.execute("BEGIN IMMEDIATE")
+                have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+                legacy_completion_upgrade = table == "tasks" and "task_outcome" not in have
                 for name, definition in migrations:
                     if name not in have:
                         self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")

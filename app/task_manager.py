@@ -89,6 +89,10 @@ class _Turn:
     final_text: str = ""  # this turn's last completed assistant message; never tool output
     ignore_dependencies: bool = False  # explicit Run Anyway only, survives queue/restart
     attachment_ids: list[str] = field(default_factory=list)
+    first_launch: bool = False  # still waiting for first execution, including checkout retries
+
+    def requires_dependencies(self):
+        return (self.trigger == "initial" or self.first_launch) and not self.ignore_dependencies
 
     def message(self) -> dict:
         return dict(prompt=self.prompt, attachment_ids=self.attachment_ids, kind=self.trigger)
@@ -98,7 +102,7 @@ class _Turn:
         return json.dumps({"prompt": self.prompt, "resume_thread": self.resume_thread, "thread_id": self.thread_id,
                            "kind": self.kind, "trigger": self.trigger, "service_tier": self.service_tier,
                            "started": self.started, "fresh_ok": self.fresh_ok, "ignore_dependencies": self.ignore_dependencies,
-                           "attachment_ids": self.attachment_ids})
+                           "attachment_ids": self.attachment_ids, "first_launch": self.first_launch})
 
     @classmethod
     def from_json(cls, raw: Optional[str]) -> Optional["_Turn"]:
@@ -110,7 +114,8 @@ class _Turn:
             return None
         return cls(d["prompt"], d.get("resume_thread"), d.get("thread_id"), d.get("kind") or "turn",
                    d.get("trigger") or "instruction", d.get("service_tier"), bool(d.get("started")), bool(d.get("fresh_ok")),
-                   ignore_dependencies=bool(d.get("ignore_dependencies")), attachment_ids=d.get("attachment_ids") or [])
+                   ignore_dependencies=bool(d.get("ignore_dependencies")), attachment_ids=d.get("attachment_ids") or [],
+                   first_launch=bool(d.get("first_launch")))
 
 
 class TaskError(Exception):
@@ -684,7 +689,9 @@ class TaskManager:
         if (task.get("status_detail") or "").startswith(WAIT_PREFIX):
             self.db.update_task(task_id, status_detail="")
         turn = self._pending_turn(task)
-        check_deps = turn.trigger == "initial" and not turn.ignore_dependencies
+        if task["worktree_pending"]:
+            turn.first_launch = True  # also covers pending retries saved before this field existed
+        check_deps = turn.requires_dependencies()
         if not self.db.claim_queued(task_id, self.instance_id, check_dependencies=check_deps):
             if check_deps and not self.db.dependencies_ready(task_id):
                 self.db.transition(task_id, "queued", "waiting_dependencies", claimed_by=None, claimed_at=None,
@@ -779,7 +786,7 @@ class TaskManager:
                 self._attempts.pop(task_id, None)
 
     def _pause_for_dependencies(self, task_id: str, turn: _Turn, log: TaskLog) -> bool:
-        if turn.trigger != "initial" or turn.ignore_dependencies or self.db.dependencies_ready(task_id):
+        if not turn.requires_dependencies() or self.db.dependencies_ready(task_id):
             return False
         task = self.get(task_id)
         if self.db.transition(task_id, task["status"], "waiting_dependencies", claimed_by=None, claimed_at=None,
@@ -799,6 +806,8 @@ class TaskManager:
             await self._check_images(turn.attachment_ids, resume=bool(turn.resume_thread), task_id=task_id)
         except (TaskError, FileError, AttachmentError) as e:
             self._settle(task_id, log, turn, "failed", failure=Failure("invalid_attachment", recovery.NON_RETRYABLE, str(e)))
+            return False
+        if self._pause_for_dependencies(task_id, turn, log):
             return False
         task = self.get(task_id)
         failure = await self._ensure_worktree(task, log)
@@ -971,10 +980,10 @@ class TaskManager:
             return _Turn("", resume_thread=thread, kind="compact", trigger=trigger, service_tier=turn.service_tier)
         if thread and (turn.started or turn.prompt == RECOVERY_PROMPT):  # (a recovery turn only exists after a started one)
             return _Turn(RECOVERY_PROMPT, resume_thread=thread, trigger=trigger, service_tier=turn.service_tier)
-        if thread:
-            return _Turn(turn.prompt, resume_thread=thread, trigger=trigger, service_tier=turn.service_tier,
-                         fresh_ok=turn.fresh_ok or turn.resume_thread is None, attachment_ids=list(turn.attachment_ids))
-        return _Turn(turn.prompt, trigger=trigger, service_tier=turn.service_tier, attachment_ids=list(turn.attachment_ids))
+        return _Turn(turn.prompt, resume_thread=thread, trigger=trigger, service_tier=turn.service_tier,
+                     fresh_ok=bool(thread) and (turn.fresh_ok or turn.resume_thread is None),
+                     attachment_ids=list(turn.attachment_ids),
+                     first_launch=turn.first_launch or turn.trigger == "initial", ignore_dependencies=turn.ignore_dependencies)
 
     def _mark_started(self, task_id: str, turn: _Turn) -> None:
         """Codex confirmed the turn started: remember it, so that a retry knows its instruction is in the thread."""

@@ -135,6 +135,20 @@ python -m pytest -q tests/test_gc_processes.py tests/test_artifact_gc.py tests/t
   -k 'marker_read_after or detached_backing_mount or invalid_build_directory'
 ```
 
+## Independent review of 8c70c42
+
+Eight cases in `d8e1b11` reproduced one P1 and three P2 issues. Retried
+first launches still require successful prerequisites after restart unless
+the user chose Run Anyway. The reverse inventory prunes same-device mounts
+before descending, including during Kbuild discovery. Transient sccache
+I/O errors preserve their error code. Concurrent database upgrades acquire
+a SQLite write reservation before inspecting and altering each table.
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py tests/test_storage.py tests/test_build_environment.py \
+  -k 'same_device_mount_never or concurrent_checkout_policy or sccache_config_preserves_transient or deferred_checkout_retry'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed
