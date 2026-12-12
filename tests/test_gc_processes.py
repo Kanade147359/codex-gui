@@ -1016,6 +1016,35 @@ def test_reference_obscured_by_overmount(proc_tree, reference):
         assert result["busy"] == [0]
 
 
+@pytest.mark.parametrize("error", [None, PermissionError, FileNotFoundError])
+def test_padded_mapping_addresses_and_open_descriptor(proc_tree, monkeypatch, error):
+    proc, uid, root, add = proc_tree
+    process = add()
+    _open_fd(process, "3", str(root / "busy"), 2)
+    device = root.stat().st_dev
+    (process / "maps").write_text(
+        f"00600000-00801000 r--p 00000000 {os.major(device):x}:{os.minor(device):x} 444 /lib.so\n")
+    original = processes._magic_mount_id
+    regions = []
+
+    def kernel(link):
+        if link.parent.name != "map_files":
+            return original(link)
+        regions.append(link.name)
+        if error:
+            raise error()
+        if link.name != "600000-801000":
+            raise FileNotFoundError()
+        return b"90"
+
+    monkeypatch.setattr(processes, "_magic_mount_id", kernel)
+    monkeypatch.setattr(processes.os, "geteuid", lambda: 0)
+    result = processes.observe([root], uid, proc)
+    assert result["busy"] == [0]
+    assert regions and set(regions) == {"600000-801000"}
+    assert result["unknown"] is (error is not None)
+
+
 @pytest.mark.parametrize("source", ["cwd", "exe", "maps"])
 def test_detached_backing_mount_cannot_clear_usage(proc_tree, monkeypatch, source):
     proc, uid, root, add = proc_tree
