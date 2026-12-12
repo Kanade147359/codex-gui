@@ -147,6 +147,18 @@ def test_missing_cli_preserves_backoff_across_restart(db, executable):
     asyncio.run(exercise())
 
 
+def test_exec_relative_path_does_not_probe_the_gui_copy(db, executable, monkeypatch):
+    monkeypatch.chdir(Path(executable).parent)
+    command = "./my-codex"
+    assert asyncio.run(CLIUpdates(db, command, "app-server").check())["status"] == "available"
+    cli.fetch_latest.reset_mock()
+    per_task = CLIUpdates(db, command, "exec")
+    assert per_task.delay() is None
+    result = asyncio.run(per_task.check())
+    assert result["status"] == "relative_path" and result["current"] is None
+    cli.fetch_latest.assert_not_awaited()
+
+
 def test_periodic_cache_settings_and_restart(db, executable, monkeypatch):
     now = [100000]
     monkeypatch.setattr(cli, "time", type("Clock", (), {"time": lambda: now[0]}))

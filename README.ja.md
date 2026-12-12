@@ -120,6 +120,10 @@ Linux・WSL・macOS で実行ファイルのリンク先から配布元を判定
 
 CLI 未検出、実行失敗、通信失敗、解析失敗を「更新なし」と区別します。実行は 5 秒、通信は 10 秒でタイムアウトし、自動再試行は 5 分から設定間隔を上限に倍増します。プロキシ環境変数は使わず、認証情報やプロジェクト情報を送信しません。実行するのは `--version` のみで、モデルの利用枠は消費しません。GUI 自体の更新とは独立しており、CLI のインストールや更新、app-server の再起動は行いません。
 
+exec で `./codex` などの相対パスを指定すると、worktree ごとに異なるファイルを実行できるため、更新確認を見送ります。`CODEX_BIN` には絶対パスか PATH 上のコマンド名を指定してください。
+
+手動確認は HTTP 202 ですぐに受付を返し、Dashboard が完了まで状態を取得します。終了処理の開始後は新規要求を 503 で拒否し、定期処理と実行中の確認をキャンセルします。後処理を待つのは最長 1 秒です。終了シグナルは確認専用のプロセスグループだけに送り、別セッションに標準出力が引き継がれても読み取りを打ち切ります。
+
 ## 追加指示
 
 1 タスクは 1 つの Codex thread を使い続けます。
@@ -211,7 +215,7 @@ CODEX_GUI_BROWSER=1 .venv/bin/python -m pytest tests/test_ui_attachments_browser
 Task 詳細に最新ターンの Input / Cached / Uncached / Cache hit / Output（あれば Reasoning）、**ターンごとの表**、ダッシュボードの **CACHE** 列に最新ターンの hit 率を表示します。
 
 - app-server の `thread/tokenUsage/updated`（exec では `turn.completed.usage`）は **thread の累積値**です。GUI は前回累積値との差を「そのターンの usage」として `turns` テーブルに保存します。
-  入力・出力の累積値が減った場合は生の値を使い、ログに記録します。内訳だけが減った場合は入力・出力の差分を維持し、確認できないキャッシュヒットは 0 とします。Reasoning とキャッシュ書き込みは各カウンターのリセット時や欠測をまたぐ場合に不明とします。
+  入力と出力は別々にリセットを判定し、減った側とその内訳だけに生の値を使います。確認できないキャッシュヒットは 0 とします。Reasoning とキャッシュ書き込みは、欠測や内訳のリセットをまたぐ場合、または対応する入力・出力の差分を超えた場合に不明とします。
 - Efficiency API 直下の `total_tokens` は再試行、中断、料金未登録モデルを含む記録済みの全ターンの入力と出力の合計です。Cached Input と Reasoning はそれぞれ入力と出力に含まれます。usage が届かなかった試行の消費量は計測できません。
 - Cache hit = `cached_input_tokens / input_tokens × 100`。`input_tokens == 0` のときは表示しません。
 - compaction も token を使うため、`turns` に `kind = compact` の行として残ります（表では `(compact)`）。

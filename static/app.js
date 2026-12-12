@@ -152,6 +152,7 @@ function initCliUpdates() {
   const messages = {
     unchecked: "未チェック", available: "更新あり", current: "更新なし",
     missing: "CLI 未導入またはパスが見つかりません", cli_error: "CLI を実行できません",
+    relative_path: "タスクごとに実行パスが異なるため確認できません。CODEX_BIN に絶対パスを指定してください。",
     network_error: "配布元との通信に失敗しました", parse_error: "バージョンを解析できません",
     check_error: "チェックに失敗しました",
   };
@@ -163,7 +164,7 @@ function initCliUpdates() {
     if (!check) return;
     enabled.checked = data.enabled;
     interval.value = String(data.interval_hours);
-    check.disabled = data.checking;
+    check.disabled = data.checking || data.status === "relative_path";
     const status = $("#cli-status");
     status.dataset.status = data.status;
     status.textContent = data.checking ? "確認中…" : messages[data.status];

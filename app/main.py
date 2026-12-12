@@ -72,7 +72,7 @@ def create_app(settings: Optional[Settings] = None, runner: Optional[CodexRunner
     app.state.completion_validation = completion.validation_capability()
     app.state.manager = TaskManager(settings, db, runner, app_server)
     app.state.catalog = ModelCatalog(settings.codex_bin)
-    app.state.cli_updates = CLIUpdates(db, settings.codex_bin)
+    app.state.cli_updates = CLIUpdates(db, settings.codex_bin, settings.backend)
     app.include_router(router)
     app.include_router(file_router)
     app.include_router(autopilot_router)

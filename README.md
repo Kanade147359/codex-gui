@@ -119,6 +119,10 @@ On Linux, WSL and macOS the check uses the same `CODEX_BIN` as tasks (default `c
 
 Missing CLI, execution errors, network failures and invalid versions have separate states from “no update”. CLI and network timeouts are 5 and 10 seconds respectively. Automatic retries start at 5 minutes and double up to the configured interval. Requests ignore proxy environment variables and send no credentials or project details. The check only runs `--version`, consumes no model quota, and is independent of GUI updates. It never installs or updates the CLI or restarts app-server.
 
+With the exec backend, a relative path such as `./codex` can resolve to a different file in each worktree. In that case the GUI skips the check. Set `CODEX_BIN` to an absolute path or use the command name on PATH.
+
+Manual checks return HTTP 202 immediately. The dashboard polls the cached status until the check finishes. During shutdown new requests return 503. The GUI cancels the timer and the shared check and waits up to one second for cleanup. It signals only the probe's own process group and closes its read pipe even if a detached process inherited the output.
+
 ## Follow-up Instructions
 
 A task keeps using a single Codex thread.
@@ -214,7 +218,7 @@ There is no usage-limit evasion, automatic fallback to an API key, multi-account
 The task detail shows the latest turn's Input / Cached / Uncached / Cache hit / Output (and Reasoning, if any), a **per-turn table**, and the dashboard's **CACHE** column shows the latest turn's hit rate.
 
 - The app-server's `thread/tokenUsage/updated` (for exec, `turn.completed.usage`) is the **cumulative value for the thread**. The GUI stores the difference from the previous cumulative value as "that turn's usage" in the `turns` table.
-  A decrease in cumulative input or output triggers a logged reset to the raw values. A decrease in a subset alone preserves the input and output deltas. Unverifiable cache hits count as zero. Optional reasoning and cache-write deltas stay unknown across resets of those counters or gaps in reporting.
+  Input and output reset independently. Only a counter that decreases is taken at its raw value along with its subsets. Unverifiable cache hits count as zero. Optional reasoning and cache-write deltas stay unknown across gaps, subset resets or a jump beyond the corresponding turn total.
 - The efficiency API's top-level `total_tokens` sums input and output once across all recorded turns, including retries, interrupted turns and models without pricing. Cached input and reasoning are already included. Attempts without usage reports cannot be measured.
 - Cache hit = `cached_input_tokens / input_tokens × 100`. Not shown when `input_tokens == 0`.
 - Compaction also consumes tokens, so it is kept in `turns` as a row with `kind = compact` (shown as `(compact)` in the table).

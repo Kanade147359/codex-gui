@@ -56,7 +56,7 @@ class UpdateSettings(BaseModel):
 
 
 class CheckResult(BaseModel):
-    status: Literal["unchecked", "available", "current", "missing", "cli_error",
+    status: Literal["unchecked", "available", "current", "missing", "cli_error", "relative_path",
                     "network_error", "parse_error", "check_error"] = "unchecked"
     path: str | None = None
     source: str | None = None
@@ -169,7 +169,7 @@ async def fetch_latest(source: str) -> Version:
 
 
 class CLIUpdates:
-    def __init__(self, db: Database, command: str):
+    def __init__(self, db: Database, command: str, backend: str = "app-server"):
         self.db = db
         self.command = command
         stored = db.get_settings("cli_updates.")
@@ -181,6 +181,9 @@ class CLIUpdates:
             self.result = CheckResult.model_validate_json(stored.get(CACHE_KEY, "{}"))
         except ValidationError:
             self.result = CheckResult()
+        # exec resolves ./codex relative to each task's cwd, which can differ from the GUI's.
+        if backend == "exec" and os.path.dirname(command) and not os.path.isabs(command):
+            self.result = CheckResult(status="relative_path", path=command)
         self._validating_cache = self.result.checked_at is not None
         self.wake = asyncio.Event()
         self._inflight: asyncio.Task | None = None
@@ -198,7 +201,7 @@ class CLIUpdates:
                 "checking": self._validating_cache or (self._inflight is not None and not self._inflight.done())}
 
     def delay(self) -> float | None:
-        if not self.settings.enabled:
+        if not self.settings.enabled or self.result.status == "relative_path":
             return None
         result = self.result
         now = time.time()
@@ -265,6 +268,8 @@ class CLIUpdates:
         return self.snapshot()
 
     async def _refresh(self):
+        if self.result.status == "relative_path":
+            return
         result = CheckResult()
         try:
             identity = await asyncio.to_thread(locate, self.command)
