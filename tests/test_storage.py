@@ -709,7 +709,8 @@ def test_storage_admission_counts_claimed_without_loading_payloads(make_manager,
     assert m._storage_active_count("claimed") == 2
 
 
-def test_deferred_checkout_retry_survives_restart(git_repo, make_manager, monkeypatch):
+@pytest.mark.parametrize("dependency", ["none", "revoked", "run_anyway"])
+def test_deferred_checkout_retry_survives_restart(git_repo, make_manager, monkeypatch, dependency):
     from app.task_manager import git
     first = make_manager(default_auto_retry=True, default_max_retries=2, retry_backoff_seconds=(3600,))
     original = git.create_worktree
@@ -721,16 +722,26 @@ def test_deferred_checkout_retry_survives_restart(git_repo, make_manager, monkey
             raise git.GitError("fatal: Unable to create '/r/.git/index.lock': File exists.")
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(git, "create_worktree", transient)
-
     async def scenario():
+        deps = []
+        if dependency != "none":
+            parent = await first.create_task(repository=str(git_repo), prompt="ok")
+            await wait_for(lambda: first.get(parent["id"])["task_outcome"] == "success")
+            deps = [parent["id"]]
+            if dependency == "run_anyway":
+                first.override_completion(parent["id"], "blocked", "requires work", False)
+        monkeypatch.setattr(git, "create_worktree", transient)
         with launch_guard(first.settings.home, exclusive=True):
-            task = await first.create_task(repository=str(git_repo), prompt="ok")
+            task = await first.create_task(repository=str(git_repo), prompt="ok", depends_on=deps)
+            if dependency == "run_anyway":
+                await first.run_anyway(task["id"])
         assert task["worktree_pending"] and not Path(task["worktree"]).exists()
         first._tick_queue()
         tid = task["id"]
         await wait_for(lambda: first.get(tid)["status"] == "retry_wait")
         before = first.get(tid)
+        if dependency == "revoked":
+            first.override_completion(parent["id"], "blocked", "requires work", False)
         await first.shutdown()
         second = make_manager()
         try:
@@ -740,9 +751,58 @@ def test_deferred_checkout_retry_survives_restart(git_repo, make_manager, monkey
             second._tick_retries()
             assert len(calls) == 1
             assert second._start_retry(tid) and not second._start_retry(tid)
+            if dependency == "revoked":
+                assert second.get(tid)["status"] == "waiting_dependencies"
+                assert not Path(task["worktree"]).exists() and len(calls) == 1
+                second.override_completion(parent["id"], "success", "reviewed", True)
+                second._evaluate_one(tid)
+                second._tick_queue()
+            if dependency == "run_anyway":
+                assert json.loads(second.get(tid)["pending_turn"])["ignore_dependencies"]
             await wait_for(lambda: second.get(tid)["status"] == "completed")
             assert calls == [task["base_sha"]] * 2
             assert len(second.db.list_attempts(tid)) == 2
         finally:
             await second.shutdown()
     asyncio.run(scenario())
+
+
+def test_concurrent_checkout_policy_migration(tmp_path, monkeypatch):
+    import sqlite3
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from app import database
+
+    path = tmp_path / "legacy.db"
+    with monkeypatch.context() as patch:
+        patch.setattr(database, "TASK_MIGRATIONS", [
+            m for m in database.TASK_MIGRATIONS if m[0] != "checkout_pinned"])
+        db = database.Database(path)
+        db.set_setting("artifact_gc.auto_delete", "true")
+        db.close()
+    barrier = threading.Barrier(2)
+    connect = sqlite3.connect
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            rows = super().execute(sql, *args)
+            if sql == "PRAGMA table_info(tasks)" and not self.in_transaction:
+                # Hold both unreserved readers after they see the old schema.
+                rows = list(rows)
+                barrier.wait(timeout=5)
+            return rows
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=Connection, **kw))
+
+    def migrate():
+        db = database.Database(path)
+        try:
+            assert db.get_settings("artifact_gc.")["artifact_gc.auto_delete"] == "false"
+            assert db._conn.execute("SELECT checkout_pinned FROM tasks").fetchall() == []
+        finally:
+            db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        futures = [threads.submit(migrate) for _ in range(2)]
+        for future in futures:
+            future.result()

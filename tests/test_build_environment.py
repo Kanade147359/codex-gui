@@ -349,6 +349,25 @@ def test_relative_cargo_home_respects_incremental(build_setup, monkeypatch):
     assert "CARGO_INCREMENTAL" not in BuildEnvironment(settings).prepare(owner)["build_env"]
 
 
+@pytest.mark.parametrize("operation", ["read", "fsync"])
+def test_sccache_config_preserves_transient_io(build_setup, monkeypatch, operation):
+    import errno
+    _, _, settings = build_setup
+    build = BuildEnvironment(settings)
+    if operation == "read":
+        build._sccache_config()
+
+    def fail(*args):
+        raise OSError(errno.EIO, "transient failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, operation, fail)
+        with pytest.raises(OSError) as error:
+            build._sccache_config()
+        assert error.value.errno == errno.EIO
+    assert build._sccache_config().is_file()
+
+
 def test_sccache_config_competing_creators_publish_complete_files(build_setup, monkeypatch):
     from app.build_environment import SCCACHE_CONFIG
     _, _, settings = build_setup

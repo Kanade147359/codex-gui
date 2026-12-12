@@ -873,6 +873,30 @@ def test_ignored_source_and_database_sidecars_survive_gc(environment, name):
     assert protected.read_text() == "keep"
 
 
+@pytest.mark.parametrize("kind", ["target", "scratch", "kbuild"])
+def test_same_device_mount_never_walked(environment, monkeypatch, kind):
+    settings, db, root, now, _ = environment
+    if kind == "target":
+        mount = cache(root, now) / "debug"
+    elif kind == "scratch":
+        mount = _scratch(settings, root) / "mounted"
+        mount.mkdir()
+    else:
+        mount = kbuild_cache(root, now)[1] / "sched"
+    monkeypatch.setattr(gc, "_mounts", lambda proc: [((8, 1), "/", "/"), ((8, 1), "/external", str(mount))])
+    original = os.scandir
+
+    def guard(path):
+        if not isinstance(path, int):
+            assert not Path(path).is_relative_to(mount), "crossed a bind mount"
+        return original(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", guard)
+        result = scan(environment)
+        assert result["discovery_errors"] and result["candidate_count"] == 0
+
+
 def test_same_device_bind_mount_appearing_before_removal_is_protected(environment, monkeypatch):
     settings, db, root, now, _ = environment
     target = cache(root, now)
