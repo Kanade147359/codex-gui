@@ -23,45 +23,88 @@ The PR description records the final head, CI results and review status.
 | WSL2 host process probe, Linux 6.18.58.1, helper disabled | Empty and closed probes returned no busy roots. An open FD and a child cwd each returned root 0. All four observations remained unknown with permission denials. Thread churn also occurred. Inside the isolated PID namespace the reason was visibility_unknown. **Complete host visibility remains unverified.** |
 | GC | Default deletion off, Dry Run preserved file identities, sizes and mtimes and reported zero release. Destructive test cases use only disposable fixtures. Missing ownership, active jobs, pending work, incomplete observations and bind mounts exclude removal. |
 
-## Repeatable owner acceptance
+## WSL2 acceptance follow-up on 2026-12-12
 
-1. Leave automatic deletion off. Use a disposable canonical GUI home and a
-   separate loopback port if running the GUI. Never point a second GUI at a
-   live database. Run the commands in [build storage](build-storage.md#validation).
-2. From a normal WSL shell in the checkout, run the following read-only
-   observer test. It creates and removes only its own temporary probe.
-   Expected busy indexes are `[]`, `[0]`, `[]`. Any unknown result blocks
-   acceptance for deletion, even if these indexes match.
+The application and regression tests are unchanged from `308945e`. The follow-up
+adds a [disposable check](../tools/check_storage_gc.py) and operator instructions.
+The final commit and its Actions run are linked from PR #27. Independent review
+was unavailable because the agent thread limit was reached. No severity sign-off
+was obtained. Keep the draft open for an independent reviewer.
+
+The check creates seven Git worktrees, a separate SQLite DB and three scratch
+directories. It advances only the test process clock ten days for retention.
+The filesystem, Git inventory, task ownership and process observer are real.
+Both WSL runs used the assigned ext4 filesystem, disabled the helper, left
+automatic deletion off, released zero bytes, preserved all 50 file hashes,
+inodes and mtimes and seven task records, and passed SQLite integrity checks.
+
+| Probe | Real process observation | Dry Run result |
+| --- | --- | --- |
+| Private user, PID and mount namespaces with tini as PID 1 | Only the FD holder was busy. No unknown. | Both eligible entries identified, all eight protected entries excluded. |
+| Normal WSL host namespace | Only the FD holder was busy. Four permission denials left visibility unknown. | Zero candidates. Nine entries had incomplete process visibility. One had invalid ownership. Host acceptance remains inconclusive. |
+
+Eligible entries were an idle Rust target and its owned scratch. Protected
+entries were a running task's target and scratch, an open target, a declared
+artifact, ignored source, a database, a keep marker and mismatched scratch
+ownership. The two positive results cover this fixture only. A separate WSL
+probe created a bind alias inside a private child mount namespace. It returned
+idle, busy, idle before, during and after opening the aliased file, with no
+unknown observations. No system mount or privileged helper was changed.
+
+For both exec and app-server test doubles, raising the admission minimum to
+23 GiB against about 15 GiB measured free space delayed initial checkout and
+a continuation. Reducing the minimum to 1 GiB allowed one attempt per turn.
+Repeated scheduler ticks preserved the thread, pending work and uncommitted
+edit without a retry. This exercise changed only test settings. The storage
+suite also injects disk and inode exhaustion and recovery.
+
+## Owner runbook
+
+From a reviewed checkout in a normal WSL shell, use the project Python
+environment with development dependencies. The check needs no running GUI.
+It creates a fresh home under the temporary directory and never opens the
+configured production DB. Use an existing writable directory on the desired
+filesystem as `TMPDIR`. Leave deletion disabled throughout.
 
 ```bash
-CODEX_GUI_GC_PROCESS_HELPER=0 python3 - <<'PY'
-from collections import Counter
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from app.gc_processes import inspect_usage
-
-with TemporaryDirectory() as directory:
-    def probe():
-        result = inspect_usage([Path(directory)])
-        print(result["source"], result["busy"], result["unknown"],
-              Counter(item["reason"] for item in result["errors"]))
-    probe()
-    with (Path(directory) / "test").open("w"):
-        probe()
-    probe()
-PY
+CODEX_GUI_GC_PROCESS_HELPER=0 python -m tools.check_storage_gc
 ```
 
-3. Only with owner approval, use the [reviewed helper procedure](gc-process-helper.md)
-   for protocol 3 and rerun with the opt-in enabled. Never relax visibility
-   checks. Verify that mounting an idle alias alone leaves it idle and a
-   process using the alias is detected. Real privileged and bind-mount
-   acceptance remain outstanding. Synthetic namespace fixtures cover both.
-4. In Storage, confirm the delete switch is off and deletion is disabled.
-   Select **Dry Run**, inspect the new run ID and compare candidates with the
-   disposable sources, uncommitted edits, declared outputs, DB and active
-   tasks. Require zero released bytes, unchanged content and no protected
-   candidates. Refresh must reuse the saved run. Keep automatic deletion off.
-5. Before merging, require green final-head Actions, independent review and
-   resolution of all P0/P1/P2 findings. A skipped test supplies no evidence
-   for the corresponding platform or provider.
+The two probe indexes represent the idle and open worktrees, respectively.
+Require `busy [1]`, `unknown False`, two candidates, eight protected entries,
+zero released bytes, unchanged files and tasks, and SQLite integrity `ok`.
+An inconclusive result exits nonzero. A busy index means an observed
+reference. Unknown means the observer could not clear the remaining roots.
+
+For a reproducible positive control on WSL or Linux with unprivileged user
+namespaces and an available tini binary, use the following isolated command.
+No sudo is required. A successful isolated run cannot clear host uncertainty.
+
+```bash
+CODEX_GUI_GC_PROCESS_HELPER=0 unshare --map-current-user --mount \
+  --propagation private --pid --fork --mount-proc -- tini -- \
+  python -m tools.check_storage_gc
+```
+
+The WSL host had a protocol 2 observer installed. This PR requires protocol 3.
+The old helper was neither invoked nor modified. If the ordinary host check
+reports permission denials, only the owner may authorize a replacement after
+reviewing the [helper and installer](gc-process-helper.md#install-from-a-reviewed-checkout).
+Run the preflight first. Stop on errors. The second command installs privileged
+files and must wait for explicit approval. The final commands verify the
+observer and repeat the disposable test on the host.
+
+```bash
+bash tools/install-gc-process-helper.sh --check
+# Owner approval required before installation
+bash tools/install-gc-process-helper.sh
+CODEX_GUI_GC_PROCESS_HELPER=1 /usr/bin/python3 -I -S app/gc_processes.py --check
+CODEX_GUI_GC_PROCESS_HELPER=1 python -m tools.check_storage_gc
+```
+
+Require complete observations and the same candidate set on the host.
+Permission fallback cannot clear other errors. Preserve exclusions and inspect
+the reported stages if visibility remains unknown. Do not enable automatic GC,
+restart the service or point another GUI at production for these checks.
+Before merge, obtain independent review of the final diff and resolve any
+P0/P1/P2 findings, then confirm final-head CI and the remaining acceptance gates.

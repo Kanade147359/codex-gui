@@ -90,17 +90,17 @@ fallback completed. `"source": "local"` with `"unknown": false` means the normal
 scan was already sufficient. An `unknown` result exits with status 1 and keeps
 GC protected; the helper does not turn other exclusions into candidates.
 
-Stop the existing GUI normally, wait for it to exit, and launch the same
-checkout as the ordinary user with the opt-in flag:
+No service restart is required for acceptance. From a normal WSL shell, after
+the owner approves and installs the reviewed helper, use the disposable
+[storage acceptance check](storage-validation.md#owner-runbook).
 
 ```bash
-CODEX_GUI_GC_PROCESS_HELPER=1 ./run.sh
+CODEX_GUI_GC_PROCESS_HELPER=1 python -m tools.check_storage_gc
 ```
 
-Keep the existing `CODEX_GUI_HOME` and other launch settings. Use **Storage → Dry
-Run** to inspect the result. This flag does not change the saved GC deletion
-setting: an existing enabled setting is still enabled. Do not start another GUI
-against the same database just to test the helper.
+The flag applies only to this invocation. It leaves the running GUI and its
+saved deletion preference unchanged. Keep deletion disabled. Do not launch
+a second GUI on the same database. Deployment requires a separate decision.
 
 Different mount namespaces are checked using their actual path references.
 An overlapping bind mount does not block an unrelated cache unless the
