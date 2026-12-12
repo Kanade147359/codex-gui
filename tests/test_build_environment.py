@@ -337,3 +337,33 @@ def test_cargo_incremental_config_preserved(build_setup, file, text, has_sccache
     config.write_text(text)
     values = BuildEnvironment(settings).prepare(original)["build_env"]
     assert "CARGO_INCREMENTAL" not in values and "RUSTC_WRAPPER" not in values
+
+
+def test_relative_cargo_home_respects_incremental(build_setup, monkeypatch):
+    base, _, settings = build_setup
+    owner = task(base, cwd_subdir="src")
+    custom = Path(owner["worktree"]) / "src/custom"
+    custom.mkdir(parents=True)
+    (custom / "config").write_text("build.incremental = true")
+    monkeypatch.setenv("CARGO_HOME", "custom")
+    assert "CARGO_INCREMENTAL" not in BuildEnvironment(settings).prepare(owner)["build_env"]
+
+
+def test_sccache_config_competing_creators_publish_complete_files(build_setup, monkeypatch):
+    from app.build_environment import SCCACHE_CONFIG
+    _, _, settings = build_setup
+    first, second = BuildEnvironment(settings), BuildEnvironment(settings)
+    actual = first.root / "sccache.toml"
+    original = os.fdopen
+    observations = []
+
+    def before_write(fd, *args, **kwargs):
+        if not observations:
+            observations.append(actual.exists())
+            assert second._sccache_config().read_bytes() == SCCACHE_CONFIG
+        return original(fd, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", before_write)
+    assert first._sccache_config().read_bytes() == SCCACHE_CONFIG
+    assert observations == [False]
+    assert list(first.root.iterdir()) == [actual]

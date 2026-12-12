@@ -687,7 +687,10 @@ def test_http_api_schedule_list_and_cancel(git_repo, settings, tmp_path):
         assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
         assert c.delete(f"/api/tasks/{x}/scheduled/{sid}").status_code == 409
         assert c.delete(f"/api/tasks/{x}/scheduled/9999").status_code == 404
-        c.post(f"/api/tasks/{a}/messages", json={"prompt": "wake up"})
+        # The other task can still be preparing its build environment.
+        wait(a, {"running"})
+        wake = c.post(f"/api/tasks/{a}/messages", json={"prompt": "wake up"})
+        assert wake.status_code == 200, wake.text
         wait(a, {"completed"})
         import time
         time.sleep(0.5)

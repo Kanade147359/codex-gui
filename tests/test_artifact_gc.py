@@ -1477,3 +1477,32 @@ def test_database_available_during_slow_gc_io(environment, monkeypatch, kind, ph
         result = job.result(timeout=10)
     assert target.is_dir() == (phase == "probe")
     assert (result["released_bytes"] == 0) == (phase == "probe")
+
+
+@pytest.mark.parametrize("kind", ["target", "scratch"])
+def test_relative_cargo_home_is_task_local(environment, monkeypatch, kind):
+    settings, db, root, now, _ = environment
+    other = _other_task(environment)
+    db.update_task("other", cwd_subdir="project")
+    custom = other / "project/cargo-home"
+    custom.mkdir(parents=True)
+    monkeypatch.setenv("CARGO_HOME", "cargo-home")
+    if kind == "target":
+        path = cache(root, now)
+    else:
+        path = _scratch(settings, root)
+        (path / "scratch.bin").write_bytes(b"keep")
+    (custom / "config.toml").write_text(f'build.target-dir = "{path}"')
+    result = _collection(environment).run(False)
+    assert path.exists() and result["released_bytes"] == 0
+
+
+def test_pending_inputs_snapshot_uses_source_index(environment):
+    _, db, *_ = environment
+    with db._conn:
+        db._conn.executemany("""INSERT INTO artifact_requests(task_id,source_task_id,relative_path,attachment_id)
+                                VALUES (?,?,?,?)""", [(str(i), "owner", str(i), "bound" if i else None)
+                                                      for i in range(500)])
+    assert json.loads(db.gc_tasks()[0]["gc_pending_inputs"]) == ["0"]
+    plan = [r[3] for r in db._conn.execute("EXPLAIN QUERY PLAN " + gc.TASK_SNAPSHOT_SQL)]
+    assert any("SEARCH r USING" in row and "source_task_id=?" in row for row in plan), plan

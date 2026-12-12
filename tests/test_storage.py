@@ -683,3 +683,42 @@ def test_storage_admission_counts_claimed_without_loading_payloads(make_manager,
     assert m._storage_active_count() == 3
     assert m._storage_active_count("wait") == 3
     assert m._storage_active_count("claimed") == 2
+
+
+def test_deferred_checkout_retry_survives_restart(git_repo, make_manager, monkeypatch):
+    from app.task_manager import git
+    first = make_manager(default_auto_retry=True, default_max_retries=2, retry_backoff_seconds=(3600,))
+    original = git.create_worktree
+    calls = []
+
+    async def transient(*args, **kwargs):
+        calls.append(args[-1])
+        if len(calls) == 1:
+            raise git.GitError("fatal: Unable to create '/r/.git/index.lock': File exists.")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(git, "create_worktree", transient)
+
+    async def scenario():
+        with launch_guard(first.settings.home, exclusive=True):
+            task = await first.create_task(repository=str(git_repo), prompt="ok")
+        assert task["worktree_pending"] and not Path(task["worktree"]).exists()
+        first._tick_queue()
+        tid = task["id"]
+        await wait_for(lambda: first.get(tid)["status"] == "retry_wait")
+        before = first.get(tid)
+        await first.shutdown()
+        second = make_manager()
+        try:
+            assert second.recover() == []
+            assert second.get(tid)["status"] == "retry_wait"
+            assert second.get(tid)["next_retry_at"] == before["next_retry_at"]
+            second._tick_retries()
+            assert len(calls) == 1
+            assert second._start_retry(tid) and not second._start_retry(tid)
+            await wait_for(lambda: second.get(tid)["status"] == "completed")
+            assert calls == [task["base_sha"]] * 2
+            assert len(second.db.list_attempts(tid)) == 2
+        finally:
+            await second.shutdown()
+    asyncio.run(scenario())
