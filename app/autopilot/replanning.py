@@ -160,12 +160,7 @@ async def run(ap, node):
     planner_provider = "codex"
     try:
         fixed = await fixed_input(ap, node, record, root)
-        with ap.ledger.transaction() as c:
-            current = c.execute("SELECT state FROM ap_replans WHERE id=?", (record["id"],)).fetchone()
-            live = unpack(c.execute("SELECT * FROM ap_workflows WHERE id=?", (node["workflow_id"],)).fetchone())
-            if current["state"] != "queued" or live["state"] != "running" or digest(live["plan"]) != fixed["expected_plan"]:
-                raise ValueError("stale replan dispatch")
-            c.execute("UPDATE ap_replans SET state='running',payload=? WHERE id=?", (canonical(dict(record["payload"], fixed_input=fixed)), record["id"]))
+        live = ap.ledger.get("workflows", node["workflow_id"])
         log_dir = ap.root / "logs" / record["id"]
         log_dir.mkdir(parents=True, exist_ok=True)
         attempt = dict(id=record["id"], event_log=str(log_dir / "replan.jsonl"))
@@ -184,6 +179,13 @@ async def run(ap, node):
             await slots.acquire()
         try:
             async with reader_slot(ap.manager.providers, planner_provider):
+                # Reserve only after acquiring the slot and rechecking the pause.
+                with ap.ledger.transaction() as c:
+                    current = c.execute("SELECT state FROM ap_replans WHERE id=?", (record["id"],)).fetchone()
+                    live = unpack(c.execute("SELECT * FROM ap_workflows WHERE id=?", (node["workflow_id"],)).fetchone())
+                    if current["state"] != "queued" or live["state"] != "running" or digest(live["plan"]) != fixed["expected_plan"]:
+                        raise ValueError("stale replan dispatch")
+                    c.execute("UPDATE ap_replans SET state='running',payload=? WHERE id=?", (canonical(dict(record["payload"], fixed_input=fixed)), record["id"]))
                 result = await ap.providers[planner_provider].start_replan(dict(candidate, replan_input=fixed),
                             planner_policy, root, attempt, on_identity)
         finally:
@@ -212,6 +214,9 @@ async def run(ap, node):
     except (ProviderFailure, ValueError, OSError, KeyError) as error:
         with ap.ledger.transaction() as c:
             row = unpack(c.execute("SELECT * FROM ap_replans WHERE id=?", (record["id"],)).fetchone())
+            if isinstance(error, ProviderFailure) and error.kind == "provider_paused" and row["state"] == "queued":
+                c.execute("UPDATE ap_nodes SET state='replan_queued' WHERE id=? AND state='replanning'", (node["id"],))
+                return
             c.execute("UPDATE ap_replans SET state='blocked',payload=? WHERE id=? AND state IN ('queued','running')",
                       (canonical(dict(row["payload"], reason=redact(str(error)))), record["id"]))
             c.execute("UPDATE ap_nodes SET state='blocked_replan',reason=? WHERE id=? AND state='replanning'",

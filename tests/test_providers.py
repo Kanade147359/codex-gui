@@ -509,3 +509,50 @@ def test_provider_reconfiguration_defers_dispatch_without_duplicate_attempts(git
         assert len(m.db.list_attempts(task['id'])) == 1
         await m.shutdown()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("when", ["slot", "prepared"])
+def test_pause_during_launch_keeps_one_pending_claude_turn(git_repo, make_manager, monkeypatch, when):
+    from app.autopilot.providers import reader_slot
+    from app.task_manager import _Turn
+
+    m = configure(make_manager())
+    m.providers.save("claude", {"max_concurrent": 1})
+
+    async def scenario():
+        try:
+            first = await create(m, git_repo)
+            done = await finished(m, first)
+            thread = session_id(done)
+            tid = first["id"]
+            if when == "slot":
+                async with reader_slot(m.providers, "claude"):
+                    await m.send_instruction(tid, "ok continue")
+                    await wait_for(lambda: tid in m._attempts)
+                    m.providers.pause("claude")
+            else:
+                prepare = m._prepare
+
+                async def pause_prepared(*args):
+                    result = await prepare(*args)
+                    m.providers.pause("claude")
+                    return result
+
+                monkeypatch.setattr(m, "_prepare", pause_prepared)
+                await m.send_instruction(tid, "ok continue")
+            await wait_for(lambda: tid not in m._jobs)
+            waiting = m.get(tid)
+            assert waiting["status"] == "queued" and not waiting["claimed_by"]
+            assert _Turn.from_json(waiting["pending_turn"]).resume_thread == thread
+            assert len(fixture_calls(done["worktree"]).read_text().splitlines()) == 1
+            if when == "prepared":
+                monkeypatch.setattr(m, "_prepare", prepare)
+            m.providers.pause("claude", False)
+            m.tick()
+            m.tick()
+            assert session_id(await finished(m, first)) == thread
+            assert len(fixture_calls(done["worktree"]).read_text().splitlines()) == 2
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())

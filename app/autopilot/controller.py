@@ -561,6 +561,9 @@ class Autopilot:
                     self._spawn(n, state, "validating", self._validate)
                     validators += 1
                 elif state == "replan_queued" and reviews < min(policy["review_slots"], self.manager.settings.autopilot_review_slots):
+                    planner = policy.get("roles", {}).get("planner", {}).get("provider", "codex")
+                    if self.manager.providers.paused(planner):
+                        continue
                     self._spawn(n, state, "replanning", lambda node: replanning.run(self, node))
                     reviews += 1
                 elif state in ("review_queued", "waiting_provider") and reviews < min(

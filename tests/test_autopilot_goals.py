@@ -522,3 +522,39 @@ def test_interrupted_replanner_does_not_restart_or_create_tasks(make_manager, gi
         assert not ap.ledger.rows("acceptances", "candidate_id IN (SELECT id FROM ap_candidates WHERE node_id=?)", (wid + ":A",))
         await m.shutdown()
     asyncio.run(run())
+
+
+def test_planner_pause_before_submission_preserves_one_reservation(make_manager, git_repo, monkeypatch):
+    from app.autopilot import replanning
+
+    m = make_manager()
+    ap, planner = install_goal(m)
+    original = replanning.fixed_input
+    prepares = []
+
+    async def pause_before_slot(*args):
+        result = await original(*args)
+        prepares.append(True)
+        if len(prepares) == 1:
+            m.providers.pause("codex")
+        return result
+
+    monkeypatch.setattr(replanning, "fixed_input", pause_before_slot)
+
+    async def scenario():
+        try:
+            wid = await register(ap, workflow(git_repo))
+            await drive(m, lambda: prepares and not ap.jobs.get(wid + ":A"))
+            for _ in range(3):
+                m.tick()
+                await asyncio.sleep(0)
+            assert ap.ledger.get("nodes", wid + ":A")["state"] == "replan_queued"
+            assert [r["state"] for r in ap.ledger.rows("replans")] == ["queued"]
+            assert len(prepares) == 1 and not planner.replans
+            m.providers.pause("codex", False)
+            await drive(m, lambda: ap.ledger.view(wid)["state"] == "completed")
+            assert len(planner.replans) == len(ap.ledger.rows("replans")) == 1
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())

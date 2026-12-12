@@ -917,6 +917,11 @@ class TaskManager(CodexExecution):
     def _pause_for_dependencies(self, task_id: str, turn: _Turn, log: TaskLog) -> bool:
         if self._cancel_before_launch(task_id, turn, log):
             return True
+        # Slot acquisition and preparation can both yield while another job
+        # pauses this provider. Preserve the turn until explicit queue resume.
+        if self.providers.paused(self.get(task_id)["provider"]):
+            self._requeue_start(task_id, turn, log, "provider_wait", "Waiting for provider queue resume.")
+            return True
         if turn.scheduled_launch and not self.db.scheduled_dependencies_ready(task_id):
             # Keep the running instruction's reservation on this thread. Its
             # prerequisites belong to the instruction, not the initial task.
