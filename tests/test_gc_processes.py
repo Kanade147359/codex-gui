@@ -1054,3 +1054,34 @@ def test_permission_denial_cannot_clear_unknown_aliases_with_v3(proc_tree, monke
     monkeypatch.setattr(processes, "_helper_snapshot", lambda roots: snapshot(uid=uid))
     monkeypatch.setenv("CODEX_GUI_GC_PROCESS_HELPER", "1")
     assert processes.process_usage([root]) == (set(), True)
+
+
+@pytest.mark.parametrize("race", ["new_pid", "pid_reuse", "namespace", "mounts", "observer_namespace"])
+def test_review_process_inventory_stays_consistent(proc_tree, monkeypatch, race):
+    proc, uid, root, add = proc_tree
+    first, second = add(), add(pid=44)
+    original = processes._process_paths
+    patched = []
+    original_iterdir = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda path: iter(sorted(original_iterdir(path)))
+                        if path == proc else original_iterdir(path))
+
+    def mutate(thread, environment):
+        if thread == second and not patched:
+            patched.append(True)
+            if race == "new_pid":
+                add(pid=43, cwd=root)
+            elif race == "pid_reuse":
+                (first / "stat").write_text("42 (reused) S " + "0 " * 18 + "101 0\n")
+            elif race == "mounts":
+                with (first / "mountinfo").open("a") as mountinfo:
+                    mountinfo.write("4 1 8:1 / /different rw - ext4 /dev/test rw\n")
+            else:
+                link = (first if race == "namespace" else proc / "self") / "ns/mnt"
+                link.unlink()
+                link.symlink_to("mnt:[200]")
+        return original(thread, environment)
+
+    monkeypatch.setattr(processes, "_process_paths", mutate)
+    result = processes.observe([root], uid, proc)
+    assert patched and result["unknown"] and not result["permission_only"]

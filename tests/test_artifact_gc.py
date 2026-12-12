@@ -15,6 +15,7 @@ from app import artifact_gc as gc
 from app.database import Database
 from app.main import create_app
 from conftest import FakeRunner, wait_for
+from test_gc_processes import proc_tree
 
 
 def command(*args, cwd=None):
@@ -1068,3 +1069,200 @@ def test_persisted_auto_delete_never_overrides_incomplete_visibility(environment
         assert target.is_dir() and payload.read_bytes() == b"unverified"
     finally:
         reopened.close()
+
+
+def _other_task(environment):
+    _, db, root, now, task = environment
+    other = root.parent / "other"
+    command("git", "worktree", "add", "-qb", "other", str(other), cwd=root)
+    db.create_task(id="other", name="other", repository=task["repository"], worktree=str(other),
+                   branch="other", base_ref="main", base_sha="abc", prompt="ok",
+                   created_at=gc.iso(now), status="running")
+    return other
+
+
+def _scratch(settings, worktree):
+    from app.build_environment import BuildEnvironment
+    settings.build_cache_enabled = False
+    return Path(BuildEnvironment(settings).prepare({
+        "id": worktree.name, "worktree": str(worktree), "sandbox": "workspace-write",
+    })["build_env"]["TMPDIR"])
+
+
+def _collection(environment, probe=None):
+    from app.storage import TemporaryCollector
+    settings, db, *_ = environment
+    collector = TemporaryCollector(settings.home, db, probe=probe or gc.process_usage)
+    service = gc.ArtifactGC(settings.home, db, collector.collect)
+    service.configure(5, True)
+    return service
+
+
+@pytest.mark.parametrize("change", ["owner_keep", "other_link", "scratch_keep"])
+def test_review_protection_changes_inside_last_inventory(environment, monkeypatch, change):
+    from app.storage import TemporaryCollector
+    settings, db, root, now, _ = environment
+    other = _other_task(environment)
+    if change == "scratch_keep":
+        output = _scratch(settings, root) / "scratch.bin"
+        output.write_bytes(b"keep")
+        cls, method = TemporaryCollector, "_worktree_refers_to"
+    else:
+        output = cache(root, now) / "debug/deps/libdemo.rlib"
+        cls, method = gc.Scanner, "_worktrees"
+    original = getattr(cls, method)
+    calls = []
+
+    def intervene(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 3:
+            if change == "other_link":
+                (other / "consumer").symlink_to(output)
+            else:
+                (root / ".codex-gui-keep").touch()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cls, method, intervene)
+    report = _collection(environment).run(False)
+    assert len(calls) >= 3
+    assert output.is_file() and report["released_bytes"] == 0
+
+
+def test_review_never_follow_tree_moved_to_archive(environment, monkeypatch):
+    _, _, root, now, _ = environment
+    target = cache(root, now)
+    saved = root / "archive/saved"
+    saved.parent.mkdir()
+    (saved.parent / ".codex-gui-keep").touch()
+    original = os.rename
+    moved = []
+
+    def rescue(src, dest, **kwargs):
+        if not moved:
+            original(target, saved)
+            moved.append(True)
+        return original(src, dest, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rescue)
+    result = _collection(environment).run(False)
+    assert moved and result["released_bytes"] == 0
+    assert (saved / ".rustc_info.json").read_bytes() == b"{}"
+    assert (saved / "debug/deps/libdemo.rlib").read_bytes() == b"x" * 8192
+
+
+@pytest.mark.parametrize("kind", ["kbuild", "scratch"])
+def test_review_managed_scratch_reverse_reference(environment, kind):
+    settings, db, root, now, _ = environment
+    other = _scratch(settings, _other_task(environment))
+    if kind == "kbuild":
+        output = kbuild_cache(root, now)[1] / "sched/core.o"
+    else:
+        output = _scratch(settings, root) / "scratch.bin"
+        output.write_bytes(b"keep")
+    alias = other / "active-input"
+    alias.symlink_to(output)
+    report = _collection(environment).run(False)
+    assert alias.is_file() and report["released_bytes"] == 0
+
+
+@pytest.mark.parametrize("kind", ["target", "scratch"])
+@pytest.mark.parametrize("config", [
+    'build.target-dir = "{path}"', '[build]\ntarget-dir = "{path}"',
+    'build = {{build-dir = "{path}"}}', '[build', 'include = "unknown.toml"',
+])
+def test_review_cargo_reverse_reference(environment, kind, config):
+    settings, db, root, now, _ = environment
+    other = _other_task(environment)
+    if kind == "target":
+        path = cache(root, now)
+    else:
+        path = _scratch(settings, root)
+        (path / "scratch.bin").write_bytes(b"keep")
+    (other / ".cargo").mkdir()
+    (other / ".cargo/config.toml").write_text(config.format(path=path))
+    report = _collection(environment).run(False)
+    assert path.is_dir() and report["released_bytes"] == 0
+
+
+def test_review_settings_atomic_across_connections(environment):
+    settings, db, root, now, _ = environment
+    target = cache(root, now)
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(30, True)
+    other = Database(settings.db_path)
+    reader = gc.ArtifactGC(settings.home, other)
+    observed = []
+    try:
+        # Read the committed pair from a second connection during each individual UPDATE.
+        db._conn.create_function("record_policy", 0, lambda: observed.append(reader.settings()))
+        db._conn.execute("""CREATE TEMP TRIGGER check_policy AFTER UPDATE ON app_settings
+                            BEGIN SELECT record_policy(); END""")
+        service.configure(5, False)
+        assert observed and all(policy == {"retention_days": 30, "auto_delete": True}
+                                for policy in observed)
+        assert reader.settings() == {"retention_days": 5, "auto_delete": False}
+        assert target.is_dir()
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("trigger", ["daily", "storage_pressure", "manual"])
+@pytest.mark.parametrize("change", ["new_pid", "idle", "busy"])
+def test_review_reopened_policy_and_process_churn(environment, proc_tree, monkeypatch, trigger, change):
+    from app import gc_processes
+    from app.storage import TemporaryCollector
+    settings, db, root, now, _ = environment
+    proc, uid, _, add = proc_tree
+    leader = add()
+    target = cache(root, now)
+    scratch = _scratch(settings, root)
+    (scratch / "scratch.bin").write_bytes(b"keep")
+    _collection(environment)
+    if change == "busy":
+        add(pid=43, cwd=target / "debug")
+    original = gc_processes._process_paths
+    observations = []
+
+    def introduce(thread, environment):
+        if thread == leader:
+            observations.append(True)
+            if change == "new_pid" and len(observations) == 3:
+                add(pid=43, cwd=target / "debug")
+        return original(thread, environment)
+
+    def probe(roots):
+        roots = sorted(roots)
+        result = gc_processes.observe(roots, uid, proc)
+        return {roots[i] for i in result["busy"]}, result["unknown"]
+
+    monkeypatch.setattr(gc_processes, "_process_paths", introduce)
+    monkeypatch.setattr(gc, "process_usage", probe)
+    reopened = Database(settings.db_path)
+    try:
+        collector = TemporaryCollector(settings.home, reopened, probe=probe)
+        service = gc.ArtifactGC(settings.home, reopened, collector.collect)
+        assert service.settings() == {"retention_days": 5, "auto_delete": True}
+        report = service.run(False, trigger=trigger)
+        if change == "idle":
+            assert report["released_bytes"] > 0 and report["candidate_count"] == 2
+            assert not target.exists() and not scratch.exists()
+        else:
+            if change == "new_pid":
+                assert len(observations) >= 3
+            assert target.is_dir() and scratch.is_dir()
+            assert report["released_bytes"] == report["candidate_count"] == 0
+    finally:
+        reopened.close()
+
+
+def test_review_interrupted_policy_save_rolls_back(environment):
+    import sqlite3
+    settings, db, root, now, _ = environment
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(30, True)
+    db._conn.execute("""CREATE TEMP TRIGGER fail_policy BEFORE UPDATE ON app_settings
+                        WHEN NEW.key = 'artifact_gc.auto_delete'
+                        BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        service.configure(5, False)
+    assert service.settings() == {"retention_days": 30, "auto_delete": True}
