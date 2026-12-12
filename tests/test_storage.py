@@ -263,6 +263,31 @@ def test_owned_temp_dry_run_and_collection_preserve_source_and_record(scratch):
     assert not payload.exists() and marker.exists() and source.read_text() == "keep"
 
 
+@pytest.mark.parametrize("consumer", ["gc", "launch"])
+def test_retired_scratch_cannot_authorize_reused_inode(scratch, consumer):
+    from app.build_environment import BuildEnvironment
+    collector, db, payload, marker = scratch
+    assert collector.collect(False, 5)["items"][0]["deleted"]
+    payload.mkdir()
+    foreign = payload / "outside.bin"
+    foreign.write_bytes(b"keep")
+    # Simulate exact inode reuse even on filesystems with a delayed free list.
+    record = json.loads(marker.read_text())
+    record.update(device=payload.stat().st_dev, inode=payload.stat().st_ino)
+    marker.write_text(json.dumps(record))
+    build = BuildEnvironment(Settings(home=collector.home))
+    if consumer == "launch":
+        with pytest.raises(ValueError, match="ownership"):
+            build._task_tmp(db.task)
+    else:
+        report = collector.collect(False, 5)
+        assert report["candidate_count"] == 0 and report["released_bytes"] == 0
+    assert foreign.read_bytes() == b"keep"
+    payload.rename(payload.parent.parent / "saved")
+    assert build._task_tmp(db.task) == payload
+    assert not json.loads(marker.read_text()).get("retired")
+
+
 @pytest.mark.parametrize("directory", ["objects", "commondir"])
 def test_temporary_bare_or_linked_git_metadata_is_preserved(scratch, directory):
     collector, _, payload, _ = scratch
@@ -861,7 +886,7 @@ def test_capacity_lost_while_waiting_for_checkout_lock(git_repo, make_manager, m
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("mismatch", [False, True])
+@pytest.mark.parametrize("mismatch", [False, True, "initializing", "no_index"])
 def test_completed_deferred_checkout_reconciles_without_recreating(git_repo, make_manager, monkeypatch, mismatch):
     from app.task_manager import git
     first = make_manager(default_auto_retry=True, default_max_retries=2, retry_backoff_seconds=(3600,))
@@ -870,7 +895,12 @@ def test_completed_deferred_checkout_reconciles_without_recreating(git_repo, mak
 
     async def crash(repo, path, branch, sha):
         calls.append(branch)
-        await original(repo, path, "unrelated" if mismatch else branch, sha)
+        await original(repo, path, "unrelated" if mismatch is True else branch, sha)
+        if mismatch == "initializing":
+            await git.run_git(repo, "worktree", "lock", "--reason", "initializing", str(path))
+        if mismatch == "no_index":
+            _, directory, _ = await git.run_git(path, "rev-parse", "--absolute-git-dir")
+            (Path(directory.strip()) / "index").rename(Path(directory.strip()) / "index.lock")
         (Path(path) / "saved.txt").write_text("preserve")
         raise asyncio.CancelledError()
 
@@ -892,7 +922,7 @@ def test_completed_deferred_checkout_reconciles_without_recreating(git_repo, mak
             assert calls == [task["branch"]]
             done = second.get(tid)
             assert done["status"] == ("failed" if mismatch else "completed")
-            assert bool(done["worktree_pending"]) == mismatch
+            assert bool(done["worktree_pending"]) == bool(mismatch)
             assert (Path(task["worktree"]) / "saved.txt").read_text() == "preserve"
         finally:
             await second.shutdown()

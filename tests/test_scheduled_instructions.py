@@ -219,6 +219,47 @@ def test_scheduled_dependency_revoked_between_claim_and_job_start(db, make_manag
     go(scenario())
 
 
+def test_claimed_scheduled_terminal_failure_releases_thread(db, make_manager):
+    m = make_manager()
+    row(db, "x", thread=THREAD)
+    row(db, "a")
+    first = sched(db, deps=["a"])
+    next_id = sched(db, prompt="next")
+    m.tick()
+    assert st(db, first) == "running"
+    settle(db, "a", "running")
+    db.set_status("a", "failed")
+    m.tick()
+    assert st(db, first) == "blocked" and st(db, next_id) == "running"
+    turn = _Turn.from_json(db.get_task("x")["pending_turn"])
+    assert turn.prompt == "next" and turn.resume_thread == THREAD
+
+
+def test_scheduled_manual_retry_reclaims_failed_launch(db, make_manager, tmp_path):
+    m = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    m.tick()
+    db.set_status("x", "starting")
+    db.set_status("x", "failed", status_detail="authentication failed")
+    m.tick()
+    assert st(db, sid) == "failed"
+    starts = []
+    m._launch = lambda tid, turn: starts.append((turn.prompt, turn.resume_thread))
+
+    async def scenario():
+        settle(db, "a", "running")
+        await m.retry_task("x")
+        assert st(db, sid) == "running" and not starts
+        settle(db, "a", "completed")
+        m._tick_queue()
+        m._tick_queue()
+        assert starts == [("integrate", THREAD)]
+
+    go(scenario())
+
+
 def test_a_completed_dependency_that_runs_again_sends_nothing(db, make_manager):
     """ready is not a promise: the conditions are checked again inside the claim."""
     m = make_manager()
