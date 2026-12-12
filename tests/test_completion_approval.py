@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from app import completion
 from app.main import create_app
-from conftest import FakeRunner, wait_for
+from conftest import FakeRunner, mock_bwrap_lookup, wait_for
 from test_completion import calls, done
 
 
@@ -28,7 +28,7 @@ from test_completion import calls, done
 ])
 def test_verified_approval_controls_dependencies_and_never_retries(
         backend, status, rules, enabled, outcome, evidence, git_repo, make_manager, fake_codex_state, monkeypatch):
-    monkeypatch.setattr(completion.shutil, "which", lambda _: None)
+    mock_bwrap_lookup(monkeypatch, None)
     m = make_manager(backend=backend, retry_backoff_seconds=(0.01,))
     m.set_completion_approval(enabled)
     async def scenario():
@@ -153,7 +153,7 @@ def test_manual_override_has_separate_approval_source_and_persistent_history(git
     ({"validation_commands": [["/usr/bin/true"]]}, True, False), ({}, False, False)])
 def test_scheduled_instruction_dependencies_share_approval_semantics(
         rules, enabled, release, git_repo, make_manager, fake_codex_state, monkeypatch):
-    monkeypatch.setattr(completion.shutil, "which", lambda _: None)
+    mock_bwrap_lookup(monkeypatch, None)
     m = make_manager(backend="app-server")
     async def scenario():
         m.scheduler.start(0.02)

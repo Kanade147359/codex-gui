@@ -1,7 +1,10 @@
 # Build artifact GC (P0)
 
 Open **Storage** (`/storage`) to inspect build caches, change retention, run a Dry Run,
-or review previous runs. Retention defaults to **5 days** and deletion defaults to
+or review previous runs. The summary and excluded-reason counts load by default.
+Directory rows remain collapsed and are fetched on demand in pages of 30, 50 or
+100, optionally filtered to candidates or excluded entries. UI startup and
+refresh never fetch all item rows or all historical report JSON blobs. Retention defaults to **5 days** and deletion defaults to
 **disabled**. The existing scheduler runs a scan at startup if due, then at most
 once per 24 hours (a manual run also resets that interval). When deletion is off,
 these scheduled runs are Dry Runs. Enabling deletion explicitly allows scheduled
@@ -28,6 +31,17 @@ exclusion totals when `--output` is supplied. Output must be outside the data
 home and cannot overwrite a symlink. The UI's Dry Run additionally saves its
 audit record in the normal DB; neither form modifies cache contents.
 
+The UI reads `GET /api/artifact-gc/summary`, then requests
+`/api/artifact-gc/runs/{id}/summary` when selecting a historical run and
+`/api/artifact-gc/runs/{id}/items?kind=candidate&offset=0&limit=30` only
+when the detail panel opens. The POST `/api/artifact-gc/run?compact=1` returns
+summary metadata and a run ID without transmitting every discovered path.
+The legacy `GET /api/artifact-gc` and full POST response remain available
+for existing clients. Saved audit reports and GC decisions are unchanged.
+The Storage page identifies the GUI process's helper opt-in and distinguishes
+`更新` (reload the latest saved result) from `Dry Run` (start a new scan).
+A successful shell `--check` does not change the already-running GUI process.
+
 Run analysis in the host PID namespace. Inside a Codex sandbox or a container
 without a recognizable init process, process visibility is incomplete and
 `process_inspection_unavailable` excludes candidates. An empty process list is
@@ -36,6 +50,10 @@ restarted for this read-only analysis.
 
 Hardened same-user processes can also deny `/proc` inspection on the host. Such
 failures exclude collection rather than treating an inaccessible process as idle.
+An [optional root-owned process observer](gc-process-helper.md) can resolve those
+permission failures while the GUI and deletion remain unprivileged. It requires
+explicit administrator installation and a separate launch opt-in; other GC
+protections remain in effect.
 
 ## What can be collected
 
@@ -47,6 +65,12 @@ failures exclude collection rather than treating an inaccessible process as idle
 - `build/` requires a local `CMakeCache.txt` proving both the source directory and
   build directory, plus `CMakeFiles/`. Unknown build systems are reported and
   excluded. Nested source project manifests disqualify the enclosing build.
+- Kbuild output requires its generated Makefile to identify that output and Linux
+  source in the same managed Git worktree, plus `.config`, `include/config/auto.conf`
+  and `include/generated/autoconf.h`. Only lower directories containing `.o`,
+  `built-in.a` or `lib.a` and matching command records qualify. Configuration,
+  headers, images, modules, keys, unknown files and root-level `vmlinux.o` stay.
+  Evidence is read with `O_NOATIME`; failure to do so excludes the candidate.
 - Git must recognize each enclosing worktree. Caches must be ignored by Git,
   contain no tracked or nonignored untracked files, and contain no Git metadata,
   logs or databases. Dirty source files elsewhere in a worktree are preserved;
@@ -69,6 +93,12 @@ retention conservatively. A cache must have no use within the retention period.
 
 Symlink paths/components/contents, mounts, special files, custom Cargo target
 configuration, references from other managed paths and shared caches are excluded.
+Linux mountinfo is checked during inspection and again before removal to
+catch same-device bind mounts that a device-number check misses. Common
+loose source extensions, project manifests and database sidecars also exclude
+ignored output and scratch directories. Put a `.codex-gui-keep` marker in any
+directory containing irreplaceable data, especially files without recognizable
+extensions. GC cannot infer the purpose of arbitrary ignored files.
 Hardlinks are allowed only when every link to each inode is confined to that same
 cache. Disk usage counts an inode once, including across overlapping scan entries;
 individual entries can overlap, so their sizes must not be summed independently.
@@ -78,7 +108,8 @@ means the displayed bytes are a lower bound.
 ## Coordination and persistence
 
 Deletion holds an exclusive `flock` gate shared with the existing `_dispatch`
-claim/launch path. Dispatch takes a nonblocking shared lock; tasks queued during
+claim/launch path. Dispatch also takes a short nonblocking exclusive lock so
+capacity admission and task claims are serialized across processes; tasks queued during
 collection stay queued until the scheduler can dispatch them. Already claimed
 jobs have protected active/queued DB states before the lock is released. A separate
 collection gate prevents duplicate manual/daily runs without blocking dispatch
@@ -90,7 +121,8 @@ processes (cwd, executable, open FDs, mappings and Cargo target environment), sh
 references, Git state, cache identity and file times. Unknown state fails closed.
 Removal is anchored with directory descriptors, `O_NOFOLLOW`, inode identity and
 Python's symlink-resistant `rmtree`; Python 3.10 uses a Linux `/proc/self/fd`
-parent anchor. No Git worktree or branch operation is performed.
+parent anchor. No Git worktree or branch operation is performed. GUI-owned task
+temporary directories use the same gate and audit run; see [build storage](build-storage.md).
 
 Settings reuse `app_settings` (`artifact_gc.retention_days`,
 `artifact_gc.auto_delete`). The idempotently created `artifact_gc_runs` table

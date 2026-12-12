@@ -31,6 +31,8 @@ from .codex_login import CodexLogin
 from .codex_runner import WEB_SEARCH_MODES, CodexRunner, approval_params, nested, task_config, terminate_process
 from .attachments import AttachmentError, AttachmentStore
 from .artifact_gc import ArtifactGC, launch_guard
+from .build_environment import BuildEnvironment
+from .storage import StorageGuard, TemporaryCollector, WAIT_PREFIX
 from .config import Settings
 from .database import Database, DependencyError, ScheduledError
 from .instructions import load_instructions
@@ -138,6 +140,7 @@ class TaskManager:
         self.files = TaskFiles(self)
         self.artifacts = ArtifactStore(self)
         self.runner = runner or CodexRunner(settings.codex_bin, settings.subscription_only)
+        self.runner.temporary_dir = settings.home / "tmp" / "probes"
         self.runner.instructions = load_instructions(settings.instructions_path)
         self._app_server = app_server
         self._jobs: dict[str, asyncio.Task] = {}
@@ -153,7 +156,10 @@ class TaskManager:
         self._attempts: dict[str, int] = {}        # task id -> id of the attempt row being run
         self._adopted: set[str] = set()            # running tasks of a previous GUI whose process is still alive
         self.scheduler = Scheduler(self.tick, settings.scheduler_interval_seconds)
-        self.artifact_gc = ArtifactGC(settings.home, db)
+        self.build_environment = BuildEnvironment(settings)
+        self.storage = StorageGuard(settings)
+        self.artifact_gc = ArtifactGC(settings.home, db,
+                                      temporary_collector=TemporaryCollector(settings.home, db).collect)
         self._gc_job: Optional[asyncio.Task] = None
         self.db.add_status_listener(self._status_changed)
         self._slots = asyncio.Semaphore(settings.max_concurrent) if settings.max_concurrent > 0 else None
@@ -361,14 +367,18 @@ class TaskManager:
         wt = worktree_path(self.settings.worktrees_dir, repo, task_id)
         # A task that waits for others gets its worktree just before it runs (see _ensure_worktree): no idle worktrees
         # for tasks that may never start. An immediate task gets it now, as before.
-        if not deps:
-            # Several tasks may be created in the same repo at once; git's own locks (config, refs)
-            # can make concurrent `worktree add` calls fail, so creation is serialized per repository.
+        defer_worktree = bool(deps)
+        if not defer_worktree:
+            # Measure after waiting for Git, and serialize immediate checkouts
+            # with other processes spending the same admission budget.
             async with self._repo_locks.setdefault(repo, asyncio.Lock()):
-                try:
-                    await git.create_worktree(repo, wt, branch, base_sha)
-                except git.GitError as e:
-                    raise TaskError(f"git worktree add failed: {e}") from e
+                with launch_guard(self.settings.home, exclusive=True) as acquired:
+                    defer_worktree = not acquired or not self._storage_check(str(wt))["can_start"]
+                    if not defer_worktree:
+                        try:
+                            await git.create_worktree(repo, wt, branch, base_sha)
+                        except git.GitError as e:
+                            raise TaskError(f"git worktree add failed: {e}") from e
 
         try:
             self.db.create_task(
@@ -382,7 +392,7 @@ class TaskManager:
                 adaptive_reasoning=int(adaptive_reasoning), context_guard=int(context_guard),
                 writable_dirs="\n".join(dirs), feature_flags=" ".join(flags), last_prompt=prompt,
                 status="waiting_dependencies" if deps else "queued",
-                git_summary="not started" if deps else "clean", worktree_pending=int(bool(deps)),
+                git_summary="not started" if defer_worktree else "clean", worktree_pending=int(defer_worktree),
                 dependency_policy=dependency_policy, auto_retry_enabled=int(auto_retry), max_retries=max_retries,
                 pending_turn=_Turn(prompt, trigger="initial", attachment_ids=list(attachment_ids)).to_json(), created_at=now_iso(), **ctx_fields,
                 completion_contract=json.dumps(rules),
@@ -392,7 +402,7 @@ class TaskManager:
         except AttachmentError as e:
             # Another task can win ownership while Git creates this task's worktree.
             # Remove only this just-created, unstarted worktree and its branch.
-            if not deps:
+            if not defer_worktree:
                 try:
                     await git.remove_worktree(repo, wt)
                     await git.delete_branch(repo, branch)
@@ -637,7 +647,9 @@ class TaskManager:
     def _dispatch(self, task_id: str) -> bool:
         # GC runs in a worker thread. A nonblocking interprocess gate keeps the event loop responsive;
         # queued tasks remain protected and the scheduler dispatches them after collection finishes.
-        with launch_guard(self.settings.home) as acquired:
+        # Serialize the capacity check and claim across GUI processes too; a
+        # shared lock could let two processes spend the same free-space budget.
+        with launch_guard(self.settings.home, exclusive=True) as acquired:
             if not acquired:
                 return False
             return self._dispatch_guarded(task_id)
@@ -658,6 +670,14 @@ class TaskManager:
             return False
         if self._slots and self.settings.max_concurrent > 0 and len(self._jobs) >= self.settings.max_concurrent:
             return False
+        space = self._storage_check(task["worktree"], exclude_task_id=task_id)
+        if not space["can_start"]:
+            detail = WAIT_PREFIX + space["reason"]
+            if task["status_detail"] != detail:
+                self.db.update_task(task_id, status_detail=detail)
+            return False
+        if (task.get("status_detail") or "").startswith(WAIT_PREFIX):
+            self.db.update_task(task_id, status_detail="")
         turn = self._pending_turn(task)
         check_deps = turn.trigger == "initial" and not turn.ignore_dependencies
         if not self.db.claim_queued(task_id, self.instance_id, check_dependencies=check_deps):
@@ -667,6 +687,20 @@ class TaskManager:
             return False
         self._launch(task_id, turn)
         return True
+
+    def _storage_active_count(self, exclude_task_id=None):
+        return sum(task["id"] != exclude_task_id and
+                   (task["status"] in {"starting", "running"} or bool(task.get("claimed_by")))
+                   for task in self.db.list_tasks_by_status(["queued", "starting", "running"]))
+
+    def _storage_check(self, worktree=None, exclude_task_id=None):
+        return self.storage.check(worktree, self._storage_active_count(exclude_task_id))
+
+    def storage_status(self):
+        return {**self.storage.status(self._storage_active_count()),
+                "build_cache": self.build_environment.status(),
+                "waiting_tasks": sum((task.get("status_detail") or "").startswith(WAIT_PREFIX)
+                                     for task in self.db.list_tasks_by_status(["queued"]))}
 
     def _launch(self, task_id: str, turn: _Turn) -> None:
         job = asyncio.create_task(self._run(task_id, turn))
@@ -948,6 +982,17 @@ class TaskManager:
         turn.thread_id = thread_id
         self.db.update_task(task_id, codex_thread_id=thread_id, pending_turn=turn.to_json())
 
+    def _prepare_build_task(self, task: dict, log: TaskLog, turn: _Turn) -> Optional[dict]:
+        try:
+            prepared = self.build_environment.prepare(task)
+        except ValueError as error:
+            self._settle(task["id"], log, turn, "failed", failure=Failure(
+                "build_environment", recovery.NON_RETRYABLE, str(error)[:500]))
+            return None
+        for note in prepared["build_environment_notes"]:
+            log.add_system(note)
+        return prepared
+
     # ----- app-server backend -----
 
     def _note_overlap(self, task_id: str) -> None:
@@ -959,6 +1004,8 @@ class TaskManager:
 
     def _thread_params(self, task: dict) -> dict:
         """thread/start and thread/resume carry the same settings, so a resumed thread never drifts."""
+        if "build_env" not in task:
+            task = self.build_environment.prepare(task)
         params = {"cwd": task_cwd(task), "serviceTier": task["service_tier"], "config": nested(task_config(task)),
                   **approval_params(task)}
         if task["model"]:
@@ -966,7 +1013,9 @@ class TaskManager:
         return params
 
     async def _run_app_server_turn(self, task_id: str, log: TaskLog, turn: _Turn) -> None:
-        task = self.get(task_id)
+        task = self._prepare_build_task(self.get(task_id), log, turn)
+        if task is None:
+            return
         started_at = now_iso()
         compact = turn.kind == "compact"
         try:
@@ -1222,6 +1271,9 @@ class TaskManager:
         task = self.get(task_id)
         task = {**task, "image_paths": self.attachments.paths(turn.attachment_ids),
                 "service_tier": turn.service_tier or task["service_tier"]}
+        task = self._prepare_build_task(task, log, turn)
+        if task is None:
+            return
         try:
             proc = await self.runner.spawn(task, turn.resume_thread)
         except OSError as e:
@@ -1798,6 +1850,16 @@ class TaskManager:
             return
         if self.artifact_gc.due():
             self.start_artifact_gc(dry_run=not self.artifact_gc.settings()["auto_delete"], trigger="daily")
+        elif self.artifact_gc.settings()["auto_delete"] and not self._storage_check()["can_start"]:
+            # Pressure may justify a scan before the next daily run. Never relax
+            # retention/protection rules, or repeatedly walk hundreds of GiB.
+            rows = self.db.gc_history_metadata(1)
+            try:
+                last = datetime.fromisoformat(rows[0]["started_at"]).timestamp() if rows else 0
+            except (ValueError, TypeError):
+                last = time.time()
+            if time.time() - last >= 3600:
+                self.start_artifact_gc(dry_run=False, trigger="storage_pressure")
 
     # ---------- scheduled instructions (a follow-up turn for an existing thread, after other tasks) ----------
 
