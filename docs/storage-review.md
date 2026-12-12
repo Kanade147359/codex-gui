@@ -365,6 +365,19 @@ cancelling in `TaskManager._run`. The group passed on rerun. The session
 test now asserts that the second turn reaches completed status before teardown
 and passed ten consecutive isolated runs.
 
+## Checkout identity after registration
+
+Three cases in `8ac37eb` failed on the established-checkout counterpart
+of the pending ownership finding. Build GC removed outputs under the
+wrong repository or branch. Renaming the branch during the claim stopped
+that attempt but the next preview accepted the directory again. Both the
+preview and claim now compare Git's common directory and symbolic HEAD to
+the registered owner, and watch the per-worktree HEAD file.
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py -k registered_checkout_must_still
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

@@ -136,6 +136,10 @@ If checkout creation is pending, an existing directory can still protect
 other outputs by reference. It cannot authorize deletion of build artifacts
 or managed scratch. Git index and ignore inputs must be verifiable during
 preview, before a build candidate can use a slot in the deletion pass.
+For established task checkouts, the Git common directory must match the
+recorded repository and HEAD must name the task branch. A detached HEAD,
+renamed branch or different repository leaves artifacts in place. New
+commits on the original branch are allowed.
 TOML tables, dotted keys and inline tables resolve relative to the parent of
 the configuration directory. Invalid TOML, includes, unresolved aliases,
 unsupported output templates, mounts and incomplete discovery stop collection.

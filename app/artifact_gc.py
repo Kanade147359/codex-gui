@@ -32,7 +32,7 @@ TERMINAL = {"completed", "failed", "stopped", "blocked"}
 MAX_ATTEMPTS_PER_COLLECTOR = 8
 # Only fields used by discovery, ownership, retention and protection belong
 # in the transactional comparison. Token telemetry can change on every event.
-TASK_SNAPSHOT_SQL = """SELECT t.id, t.worktree, t.worktree_removed, t.worktree_pending, t.cwd_subdir,
+TASK_SNAPSHOT_SQL = """SELECT t.id, t.repository, t.branch, t.worktree, t.worktree_removed, t.worktree_pending, t.cwd_subdir,
     t.status, t.task_outcome, t.completion_pending, t.completion_contract,
     t.started_at, t.finished_at, t.last_turn_at, EXISTS (
     SELECT 1 FROM scheduled_instructions s WHERE s.task_id = t.id
@@ -130,8 +130,8 @@ def git(root, *args):
     return result.stdout.decode(errors="surrogateescape").strip()
 
 
-def git_inputs(root):
-    """Collect both per-worktree and shared inputs to Git's ignore decisions."""
+def git_inputs(root, checkout):
+    """Bind ignore inputs to the registered repository and the task's branch."""
     config_home = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     default = Path(config_home) / "git/ignore"
     try:
@@ -139,9 +139,16 @@ def git_inputs(root):
                                                "--git-path", "index", "--git-path", "info/exclude",
                                                "--git-common-dir").splitlines())
         configured = git(root, "config", "--path", "--default", str(default), "--get", "core.excludesFile")
+        if checkout is not None:
+            repo, branch = checkout
+            if not repo or not branch or not Path(repo).is_absolute() or not plain_path(repo):
+                raise ValueError("unconfirmed_checkout")
+            expected = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            if common != Path(expected) or git(root, "symbolic-ref", "HEAD") != f"refs/heads/{branch}":
+                raise ValueError("unconfirmed_checkout")
     except subprocess.SubprocessError as error:
         raise ValueError("git_check_failed") from error
-    paths = (index, exclude, common / "config", index.parent / "config.worktree",
+    paths = (index, index.parent / "HEAD", exclude, common / "config", index.parent / "config.worktree",
              index.parent / "gitdir", index.parent / "commondir", Path(configured))
     if not index.is_file() or not all(p.is_absolute() and plain_path(p) for p in paths):
         raise ValueError("unverified_git_inputs")
@@ -383,8 +390,8 @@ class ReferenceInventory:
     def validate(self, *, claimed=None, changed_parents=()):
         if self.mounts is not None and self.mounts != _mounts(Path("/proc/self")):
             raise ValueError("reference_mounts_changed")
-        for root, expected in self.git_sources.items():
-            if git_inputs(root) != expected:
+        for root, (checkout, expected) in self.git_sources.items():
+            if git_inputs(root, checkout) != expected:
                 raise ValueError("git_inputs_changed")
         for path, expected in self.sources.items():
             if claimed is not None and path.is_relative_to(claimed):
@@ -625,15 +632,17 @@ class Scanner:
                 reasons.append("explicit_keep")
             row["worktrees"] = self._worktrees(path, owner)
             repositories = {Path(w["path"]) for w in row["worktrees"]}
+            owner_task = next(t for t in ancestors if Path(t["worktree"]) == owner)
             # Unverifiable ignore inputs must not consume the deletion budget.
             # Only preview can share the Git result across adjacent candidates.
             for repository in repositories:
-                if plan is None:
-                    if repository not in self.inventory.git_sources:
-                        self.inventory.git_sources[repository] = git_inputs(repository)
-                else:
-                    inputs = git_inputs(repository)
-                    plan.inventory.git_sources[repository] = inputs
+                checkout = (owner_task.get("repository"), owner_task.get("branch")) if repository == owner else None
+                cached = self.inventory.git_sources.get(repository)
+                if plan is None and cached and cached[0] == checkout:
+                    continue
+                inputs = git_inputs(repository, checkout)
+                self.inventory.git_sources[repository] = (checkout, inputs)
+                if plan is not None:
                     for source in inputs:
                         plan.inventory.watch(source)  # absence is evidence too
             if plan is not None:
