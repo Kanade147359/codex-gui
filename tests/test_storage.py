@@ -445,16 +445,22 @@ def test_unknown_worktree_reference_state_protects_temp(scratch, tmp_path, monke
         moved = worktree.with_name("moved")
         worktree.rename(moved)
         worktree.symlink_to(moved, target_is_directory=True)
-    elif state == "unreadable":
-        original = storage.os.scandir
-        def denied(path):
-            if Path(path) == worktree:
-                raise PermissionError("source inspection denied")
-            return original(path)
-        monkeypatch.setattr(storage.os, "scandir", denied)
-    else:
+    elif state == "unresolved_link":
         (worktree / "unknown-target").symlink_to(tmp_path / "missing")
-    report = collector.collect(False, 5)
+    # Restore scandir before pytest removes temporary paths using directory FDs.
+    with monkeypatch.context() as patch:
+        refused = []
+        if state == "unreadable":
+            original = storage.os.scandir
+            def denied(path):
+                if Path(path) == worktree:
+                    refused.append(path)
+                    raise PermissionError("source inspection denied")
+                return original(path)
+            patch.setattr(storage.os, "scandir", denied)
+        report = collector.collect(False, 5)
+    if state == "unreadable":
+        assert refused
     assert report["candidate_count"] == 0 and report["released_bytes"] == 0
     assert report["items"][0]["reasons"] and not report["size_complete"]
     assert payload.is_dir()
