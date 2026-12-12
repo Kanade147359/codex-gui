@@ -1019,6 +1019,15 @@ def test_same_namespace_bind_alias_requires_an_actual_reference(proc_tree):
     assert active["busy"] == [0] and not active["unknown"]
 
 
+def test_inherited_unmapped_fd_does_not_hide_known_busy_file(proc_tree):
+    proc, uid, root, add = proc_tree
+    process = add()
+    _open_fd(process, "0", "/dev/terminal", 777)
+    _open_fd(process, "3", root / "active", 2)
+    result = processes.observe([root], uid, proc)
+    assert result["unknown"] and result["busy"] == [0]
+
+
 def test_ambiguous_host_mount_is_unknown(proc_tree):
     proc, uid, root, add = proc_tree
     add()

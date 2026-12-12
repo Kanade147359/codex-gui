@@ -698,6 +698,12 @@ class TaskManager:
     def _storage_check(self, worktree=None, exclude_task_id=None):
         return self.storage.check(worktree, self._storage_active_count(exclude_task_id))
 
+    def checkout_available(self, repository):
+        """Cheap preflight for Autopilot. create_task still reserves the actual checkout."""
+        directory = worktree_path(self.settings.worktrees_dir, repository, "")
+        with launch_guard(self.settings.home, exclusive=True) as acquired:
+            return acquired and self._storage_check(directory)["can_start"]
+
     def storage_status(self):
         return {**self.storage.status(self._storage_active_count()),
                 "build_cache": self.build_environment.status(),

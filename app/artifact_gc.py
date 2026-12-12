@@ -25,7 +25,7 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
 from .ctx_config import task_cwd
-from .gc_processes import _host_mount_roots, _mounts, last_observation, process_usage
+from .gc_processes import _host_mount_roots, _inside, _mounts, last_observation, process_usage
 
 DAY = 86400
 TERMINAL = {"completed", "failed", "stopped", "blocked"}
@@ -272,7 +272,12 @@ class ReferenceInventory:
     def index_mounts(self):
         if sys.platform.startswith("linux") and self.paths:
             self.mounts = _mounts(Path("/proc/self"))
-            self.mapped = _host_mount_roots(self.paths, self.mounts)
+            # A link to a directory exposes mounted subtrees below it too.
+            reachable = set(self.paths)
+            for _, _, mountpoint in self.mounts:
+                if any(_inside(mountpoint, str(target)) for target in self.paths):
+                    reachable.add(Path(mountpoint))
+            self.mapped = _host_mount_roots(reachable, self.mounts)
 
     def refers_to(self, path):
         if any(overlaps(path, target) for target in self.paths):

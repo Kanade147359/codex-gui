@@ -88,7 +88,7 @@ def _mount_path(raw, *, allow_opaque_root=False):
     return os.path.normpath("/" + path.lstrip("/"))
 
 
-def _mounts(proc, *, raw=None):
+def _mounts(proc, *, raw=None, by_id=None):
     """Kernel mountinfo identifies each mounted subtree by filesystem and root."""
     lines = (raw if raw is not None else _read(proc / "mountinfo")).splitlines()
     if not lines:
@@ -105,6 +105,10 @@ def _mounts(proc, *, raw=None):
         result.append(((int(major_minor[0]), int(major_minor[1])),
                        _mount_path(fields[3], allow_opaque_root=True),
                        _mount_path(fields[4])))
+        if by_id is not None:
+            if not fields[0].isdigit() or fields[0] in by_id:
+                raise ValueError("invalid_mountinfo")
+            by_id[fields[0]] = result[-1]
     return result
 
 
@@ -149,11 +153,21 @@ def _process_paths(proc, environment):
     """
     cwd = os.readlink(proc / "cwd").removesuffix(" (deleted)")
     refs = {cwd, os.readlink(proc / "exe").removesuffix(" (deleted)")}
+    descriptors = set()
     for fd in (proc / "fd").iterdir():
         try:
-            refs.add(os.readlink(fd).removesuffix(" (deleted)"))
+            target = os.readlink(fd)
         except FileNotFoundError:
             continue
+        if not target.startswith("/"):
+            continue
+        # A path can now be covered by another mount. The open description
+        # still belongs to the mount recorded by the kernel in fdinfo.
+        info = _read(proc / "fdinfo" / fd.name)
+        ids = re.findall(rb"^mnt_id:\s*([0-9]+)$", info, re.MULTILINE)
+        if len(ids) != 1 or os.readlink(fd) != target:
+            raise ValueError("unmapped_process_reference")
+        descriptors.add((target.removesuffix(" (deleted)"), ids[0]))
     for line in _read(proc / "maps").splitlines():
         fields = line.split(None, 5)
         if len(fields) == 6 and fields[5].startswith(b"/"):
@@ -165,7 +179,7 @@ def _process_paths(proc, environment):
                 absolute = os.path.join(cwd, ref)
                 environment.add(absolute)
                 refs.add(os.path.normpath(absolute))
-    return {path for path in refs if path.startswith("/")}
+    return {path for path in refs if path.startswith("/")}, descriptors
 
 
 def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
@@ -194,12 +208,13 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
         namespace = os.readlink(thread / "ns" / "mnt")
         if namespace not in mounts_by_namespace:
             raw = _read(thread / "mountinfo")
-            mounts_by_namespace[namespace] = _mounts(thread, raw=raw)
+            by_id = {}
+            mounts_by_namespace[namespace] = _mounts(thread, raw=raw, by_id=by_id), by_id
             fingerprints[namespace] = hashlib.sha256(raw).digest()
         observed[thread] = namespace, fingerprints[namespace]
-        mounts = mounts_by_namespace[namespace]
+        mounts, by_id = mounts_by_namespace[namespace]
         environment = set()
-        references = _process_paths(thread, environment)
+        references, descriptors = _process_paths(thread, environment)
         unresolved = False
         for raw in environment:
             # Only the unprivileged local observer may resolve environment
@@ -214,8 +229,22 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
                 references.add(str(Path(raw).resolve(strict=True)))
             except (OSError, RuntimeError):
                 unresolved = True
+        translations = set()
+        unmapped = False
+        for ref, mount_id in descriptors:
+            entry = by_id.get(mount_id)
+            if entry is None or not _inside(ref, entry[2]):
+                # A foreign inherited FD may have no visible mount. Keep
+                # positive evidence from the other descriptors as well.
+                unmapped = True
+                continue
+            translations.add((ref, entry))
         for ref in references:
-            device, source, mountpoint = _covering_mount(ref, mounts, "unmapped_process_reference")
+            # cwd, exe and maps lack an FD number. Include the underlying
+            # mount as well as any more recent overmount of the same path.
+            _covering_mount(ref, mounts, "unmapped_process_reference")
+            translations.update((ref, entry) for entry in mounts if _inside(ref, entry[2]))
+        for ref, (device, source, mountpoint) in translations:
             if device not in mapped:
                 continue
             if source is None:
@@ -228,6 +257,8 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
                 if fs_path == "/":
                     break
                 fs_path = os.path.dirname(fs_path)
+        if unmapped:
+            raise ValueError("unmapped_process_reference")
         if unresolved and len(busy) != root_count:
             raise ValueError("unresolved_build_reference")
 

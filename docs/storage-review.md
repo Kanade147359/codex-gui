@@ -105,6 +105,21 @@ python -m pytest -q tests/test_artifact_gc.py tests/test_storage.py tests/test_a
   -k 'retries_checkout_before or external_bind_reverse or scratch_config_read or deferred_checkout_uses'
 ```
 
+## Independent review of 0b65149
+
+Ten cases in `d91f494` reproduced two P1 and one P2 issues. An open
+descriptor can refer to an older mount even after another filesystem
+covers its name. The observer correlates mount IDs and retains known busy
+roots when an inherited descriptor has no visible mount. The reverse
+inventory includes descendant mounts exposed by a directory reference.
+Autopilot checks admission before claiming work once per workflow tick and
+checks again under the checkout lock. A late denial still leaves no task.
+
+```sh
+python -m pytest -q tests/test_gc_processes.py tests/test_artifact_gc.py tests/test_autopilot.py \
+  -k 'obscured_by_overmount or inherited_unmapped or external_bind_reverse or retries_checkout_before'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

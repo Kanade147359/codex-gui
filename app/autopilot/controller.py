@@ -452,6 +452,7 @@ class Autopilot:
             integrations = sum(
                 n["state"] in ("launching", "integrating") and n["spec"]["kind"] == "integration" for n in all_nodes
             )
+            checkout_available = None
             for n in nodes:
                 if (
                     n["state"] == "blocked_dependencies"
@@ -492,6 +493,11 @@ class Autopilot:
                         policy["integration_slots"], self.manager.settings.autopilot_integration_slots
                     ):
                         continue
+                    if not n["task_id"]:
+                        if checkout_available is None:
+                            checkout_available = self.manager.checkout_available(w["plan"]["repository"])
+                        if not checkout_available:
+                            continue
                     self._spawn(n, state, "launching", self._launch)
                     if n["spec"]["kind"] == "integration":
                         integrations += 1
