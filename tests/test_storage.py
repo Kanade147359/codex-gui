@@ -884,7 +884,7 @@ def test_shutdown_preserves_unstarted_checkout(git_repo, make_manager):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("action", ["shutdown", "stop"])
+@pytest.mark.parametrize("action", ["shutdown", "stop", "redirect_on_restart"])
 def test_stop_during_git_add_keeps_completed_checkout(git_repo, make_manager, monkeypatch, action):
     from app.task_manager import git
     first = make_manager()
@@ -901,8 +901,12 @@ def test_stop_during_git_add_keeps_completed_checkout(git_repo, make_manager, mo
     monkeypatch.setattr(git, "create_worktree", pause)
 
     async def scenario():
+        (git_repo / "nested").mkdir()
+        (git_repo / "nested/file").touch()
+        await git.run_git(git_repo, "add", "nested/file")
+        await git.run_git(git_repo, "commit", "-qm", "add cwd")
         with launch_guard(first.settings.home, exclusive=True):
-            task = await first.create_task(repository=str(git_repo), prompt="ok")
+            task = await first.create_task(repository=str(git_repo), prompt="ok", cwd_subdir="nested")
         tid = task["id"]
         first._tick_queue()
         await asyncio.wait_for(entered.wait(), 5)
@@ -917,11 +921,20 @@ def test_stop_during_git_add_keeps_completed_checkout(git_repo, make_manager, mo
             second.recover()
             waiting = second.get(tid)
             assert not waiting["worktree_pending"] and waiting["retry_count"] == 0
-            assert waiting["status"] == ("queued" if action == "shutdown" else "stopped")
+            assert waiting["status"] == ("stopped" if action == "stop" else "queued")
             assert not waiting["codex_thread_id"]
+            nested = Path(task["worktree"]) / "nested"
+            if action == "redirect_on_restart":
+                nested.rename(nested.with_name("saved"))
+                nested.symlink_to(git_repo, target_is_directory=True)
             second._tick_queue()
             if action == "shutdown":
                 await wait_for(lambda: second.get(tid)["status"] == "completed")
+            elif action == "redirect_on_restart":
+                await wait_for(lambda: tid not in second._jobs)
+                assert second.get(tid)["status"] == "failed"
+                assert not second.get(tid)["codex_thread_id"] and nested.is_symlink()
+                assert (nested.with_name("saved") / "file").exists()
             else:
                 assert second.get(tid)["status"] == "stopped"
             assert calls == [task["branch"]]
