@@ -48,9 +48,18 @@ def deferred(reason):
     return dict(source="deferred", model="", effort="", samples=0, confidence="unavailable", reason=reason)
 
 
+MATCH_FIELDS = (
+    "prompt", "repository", "base_sha", "service_tier", "completion_contract", "cwd_subdir",
+    "tool_profile", "tool_profile_config", "sandbox", "web_search_mode", "network_access",
+    "model_verbosity", "context_guard", "writable_dirs", "feature_flags", "allow_subagents",
+    "tool_output_preset", "tool_output_limit", "skills_preset", "skills_budget", "auto_approval",
+    "adaptive_reasoning", "actual_tools", "actual_verbosity",
+)
+
+
 def recommend(pairs, stats, excluded):
     if excluded:
-        return deferred(f"{excluded} failed, stopped, interrupted or mixed tasks prevent a fair comparison.")
+        return deferred(f"{excluded} tasks have an unknown configuration or incomplete or mixed execution.")
     if len(pairs) < 2 or any(s["measured"] != s["samples"] for s in stats):
         return deferred("Need complete measurements for two or more choices.")
     reference = None
@@ -58,9 +67,9 @@ def recommend(pairs, stats, excluded):
         prompts = {row["normalized"] for row in rows}
         if len(prompts) < MIN_SAMPLES or len(prompts) != len(rows):
             return deferred(f"Need at least {MIN_SAMPLES} distinct prompts per choice without repeats.")
-        conditions = {(r["prompt"], r["repository"], r["base_sha"], r["service_tier"],
-                       r["completion_contract"], r["cwd_subdir"], r["tool_profile"], r["sandbox"],
-                       r["web_search_mode"]) for r in rows}
+        if not all(row["comparable"] for row in rows):
+            return deferred("Only standalone requests with one recorded input and consistent settings can be compared.")
+        conditions = {tuple(row[field] for field in MATCH_FIELDS) for row in rows}
         if reference is not None and reference != conditions:
             return deferred("The tasks, execution settings or completion criteria differ.")
         reference = conditions
@@ -82,6 +91,7 @@ def report(db, catalog, retry_triggers, now=None):
     since, until = [(end - timedelta(days=d)).strftime("%Y-%m-%dT%H:%M:%SZ") for d in (DAYS, 0)]
     models = catalog["models"]
     supported = {(m["slug"], e) for m in models for e in m["efforts"]}
+    available = {m["slug"] for m in models}
     groups = defaultdict(lambda: defaultdict(list))
     excluded = defaultdict(int)
     for row in db.recommendation_samples(since, until, retry_triggers):
@@ -94,6 +104,9 @@ def report(db, catalog, retry_triggers, now=None):
             excluded[key] += 1
         elif pair in supported:
             groups[key][pair].append(row)
+        elif not row["model"] or row["model"] == "default" or row["model"] in available:
+            # A missing model or unresolved effort can hide an unmeasured failure.
+            excluded[key] += 1
 
     profiles = {}
     for key, pairs in groups.items():

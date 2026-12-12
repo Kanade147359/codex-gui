@@ -180,7 +180,7 @@ Dashboard shows the most common comparable group over the last 90 days. New Task
 
 - The CLI catalog supplies supported choices. New models are reevaluated on refresh. Without matched history the UI defers the recommendation and preserves the manual selection.
 - Compare at least two configurations with five or more tasks each and complete usage records. Require a Completion Gate pass rate of at least 90% and within five percentage points of the best. Minimize total input plus output across all measured attempts divided by gate passes. Cached input and reasoning output are already included. Plan limits never enter the calculation.
-- Require the same set of prompts, repository revisions, working directories, speed, sandbox, search, tool profiles and completion criteria. Normalized repeats, incomplete measurements, failed or interrupted runs and mixed configurations prevent ranking. Confidence reflects matched sample count only. The UI shows comparisons without sending prompts or paths to the browser.
+- Compare standalone, single-request tasks only. Additional messages, attachments, dependencies, new sessions and unresolved execution settings defer the recommendation. Require the same set of prompts, repository revisions, working directories, speed, sandbox, search, tool profiles and completion criteria. Normalized repeats, incomplete measurements, failed or interrupted runs and mixed configurations prevent ranking. Confidence reflects matched sample count only. The UI shows comparisons without sending prompts or paths to the browser.
 
 ### Defaults
 

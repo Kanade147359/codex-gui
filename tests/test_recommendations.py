@@ -23,8 +23,9 @@ CATALOG = dict(models=[model("alpha"), model("beta")])
 
 def sample(db, key, slug="alpha", effort="low", prompt=None, outcome="success",
            costs=(100,), reasoning=3, at=END, **fields):
-    new_task(db, key, status="completed", task_outcome=outcome, model=slug, reasoning_effort=effort,
-             evidence_result="PASS", prompt=prompt or f"Fix dialog {key[1:]}",
+    prompt = prompt or f"Fix dialog {key[1:]}"
+    new_task(db, key, message=dict(prompt=prompt, kind="initial"), status="completed", task_outcome=outcome, model=slug, reasoning_effort=effort,
+             evidence_result="PASS", prompt=prompt,
              completion_checked_at=at, **fields)
     for n, cost in enumerate(costs, 1):
         db.start_attempt(task_id=key, trigger_kind="initial" if n == 1 else "auto_retry",
@@ -214,4 +215,36 @@ def test_unmatched_history_defers_without_exposing_prompt(db, difference):
     result = compare(db)
     pick = result["profiles"]["fix / small"]
     assert pick["source"] == "deferred" and not pick["model"] and not pick["effort"]
+    assert "private" not in str(result)
+
+
+@pytest.mark.parametrize("difference", [
+    "steer", "instruction", "scheduled_instruction", "new_session", "attachments", "missing_initial",
+    "tool_profile_config", "network_access", "model_verbosity", "actual_profile", "actual_verbosity",
+    "unknown_effort", "unknown_model", "same_followup",
+])
+def test_incomparable_inputs_or_unknown_execution_defer(db, difference):
+    for i in range(5):
+        sample(db, f"a{i}")
+        sample(db, f"b{i}", "beta", costs=(1,))
+    assert compare(db)["profiles"]["fix / small"]["source"] == "history"
+    if difference in ("steer", "instruction", "scheduled_instruction", "new_session"):
+        db.add_message("a0", "private followup", kind=difference)
+    elif difference == "same_followup":
+        for tid in ("a0", "b0"):
+            db.add_message(tid, "private followup")
+    elif difference == "attachments":
+        db._execute("UPDATE task_messages SET attachment_ids=? WHERE task_id='a0'", ('["private"]',))
+    elif difference == "missing_initial":
+        db._execute("DELETE FROM task_messages WHERE task_id='a0'")
+    elif difference in ("unknown_effort", "unknown_model"):
+        sample(db, "extra", "beta" if difference == "unknown_effort" else "",
+               effort="default", costs=(None,), outcome="blocked")
+    elif difference.startswith("actual_"):
+        column = "tool_profile" if difference == "actual_profile" else "verbosity"
+        db._execute(f"UPDATE turns SET {column}=? WHERE task_id='a0'", ("private",))
+    else:
+        db.update_task("a0", **{difference: 1 if difference == "network_access" else "private"})
+    result = compare(db)
+    assert result["profiles"]["fix / small"]["source"] == "deferred"
     assert "private" not in str(result)

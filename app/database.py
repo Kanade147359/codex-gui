@@ -1252,7 +1252,10 @@ class Database:
                 WITH recent AS (
                     SELECT id, model, reasoning_effort, task_outcome, evidence_result,
                            prompt, repository, base_sha, completion_contract, service_tier, status,
-                           cwd_subdir, tool_profile, sandbox, web_search_mode
+                           cwd_subdir, tool_profile, tool_profile_config, sandbox, web_search_mode,
+                           network_access, model_verbosity, context_guard, writable_dirs, feature_flags,
+                           allow_subagents, tool_output_preset, tool_output_limit, skills_preset, skills_budget,
+                           auto_approval, adaptive_reasoning
                     FROM tasks
                     WHERE status IN ('completed','failed','stopped','interrupted')
                       AND completion_pending = 0 AND manual_override = 0 AND outcome_source != 'legacy'
@@ -1261,6 +1264,10 @@ class Database:
                     SELECT t.task_id, count(*) AS turns,
                            count(DISTINCT coalesce(t.service_tier, r.service_tier)) AS tiers,
                            min(coalesce(t.service_tier, r.service_tier)) AS tier,
+                           min(t.tool_profile) AS actual_tools, min(t.verbosity) AS actual_verbosity,
+                           count(DISTINCT coalesce(t.tool_profile, '')) AS profiles,
+                           count(DISTINCT coalesce(t.verbosity, '')) AS verbosities,
+                           count(DISTINCT t.session) AS sessions,
                            min(t.model) AS model, min(t.reasoning_effort) AS effort,
                            count(DISTINCT coalesce(t.model, '')) AS models,
                            count(DISTINCT coalesce(t.reasoning_effort, '')) AS efforts,
@@ -1274,6 +1281,9 @@ class Database:
                 ), runs AS (
                     SELECT a.task_id, count(*) AS attempts,
                            sum(trigger_kind IN ({", ".join("?" for _ in retry_triggers)})) AS retries,
+                           sum(trigger_kind = 'initial') = 1 AND
+                               sum(trigger_kind = 'initial' OR trigger_kind IN ({", ".join("?" for _ in retry_triggers)}))
+                               = count(*) AS single_request,
                            min(nullif(a.reasoning_effort, 'default')) AS min_effort,
                            max(nullif(a.reasoning_effort, 'default')) AS max_effort,
                            CASE WHEN min(coalesce(julianday(finished_at) - julianday(started_at), -1)) >= 0
@@ -1281,7 +1291,16 @@ class Database:
                     FROM recent r JOIN task_attempts a ON a.task_id = r.id GROUP BY a.task_id
                 )
                 SELECT r.prompt, r.repository, r.base_sha, r.completion_contract, r.service_tier, r.status,
-                       r.cwd_subdir, r.tool_profile, r.sandbox, r.web_search_mode,
+                       r.cwd_subdir, r.tool_profile, r.tool_profile_config, r.sandbox, r.web_search_mode,
+                       r.network_access, r.model_verbosity, r.context_guard, r.writable_dirs, r.feature_flags,
+                       r.allow_subagents, r.tool_output_preset, r.tool_output_limit, r.skills_preset, r.skills_budget,
+                       r.auto_approval, r.adaptive_reasoning, u.actual_tools, u.actual_verbosity,
+                       a.single_request AND u.sessions = 1 AND u.profiles = 1 AND u.verbosities = 1
+                           AND (SELECT count(*) FROM task_messages WHERE task_id = r.id) = 1
+                           AND EXISTS (SELECT 1 FROM task_messages WHERE task_id = r.id AND kind = 'initial'
+                                       AND prompt = r.prompt AND attachment_ids = '[]')
+                           AND NOT EXISTS (SELECT 1 FROM artifact_requests WHERE task_id = r.id)
+                           AND NOT EXISTS (SELECT 1 FROM task_dependencies WHERE task_id = r.id) AS comparable,
                        coalesce(u.model, r.model) AS model,
                        coalesce(u.effort, r.reasoning_effort) AS effort,
                        r.task_outcome = 'success' AND evidence_result = 'PASS' AS passed,
@@ -1292,7 +1311,7 @@ class Database:
                   AND (a.min_effort IS NULL OR (a.min_effort = a.max_effort
                        AND a.min_effort = coalesce(u.effort, r.reasoning_effort))) AS consistent
                 FROM recent r LEFT JOIN usage u ON u.task_id = r.id LEFT JOIN runs a ON a.task_id = r.id
-                """, (since, until, *retry_triggers)).fetchall()
+                """, (since, until, *retry_triggers, *retry_triggers)).fetchall()
         return [dict(row) for row in rows]
 
     def add_turn(self, **fields) -> dict:
