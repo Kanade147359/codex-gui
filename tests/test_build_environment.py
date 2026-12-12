@@ -95,6 +95,26 @@ def test_owned_tmp_is_stable_and_can_be_recreated_after_gc(build_setup):
     assert str(build.owner_root) not in first["build_writable_roots"]
 
 
+@pytest.mark.parametrize("stage", ["json", "publish"])
+def test_scratch_publication_failure_allows_retry(build_setup, monkeypatch, stage):
+    base, _, settings = build_setup
+    build = BuildEnvironment(settings)
+    original = task(base)
+    path = build.tmp_root / original["id"]
+    def fail(*args, **kwargs):
+        raise OSError("temporary failure")
+    with monkeypatch.context() as patch:
+        if stage == "json":
+            patch.setattr(json, "dump", fail)
+        else:
+            patch.setattr(os, "replace", fail)
+        with pytest.raises(OSError, match="temporary failure"):
+            build._task_tmp(original)
+    assert not path.exists()
+    assert build._task_tmp(original) == path and path.is_dir()
+    assert build._task_tmp(original) == path
+
+
 def test_unregistered_or_replaced_tmp_is_not_adopted(build_setup):
     base, _, settings = build_setup
     build = BuildEnvironment(settings)

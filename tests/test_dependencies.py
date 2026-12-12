@@ -199,6 +199,40 @@ def test_create_validates_dependencies(git_repo, make_manager):
     go(scenario())
 
 
+def test_stop_wins_over_dependency_wait_before_checkout(git_repo, make_manager, monkeypatch):
+    import threading
+    m = make_manager()
+    entered, release = threading.Event(), threading.Event()
+    prepare = m.artifacts.prepare_requests
+
+    def hold(tid, turn):
+        entered.set()
+        assert release.wait(5)
+        return prepare(tid, turn)
+
+    async def scenario():
+        try:
+            parent = await create(m, git_repo)
+            await wait_for(lambda: m.get(parent["id"])["task_outcome"] == "success")
+            monkeypatch.setattr(m.artifacts, "prepare_requests", hold)
+            child = await create(m, git_repo, "child", depends_on=[parent["id"]])
+            tid = child["id"]
+            m.tick()
+            await wait_for(entered.is_set)
+            await m.stop(tid)
+            m.override_completion(parent["id"], "blocked", "hold", False)
+            release.set()
+            await wait_for(lambda: tid not in m._jobs)
+            assert m.get(tid)["status"] == "stopped"
+            m.override_completion(parent["id"], "success", "reviewed", True)
+            m.tick()
+            assert m.get(tid)["status"] == "stopped" and not Path(child["worktree"]).exists()
+        finally:
+            release.set()
+            await m.shutdown()
+    go(scenario())
+
+
 def test_dependency_revoked_after_thread_start_preserves_thread(git_repo, make_manager, fake_codex_state, monkeypatch):
     m = make_manager(backend="app-server")
 

@@ -219,6 +219,77 @@ def test_scheduled_dependency_revoked_between_claim_and_job_start(db, make_manag
     go(scenario())
 
 
+@pytest.mark.parametrize("trigger", ["auto_retry", "restart_recovery"])
+@pytest.mark.parametrize("started", [False, True])
+def test_legacy_scheduled_retry_respects_reservation(db, make_manager, tmp_path, trigger, started):
+    from app.artifact_gc import launch_guard
+    m = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    m.tick()
+    db.set_status("x", "starting")
+    prompt = RECOVERY_PROMPT if started else "integrate"
+    pending = json.dumps(dict(prompt=prompt, resume_thread=THREAD, trigger=trigger))
+    db.set_status("x", "retry_wait", pending_turn=pending)
+    m.detach()
+    second = make_manager()
+    calls = []
+    second._launch = lambda tid, turn: calls.append(turn)
+
+    async def scenario():
+        second.recover()
+        with launch_guard(second.settings.home, exclusive=True):
+            settle(db, "a", "running")
+        assert second._start_retry("x")
+        if not started:
+            assert not calls and st(db, sid) == "running"
+            settle(db, "a", "completed")
+            second._tick_queue()
+        assert len(calls) == 1 and calls[0].prompt == prompt and calls[0].resume_thread == THREAD
+        assert calls[0].scheduled_launch is (not started)
+        if not started:
+            assert calls[0].scheduled_id == sid
+        await second.shutdown()
+
+    go(scenario())
+
+
+@pytest.mark.parametrize("backend", ["exec", "app-server"])
+def test_shutdown_draining_gc_prevents_submission(db, make_manager, tmp_path, monkeypatch, backend):
+    manager = make_manager(backend=backend)
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    sid = sched(db)
+    manager.tick()
+    original = db.get_task("x")["pending_turn"]
+    entered, release = threading.Event(), threading.Event()
+    prepare = manager.build_environment.prepare
+    def pause(task):
+        entered.set()
+        assert release.wait(5)
+        return prepare(task)
+    monkeypatch.setattr(manager.build_environment, "prepare", pause)
+
+    async def scenario():
+        gc_finished = asyncio.Event()
+        manager._gc_job = asyncio.create_task(gc_finished.wait())
+        manager._tick_queue()
+        await wait_for(entered.is_set)
+        shutdown = asyncio.create_task(manager.shutdown())
+        try:
+            await wait_for(lambda: manager._shutting_down)
+            release.set()
+            await wait_for(lambda: "x" not in manager._jobs)
+            task = manager.get("x")
+            assert task["status"] == "queued" and task["pending_turn"] == original
+            assert not db.list_turns("x") and st(db, sid) == "running"
+        finally:
+            release.set()
+            gc_finished.set()
+            await shutdown
+    go(scenario())
+
+
 @pytest.mark.parametrize("backend", ["exec", "app-server"])
 @pytest.mark.parametrize("explicit_stop", [False, True])
 def test_shutdown_before_scheduled_submission_keeps_reservation(db, make_manager, tmp_path, monkeypatch,

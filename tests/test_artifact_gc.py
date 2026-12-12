@@ -138,6 +138,25 @@ def test_file_access_time_and_task_use_refresh_retention(environment):
     assert 'within_retention' in scan(environment)['items'][0]['reasons']
 
 
+@pytest.mark.parametrize("kind", ["kbuild", "cargo"])
+def test_enclosing_index_protects_nested_output(environment, kind):
+    _, _, root, now, _ = environment
+    nested = root / "nested"
+    command("git", "worktree", "add", "-q", "-b", "gc-nested", str(nested), cwd=root)
+    if kind == "kbuild":
+        _, directory = kbuild_cache(nested, now)
+        output = directory / "sched/core.o"
+    else:
+        output = cache(nested, now) / "debug/deps/libdemo.rlib"
+    blob = command("git", "hash-object", "-w", "README.md", cwd=root)
+    command("git", "update-index", "--add", "--cacheinfo", "100644", blob, str(output.relative_to(root)), cwd=root)
+    service = _collection(environment)
+    preview, report = service.run(True), service.run(False)
+    assert output.exists() and report["released_bytes"] == 0
+    for result in (preview, report):
+        assert result["excluded_reasons"]["git_tracked_artifact"] >= 1
+
+
 def test_nested_git_worktree_discovery_preserves_dirty_state(environment):
     _, _, root, now, _ = environment
     nested = root / 'agents' / 'deep' / 'nested'
