@@ -278,6 +278,10 @@ def test_a_dependent_task_has_no_worktree_until_it_runs(git_repo, make_manager, 
         listing = __import__("subprocess").run(["git", "-C", str(git_repo), "worktree", "list"], capture_output=True, text=True).stdout
         assert d["branch"] not in listing and a["branch"] in listing
         await m.stop(a["id"])
+        # Stop can return during checkout. Let the running job settle before closing its loop.
+        await reaches(m, a["id"], {"stopped"})
+        await wait_for(lambda: a["id"] not in m._jobs)
+        assert not Path(d["worktree"]).exists()
 
     go(scenario())
 
