@@ -1570,6 +1570,24 @@ def test_shared_cache_permissions_excluded_in_preview(environment, entry):
         assert result["status"] == "completed" and target.exists()
 
 
+def test_nonwritable_cache_directory_excluded_before_claim(environment):
+    _, _, root, now, _ = environment
+    target = cache(root, now)
+    directory = target / "debug/deps"
+    directory.chmod(0o555)
+    service = _collection(environment)
+    try:
+        preview, report = service.run(True), service.run(False)
+        assert (target / ".rustc_info.json").exists() and (directory / "libdemo.rlib").exists()
+        for result in (preview, report):
+            assert result["candidate_count"] == result["released_bytes"] == 0
+            assert result["status"] == "completed"
+    finally:
+        if directory.exists():
+            directory.chmod(0o755)
+    assert service.run(False)["released_bytes"] >= 8192
+
+
 def test_staggered_pressure_workers_share_cooldown(environment):
     settings, db, root, now, _ = environment
     service = _collection(environment)

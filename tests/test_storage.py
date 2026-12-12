@@ -575,7 +575,34 @@ def test_removed_owner_keeps_scratch_for_manual_review(scratch):
     assert report["excluded_reasons"]["removed_owner_manual_review"] == 1
 
 
-@pytest.mark.parametrize("tool", ["sccache", "ccache"])
+@pytest.mark.parametrize("failure", [{"free": 0}, {"inodes": 0}])
+def test_owners_volume_holds_checkout_until_available(git_repo, settings, make_manager, monkeypatch, failure):
+    owners = settings.home / "tmp/owners"
+    blocked = True
+    def disk(path):
+        if path == owners and blocked:
+            return {**measured(path, **failure), "device": 2}
+        return measured(path)
+    monkeypatch.setattr(storage, "disk_state", disk)
+    m = make_manager(storage_min_free_gib=1, build_cache_enabled=False)
+    async def scenario():
+        nonlocal blocked
+        try:
+            task = await m.create_task(repository=str(git_repo), prompt="ok")
+            tid = task["id"]
+            m._tick_queue()
+            assert task["worktree_pending"] and not Path(task["worktree"]).exists()
+            assert not m.db.list_attempts(tid) and str(owners) in m.get(tid)["status_detail"]
+            blocked = False
+            m._tick_queue()
+            await wait_for(lambda: m.get(tid)["status"] == "completed")
+            assert len(m.db.list_attempts(tid)) == 1 and m.get(tid)["retry_count"] == 0
+        finally:
+            await m.shutdown()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("tool", ["sccache", "ccache", "ccache-bin"])
 @pytest.mark.parametrize("failure", [{"free": 0}, {"inodes": 0}])
 def test_nested_cache_filesystem_has_its_own_admission_check(tmp_path, monkeypatch, tool, failure):
     child = tmp_path / "build-cache" / tool
@@ -732,6 +759,30 @@ def test_build_preparation_does_not_block_stop(git_repo, make_manager, monkeypat
             release.set()
             await m.shutdown()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("entry", ["root", "child", "record"])
+def test_nonwritable_scratch_stays_active(scratch, entry):
+    collector, _, payload, record = scratch
+    child = payload / "zzz"
+    child.mkdir()
+    saved = child / "saved"
+    saved.write_text("keep")
+    path = {"root": payload, "child": child, "record": record}[entry]
+    mode = path.stat().st_mode
+    before = record.read_bytes()
+    path.chmod(mode & ~0o200)
+    try:
+        preview, report = collector.collect(True, 5), collector.collect(False, 5)
+        assert record.read_bytes() == before and saved.read_text() == "keep"
+        assert (payload / "temporary.bin").stat().st_size == 8192
+        for result in (preview, report):
+            assert result["candidate_count"] == result["released_bytes"] == 0
+            assert result["status"] == "completed"
+    finally:
+        if path.exists():
+            path.chmod(mode)
+    assert collector.collect(False, 5)["released_bytes"] >= 8192
 
 
 @pytest.mark.parametrize("entry", ["file", "directory", "ancestor"])

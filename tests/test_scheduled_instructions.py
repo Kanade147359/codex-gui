@@ -255,6 +255,46 @@ def test_legacy_scheduled_retry_respects_reservation(db, make_manager, tmp_path,
     go(scenario())
 
 
+@pytest.mark.parametrize("status", ["queued", "retry_wait"])
+def test_upgrade_restores_previously_requeued_scheduled_retry(db, make_manager, tmp_path, settings, status):
+    first = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    first.tick()
+    db.set_status("x", "starting")
+    db.set_status("x", "failed")
+    first.tick()
+    assert st(db, sid) == "failed"
+    first.detach()
+    # A prior release queued a manual retry without reclaiming the instruction.
+    db.set_status("x", "queued", claimed_by=None, pending_turn=json.dumps(
+        dict(prompt="integrate", resume_thread=THREAD, trigger="manual_retry")))
+    if status == "retry_wait":
+        db.set_status("x", "starting")
+        db.set_status("x", "retry_wait")
+    settle(db, "a", "running")
+    for _ in range(2):
+        reopened = Database(settings.db_path)
+        reopened.close()
+    second = make_manager()
+    calls = []
+    second._launch = lambda tid, turn: calls.append(turn)
+
+    async def scenario():
+        if status == "retry_wait":
+            assert second._start_retry("x")
+        second._tick_queue()
+        assert not calls and st(db, sid) == "running"
+        assert _Turn.from_json(db.get_task("x")["pending_turn"]).scheduled_id == sid
+        settle(db, "a", "completed")
+        second._tick_queue()
+        second._tick_queue()
+        assert len(calls) == 1 and calls[0].scheduled_id == sid and calls[0].resume_thread == THREAD
+        await second.shutdown()
+    go(scenario())
+
+
 @pytest.mark.parametrize("release", ["failed", "stopped"])
 def test_legacy_scheduled_retry_reclaims_released_reservation(db, make_manager, tmp_path, release):
     first = make_manager()
