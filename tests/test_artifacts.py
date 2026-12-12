@@ -85,6 +85,7 @@ def test_consistent_backup_restore_preserves_nonempty_artifacts_images_and_reser
         target = task(c, git_repo, attachment_ids=ids)
         before = wait_done(c, target)
         m = c.app.state.manager
+        assert m.runner.sent[-1] == (target, None, [str(m.attachments.path(m.attachments.get(image['id'])))])
         m.db.update_task(source, task_outcome='needs_review')
         response = c.post(f'/api/tasks/{target}/scheduled',
                           json={'prompt': 'After source acceptance', 'depends_on': [source], 'attachment_ids': ids})
