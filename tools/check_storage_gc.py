@@ -78,7 +78,8 @@ def check(settings, db, *, expect_incomplete=False):
 
     gc = ArtifactGC(settings.home, db, TemporaryCollector(settings.home, db).collect)
     before = snapshot(settings)
-    tasks = db.gc_tasks()
+    tasks = db.list_tasks()
+    protections = db.gc_tasks()
     roots = [settings.worktrees_dir / key for key in ("idle", "open")]
     # Advance only this test process's clock to exercise retention with real inode ctimes.
     with (roots[1] / output).open("rb"), patch("time.time", return_value=time.time() + 10 * DAY):
@@ -93,7 +94,7 @@ def check(settings, db, *, expect_incomplete=False):
           "exclusions", report["excluded_reasons"])
     if (gc.settings()["auto_delete"] or not report["dry_run"] or report["released_bytes"]
             or len(db.gc_history_metadata()) != 1
-            or snapshot(settings) != before or db.gc_tasks() != tasks
+            or snapshot(settings) != before or db.list_tasks() != tasks or db.gc_tasks() != protections
             or db._conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok"):
         raise RuntimeError("Dry Run preservation failed")
     print("Unchanged files", len(before), "unchanged tasks", len(tasks), "SQLite integrity ok")

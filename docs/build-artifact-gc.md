@@ -118,7 +118,17 @@ standalone CLI is intentionally only an uncoordinated, read-only snapshot.
 All three triggers use the same eligibility policy and launch gate. Pressure
 does not shorten retention. The worker rechecks the hourly pressure or daily
 interval after acquiring the run lock. A busy gate leaves history unchanged
-and waits for the normal scheduler tick. GC checks managed worktrees, their nested output
+and waits for the normal scheduler tick.
+
+Dry Run lists the full inventory. Each deletion run attempts at most eight
+build directories and eight scratch directories, largest first. Failed
+attempts also consume this budget. This bounds repeated full inventories
+while launches wait, without bypassing the two fresh checks per candidate.
+It does not bound the duration of an individual walk. Additional candidates
+are marked `deferred_to_next_run` and the run is reported as partial. The
+next manual or scheduled pass starts with fresh evidence.
+
+GC checks managed worktrees, their nested output
 trees and the whole managed scratch root for reverse links and Cargo output
 paths. Only registered worktrees can supply build candidates. Both Cargo
 configuration names, ancestor directories and the GUI's Cargo home are covered.
@@ -144,6 +154,9 @@ including outer indexes above a nested linked checkout.
 The collector requires two matching plans. Two short SQLite write reservations protect the rename
 and the decision to purge. Recursive walks, process observation and physical
 deletion run outside the database lock. The launch gate stays held.
+The ordered database snapshot covers worktree ownership and paths, task and
+completion state, retention times, contracts, pending inputs and scheduled work.
+An unrelated task's token usage does not invalidate a claim.
 Both collectors check the 16-byte SQLite signature even on files with no
 extension. Linux reads use `O_NOATIME`. Encrypted or nonstandard databases
 without a recognized filename or signature need an explicit keep marker.

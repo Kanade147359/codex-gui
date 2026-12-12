@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .artifact_gc import (DATABASE_SUFFIXES, DAY, SOURCE_SUFFIXES, TERMINAL, check_mounts, check_removal_path,
                           RemovalPlan, Scanner, collect_verified, has_keep, iso, overlaps, plain_path, process_usage,
-                          remove_verified, sqlite_header, task_times)
+                          removal_batch, remove_verified, sqlite_header, task_times)
 from .build_environment import matches_scratch_generation
 
 GIB = 1024 ** 3
@@ -284,9 +284,8 @@ class TemporaryCollector:
         preview = {}
         report["items"] = [self._inspect(path, tasks.get(path.name), retention_days, now, snapshot,
                                          preview=preview) for path in paths]
-        for path, row in zip(paths, report["items"]):
-            if dry_run or not row["candidate"]:
-                continue
+        for row in ([] if dry_run else removal_batch(report)):
+            path = Path(row["path"])
             config = self.db.get_settings("artifact_gc.")
             inventory = self.db.gc_tasks()
             current = {task["id"]: task for task in inventory}.get(path.name)

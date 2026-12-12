@@ -329,6 +329,21 @@ python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py tests/test_s
   tests/test_build_environment.py -k 'no_payload_read or shims_track_compiler or legacy_claim_order or ambiguous_legacy_claim'
 ```
 
+## Independent review of c15fdc2
+
+Four tests in `ff18d98` failed on two P2 findings. A token notification
+from an unrelated task prevented both collectors from reclaiming space.
+Ten candidates caused 21 full inventories for build outputs and 22 for
+scratch. The ordered GC snapshot now excludes telemetry. A pass attempts
+up to eight candidates per collector, keeping the final checks intact.
+The backlog cases verify that later passes honor new references and
+eventually reclaim every eligible directory after the reference is gone.
+The WSL preservation check compares both full task rows and GC protections.
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py -k 'unrelated_telemetry or deletion_backlog'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

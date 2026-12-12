@@ -29,13 +29,20 @@ from .gc_processes import _host_mount_roots, _inside, _mounts, last_observation,
 
 DAY = 86400
 TERMINAL = {"completed", "failed", "stopped", "blocked"}
-TASK_SNAPSHOT_SQL = """SELECT t.*, EXISTS (
+MAX_ATTEMPTS_PER_COLLECTOR = 8
+# Only fields used by discovery, ownership, retention and protection belong
+# in the transactional comparison. Token telemetry can change on every event.
+TASK_SNAPSHOT_SQL = """SELECT t.id, t.worktree, t.worktree_removed, t.worktree_pending, t.cwd_subdir,
+    t.status, t.task_outcome, t.completion_pending, t.completion_contract,
+    t.started_at, t.finished_at, t.last_turn_at, EXISTS (
     SELECT 1 FROM scheduled_instructions s WHERE s.task_id = t.id
     AND s.status IN ('waiting_dependencies', 'waiting_thread', 'ready', 'running', 'blocked')
 ) AS gc_pending_work, (
-    SELECT json_group_array(r.relative_path) FROM artifact_requests r
-    WHERE r.source_task_id = t.id AND r.attachment_id IS NULL
-) AS gc_pending_inputs FROM tasks t"""
+    SELECT json_group_array(relative_path) FROM (
+        SELECT r.relative_path FROM artifact_requests r
+        WHERE r.source_task_id = t.id AND r.attachment_id IS NULL ORDER BY r.relative_path
+    )
+) AS gc_pending_inputs FROM tasks t ORDER BY t.id"""
 
 
 SOURCE_SUFFIXES = {
@@ -1095,6 +1102,16 @@ def collect_verified(db, tasks, days, plan, root, identity, claim):
             raise
 
 
+def removal_batch(report):
+    """Bound costly fresh inventories under the launch gate, including failed attempts."""
+    candidates = sorted((row for row in report["items"] if row["candidate"]),
+                        key=lambda row: (-row["bytes"], row["path"]))
+    for row in candidates[MAX_ATTEMPTS_PER_COLLECTOR:]:
+        row.update(candidate=False, reasons=["deferred_to_next_run"])
+        report["status"] = "partial"
+    return candidates[:MAX_ATTEMPTS_PER_COLLECTOR]
+
+
 class ArtifactGC:
     def __init__(self, home, db, temporary_collector=None):
         self.home, self.db = Path(home), db
@@ -1142,9 +1159,7 @@ class ArtifactGC:
                 report = Scanner(self.home, self.db.gc_tasks(), config["retention_days"]).scan()
                 report.update(dry_run=dry_run, status="completed", run_id=run_id)
                 if not dry_run:
-                    for row in report["items"]:
-                        if not row["candidate"]:
-                            continue
+                    for row in removal_batch(report):
                         # Refresh DB, processes, Git and EVERY file immediately before removing this target.
                         scanner = Scanner(self.home, self.db.gc_tasks(), config["retention_days"])
                         paths, errors = scanner.discover()
