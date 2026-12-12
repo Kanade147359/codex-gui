@@ -167,3 +167,58 @@ print("y" * 1200000, file=sys.stderr)
 """]
     with pytest.raises(InfrastructureUnavailable, match="output limit exceeded"):
         asyncio.run(run_bounded(cmd, json_stdout=True, timeout=5))
+
+
+@pytest.mark.parametrize("extra", [r'"\ud811"', 'NaN'])
+def test_raw_log_retains_unserializable_event(tmp_path, extra):
+    line = ('{"type":"item.completed","item":{"type":"agent_message","text":"done",'
+            '"id":"id123","extra":' + extra + '}}')
+    path = tmp_path / "events"
+    log = TaskLog(path)
+    try:
+        parsed = log.add_stdout(line + "\n")
+        log.add_event("item/completed", "done", parsed["event"])
+        log.add_stdout('{"type":"turn.started"}')
+    finally:
+        log.close()
+    stdout, notification, following = read_log(path)[0]
+    assert stdout["type"] == notification["type"] == "raw"
+    assert stdout["message"] == line
+    assert json.loads(notification["message"])["event"]["item"]["id"] == "id123"
+    assert following["type"] == "turn.started"
+    json.dumps([stdout, notification], ensure_ascii=False, allow_nan=False).encode()
+
+
+def test_bounded_cleanup_does_not_wait_for_detached_pipe_holder(tmp_path):
+    # The helper outlives the leader and releases its inherited pipes only after
+    # run_bounded returns. A finite fallback keeps a failed test self-cleaning.
+    release = tmp_path / "release"
+    helper = """
+from pathlib import Path
+import sys, time
+for _ in range(400):
+    if Path(sys.argv[1]).exists():
+        break
+    time.sleep(.01)
+"""
+    cmd = [sys.executable, "-c", """
+import subprocess, sys
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]], start_new_session=True)
+print("started", flush=True)
+""", helper, str(release)]
+
+    async def scenario():
+        try:
+            _, output, timed_out = await asyncio.wait_for(
+                run_bounded(cmd, timeout=.5, json_stdout=True, stdin="x" * 2_000_000), timeout=2)
+            assert timed_out and "started" in output
+        finally:
+            release.touch()
+
+    asyncio.run(scenario())
+
+
+def test_bounded_cleanup_preserves_success_after_flushing_stdin():
+    cmd = [sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"]
+    result = asyncio.run(run_bounded(cmd, stdin="x" * 2_000_000, json_stdout=True, timeout=5))
+    assert result == (0, "2000000\n", False)

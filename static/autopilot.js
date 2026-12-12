@@ -58,7 +58,7 @@
     el('ap-preview-summary').replaceChildren(text('h3', `${result.plan.name} · ${result.plan.mode === "research" ? "Research Mode · " : ""}${nodes.length} 子タスク`),
       text('p', `メンター: ${result.plan.policy.mentor_enabled === false ? '無効' : '有効'} · 最大 ${result.plan.policy.mentor_max_rounds ?? 2} 回`), ui.settingsTable(settings));
     for (const warning of result.warnings || []) el('ap-preview-summary').append(text('p', warning));
-    el('ap-start').disabled = false; el('ap-opt-in').checked = false;
+    el('ap-start').disabled = document.body.dataset.newStarts !== 'true'; el('ap-opt-in').checked = false;
   }
   function changeExecutionDefaults() {
     invalidate();
@@ -118,7 +118,7 @@
     catch (error) { invalidate(); showError(error); }
   };
   el('ap-start').onclick = async () => {
-    if (!preview) return;
+    if (!preview || document.body.dataset.newStarts !== 'true') return;
     const button = el('ap-start'); button.disabled = true;
     try {
       const workflow = await api('/api/autopilot/workflows', {manifest: el('ap-manifest').value, execution_defaults: executionDefaults(), workflow_mode:el('ap-workflow-mode').value || undefined,

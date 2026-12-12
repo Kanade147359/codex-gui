@@ -127,8 +127,9 @@ async def run_bounded(argv, *, cwd=None, env=None, timeout=300, stdin=None, on_s
     if json_stdout:
         jobs.append(asyncio.create_task(drain(proc.stderr, diagnostics)))
     timed_out = False
+    group = asyncio.gather(*jobs, proc.wait())
     try:
-        await asyncio.wait_for(asyncio.gather(*jobs, proc.wait()), timeout)
+        await asyncio.wait_for(group, timeout)
     except asyncio.TimeoutError:
         timed_out = True
     finally:
@@ -138,9 +139,19 @@ async def run_bounded(argv, *, cwd=None, env=None, timeout=300, stdin=None, on_s
             pass
         for job in jobs:
             job.cancel()
-        await asyncio.gather(*jobs, return_exceptions=True)
-        # Resume paused pipe transports after an output-limit failure.
-        await proc.communicate()
+        await asyncio.gather(group, *jobs, return_exceptions=True)
+        # A detached helper can keep a writer open indefinitely. Dispose only
+        # our own pipes, including paused readers after an output-limit error.
+        transport = getattr(proc, "_transport", None)
+        if transport:
+            for fd in (0, 1, 2):
+                pipe = transport.get_pipe_transport(fd)
+                if pipe is not None:
+                    if fd == 0 and pipe.get_write_buffer_size():
+                        pipe.abort()  # Do not flush to a helper that stopped reading.
+                    else:
+                        pipe.close()
+        await asyncio.wait_for(proc.wait(), timeout=2)
         output = redact(collected.decode(errors="replace"))
         stderr = redact(diagnostics.decode(errors="replace"))
         if log_path:

@@ -123,3 +123,30 @@ def test_goal_replanning_ui_owner_decision_graph_and_review(gui_url, git_repo, t
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1")
         page.screenshot(path=str(tmp_path / "autopilot-goal-replanning-mobile.png"), full_page=True)
         browser.close()
+
+
+def test_frozen_draft_stays_open_for_inspection_without_start(gui_url, git_repo):
+    playwright = pytest.importorskip("playwright.sync_api")
+    url, app = gui_url
+    assert not app.state.settings.autopilot_new_starts
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport=dict(width=390, height=844))
+        manifest = plan(git_repo)
+        page.goto(url + "/autopilot")
+        page.locator("#ap-manifest").fill(json.dumps(manifest))
+        page.locator("#ap-preview").click()
+        page.locator("#ap-preview-summary h3").wait_for()
+        assert page.locator("#ap-start").is_disabled()
+        preview = page.request.post(url + "/api/autopilot/dry-run", data=dict(manifest=manifest)).json()
+        draft = page.request.post(url + "/api/autopilot/workflows", data=dict(
+            manifest=manifest, expected_digest=preview["input_digest"], opt_in=True, start=False))
+        assert draft.ok, draft.text()
+        page.reload()
+        start = page.locator('#ap-workflows [data-action="start"]')
+        assert start.is_disabled()
+        page.locator('#ap-workflows h3 a').click()
+        assert page.locator('#ap-workflow-controls [data-action="start"]').is_disabled()
+        assert page.locator('#ap-workflow-controls [data-action="reconcile"]').is_enabled()
+        assert page.request.get(url + "/api/tasks").json()["tasks"] == []
+        browser.close()

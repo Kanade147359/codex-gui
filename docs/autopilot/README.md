@@ -1,4 +1,17 @@
-# Autopilot (opt-in)
+# Autopilot history and compatibility
+
+New runs are frozen by default. Use the separate HIRO application for new autonomous work.
+Codex-GUI needs no HIRO service. Set `CODEX_GUI_HIRO_URL` to a loopback HTTP(S) URL or
+an absolute same-site path to display a link. No workflow or task data is sent to HIRO.
+Existing runs can continue, pause, resume or stop. History and notes remain available.
+Drafts cannot start and completed workflows cannot be restarted by adding work.
+Ordinary tasks, manual dependencies, scheduled instructions and completion checks are unchanged.
+
+## Legacy operation
+
+Only an explicit `CODEX_GUI_AUTOPILOT_NEW_STARTS=1` enables the legacy start
+procedures below, including reopening completed workflows. The existing opt-in
+and validation requirements still apply.
 
 Autopilot runs an explicit JSON/YAML DAG through submission, managed validation,
 independent review, bounded repair, integration and pinned successor execution.
