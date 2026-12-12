@@ -53,6 +53,7 @@ def _event(connection, identity, kind, state, key, fingerprint, payload):
 async def add_instruction(ap, identity, body):
     """Save a workflow note, or atomically continue exactly one existing idle child thread."""
     from app import ctx_guard
+    from app.providers import session_id
     from app.task_manager import _Turn, TaskError
 
     key, fingerprint, payload = _request(body, "instruction")
@@ -78,14 +79,15 @@ async def add_instruction(ap, identity, body):
                     raise ValueError("select a started child task in this workflow")
                 task = ap.manager.get(node["task_id"])
                 ap.manager._require_idle_with_worktree(task)
-                if not task["codex_thread_id"]:
+                thread = session_id(task)
+                if not thread:
                     raise TaskError("child task has no recoverable session; inspect its task details", 409, "no_session")
                 if ctx_guard.blocks_resend(task.get("stop_reason") or ""):
                     raise TaskError(ctx_guard.STOP_MESSAGES["context_window_exceeded"], 409, "context_overflow")
-                turn = _Turn(prompt.strip(), resume_thread=task["codex_thread_id"], service_tier="default")
+                turn = _Turn(prompt.strip(), resume_thread=thread, service_tier="default")
                 ap.queue_owner_turn(task, turn, {}, _connection=connection, _defer_effects=True)
                 committed_task = task
-                event.update(node_id=node["id"], task_id=task["id"], thread=task["codex_thread_id"])
+                event.update(node_id=node["id"], task_id=task["id"], thread=thread)
             _event(connection, identity, "instruction" if node_id else "note",
                    "queued" if node_id else "saved", key, fingerprint, event)
     if committed_task:

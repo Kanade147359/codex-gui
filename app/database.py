@@ -2,13 +2,15 @@
 import logging
 import json
 import sqlite3
+import os
+import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional
 
 from .models import (
-    DEPENDENCY_FAILED_STATUSES, InvalidTransition, SCHEDULED_CANCELLABLE, SCHEDULED_IDLE_TASK_STATUS, SCHEDULED_WAITING,
+    DEPENDENCY_FAILED_STATUSES, InvalidTransition, SCHEDULED_CANCELLABLE, SCHEDULED_IDLE_TASK_STATUS, SCHEDULED_OPEN, SCHEDULED_WAITING,
     STATUSES, can_transition, now_iso,
 )
 
@@ -225,12 +227,13 @@ TASK_COLUMNS = (
     "tool_profile_check cwd_subdir stop_reason compactions last_cache_activity_at last_request_input long_context_ack "
     "task_outcome outcome_reason outcome_source completion_checked_at manual_override manual_override_at manual_override_by "
     "completion_contract completion_checks semantic_result completion_pending "
-    "evidence_result evidence_reason approval_source approved_at"
+    "evidence_result evidence_reason approval_source approved_at "
+    "provider provider_session_id provider_options provider_usage provider_subagents"
 ).split()
 
 # Deliberately omit prompts, completion artifacts, tool configuration and process/session state.
 TASK_LIST_COLUMNS = (
-    "id name repository branch model reasoning_effort service_tier status git_summary branch_deleted "
+    "id name repository branch provider model reasoning_effort service_tier status git_summary branch_deleted "
     "created_at started_at finished_at last_turn_at context_tokens context_window context_guard compactions "
     "status_detail task_outcome outcome_reason retry_count max_retries next_retry_at last_failure_message"
 ).split()
@@ -256,6 +259,11 @@ def _task_list_filter(repository: str, status: str, q: str) -> tuple[str, list]:
 # Columns added after the first release: (name, definition) applied to databases that lack them.
 # service_tier holds Codex's own id: "default" is Standard speed, "priority" is Fast.
 TASK_MIGRATIONS = [
+    ("provider", "TEXT NOT NULL DEFAULT 'codex' CHECK(provider IN ('codex','claude'))"),
+    ("provider_session_id", "TEXT"),
+    ("provider_options", "TEXT NOT NULL DEFAULT '{}'"),
+    ("provider_usage", "TEXT NOT NULL DEFAULT '{}'"),
+    ("provider_subagents", "TEXT NOT NULL DEFAULT '[]'"),
     ("evidence_result", "TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(evidence_result IN ('PASS','FAIL','UNKNOWN'))"),
     ("evidence_reason", "TEXT NOT NULL DEFAULT 'Completion has not been checked.'"),
     ("approval_source", "TEXT NOT NULL DEFAULT ''"), ("approved_at", "TEXT"),
@@ -323,7 +331,7 @@ TASK_MIGRATIONS = [
 
 ATTEMPT_COLUMNS = (
     "task_id attempt_number trigger_kind started_at finished_at exit_code result failure_kind failure_message "
-    "codex_thread_id was_resume service_tier reasoning_effort git_head git_status unpushed"
+    "codex_thread_id was_resume service_tier reasoning_effort git_head git_status unpushed provider provider_session_id"
 ).split()
 
 # The two conditions of the dependency policy "all_success", evaluated inside the UPDATE that acts on them so that the
@@ -357,7 +365,7 @@ _SCHEDULE_READY = ("EXISTS (SELECT 1 FROM scheduled_instructions s WHERE s.task_
 def _si_target_idle(a: str) -> str:
     """The target thread can take a turn now: its task is completed, has a recorded thread and a worktree."""
     return (f"EXISTS (SELECT 1 FROM tasks t WHERE t.id = {a}.task_id AND t.status = '{SCHEDULED_IDLE_TASK_STATUS}' "
-            "AND COALESCE(t.codex_thread_id, '') != '' AND t.worktree_removed = 0 AND t.worktree_pending = 0 AND t.completion_pending = 0)")
+            "AND COALESCE(t.provider_session_id, CASE WHEN t.provider='codex' THEN t.codex_thread_id END, '') != '' AND t.worktree_removed = 0 AND t.worktree_pending = 0 AND t.completion_pending = 0)")
 
 
 def _si_head_of_queue(a: str) -> str:
@@ -376,11 +384,12 @@ TURN_COLUMNS = (
     "cache_write_input_tokens reasoning_output_tokens total_json "
     "turn_id kind status model reasoning_effort started_at finished_at cache_hit_rate "
     "service_tier verbosity tool_profile requests max_request_input requests_json tool_calls large_tool_outputs "
-    "tool_output_tokens_est compactions idle_before_seconds"
+    "tool_output_tokens_est compactions idle_before_seconds provider"
 ).split()
 
 # kind: "turn" (an instruction) or "compact" (thread compaction, which also spends tokens).
 TURN_MIGRATIONS = [
+    ("provider", "TEXT NOT NULL DEFAULT 'codex'"),
     ("turn_id", "TEXT"), ("kind", "TEXT NOT NULL DEFAULT 'turn'"), ("status", "TEXT NOT NULL DEFAULT 'completed'"),
     ("model", "TEXT"), ("reasoning_effort", "TEXT"), ("started_at", "TEXT"), ("finished_at", "TEXT"),
     ("cache_hit_rate", "REAL"),
@@ -404,13 +413,23 @@ _STORAGE_ACTIVE = """status IN ('starting', 'running')
 
 class Database:
     def __init__(self, path: Path):
+        self.path = Path(path).resolve()
         self._lock = threading.RLock()
         self._listeners: list[Callable[[str, str, str], None]] = []
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(SCHEMA)
-        self._migrate()
+        columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(tasks)")}
+        if columns and "provider" not in columns:
+            backup = Path(str(path) + ".pre-providers.bak")
+            if not backup.exists():
+                self.backup(backup)
+        try:
+            self._conn.executescript(SCHEMA)
+            self._migrate()
+        except Exception:
+            self._conn.close()
+            raise
         self._conn.execute("""CREATE TABLE IF NOT EXISTS completion_overrides (
             id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks(id),
             actor TEXT NOT NULL, created_at TEXT NOT NULL, previous_outcome TEXT NOT NULL,
@@ -428,18 +447,17 @@ class Database:
         # A pre-atomic save could have persisted a shorter retention period
         # with the old permission. Never infer consent for that pair.
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             self._conn.execute("""UPDATE app_settings SET value = 'false'
                 WHERE key = 'artifact_gc.auto_delete' AND value = 'true'
                 AND NOT EXISTS (SELECT 1 FROM app_settings
                     WHERE key = 'artifact_gc.policy_version' AND value = '1')""")
-        for table, migrations in (("tasks", TASK_MIGRATIONS), ("turns", TURN_MIGRATIONS),
-                                  ("attachments", [("kind", "TEXT NOT NULL DEFAULT 'image'"),
-                                                   ("task_id", "TEXT"), ("sha256", "TEXT NOT NULL DEFAULT ''"),
-                                                   ("artifact_id", "TEXT")]),
-                                  ("scheduled_instructions", [("attachment_ids", "TEXT NOT NULL DEFAULT '[]'")])):
-            with self._lock, self._conn:
-                # Serialize schema inspection with ALTER across GUI processes.
-                self._conn.execute("BEGIN IMMEDIATE")
+            for table, migrations in (("tasks", TASK_MIGRATIONS), ("turns", TURN_MIGRATIONS),
+                                      ("attachments", [("kind", "TEXT NOT NULL DEFAULT 'image'"),
+                                                       ("task_id", "TEXT"), ("sha256", "TEXT NOT NULL DEFAULT ''"),
+                                                       ("artifact_id", "TEXT")]),
+                                      ("scheduled_instructions", [("attachment_ids", "TEXT NOT NULL DEFAULT '[]'")]),
+                                      ("task_attempts", [("provider", "TEXT NOT NULL DEFAULT 'codex'"), ("provider_session_id", "TEXT")])):
                 have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
                 legacy_completion_upgrade = table == "tasks" and "task_outcome" not in have
                 for name, definition in migrations:
@@ -452,6 +470,7 @@ class Database:
         # small set reserving space, even when the unclaimed queue is large.
         with self._lock, self._conn:
             self._conn.execute(f"CREATE INDEX IF NOT EXISTS idx_storage_active ON tasks(id) WHERE {_STORAGE_ACTIVE}")
+        self._migrate_provider_sessions()
         self._migrate_scheduled_retries()
 
     def _migrate_scheduled_retries(self):
@@ -459,7 +478,7 @@ class Database:
         from .recovery import RECOVERY_PROMPT
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            rows = self._conn.execute("""SELECT id, status, codex_thread_id, pending_turn FROM tasks
+            rows = self._conn.execute("""SELECT id, status, provider, provider_session_id, codex_thread_id, pending_turn FROM tasks
                 WHERE status IN ('queued','starting','running','retry_wait','failed','stopped')
                 AND pending_turn IS NOT NULL AND EXISTS (SELECT 1 FROM scheduled_instructions s
                     WHERE s.task_id=tasks.id AND s.started_at IS NOT NULL)""").fetchall()
@@ -472,7 +491,7 @@ class Database:
                         or pending.get("trigger") not in ("auto_retry", "restart_recovery", "manual_retry")
                         or pending.get("prompt") == RECOVERY_PROMPT):
                     continue
-                row = self.legacy_scheduled_retry(task, pending.get("prompt"), pending.get("resume_thread"))
+                row = self.legacy_scheduled_retry(dict(task), pending.get("prompt"), pending.get("resume_thread"))
                 if not row:
                     continue
                 if row["id"] is None and task["status"] in ("queued", "retry_wait"):
@@ -486,6 +505,57 @@ class Database:
                         (row["id"], task["id"]))
                 pending.update(scheduled_launch=True, scheduled_id=row["id"])
                 self._conn.execute("UPDATE tasks SET pending_turn=? WHERE id=?", (json.dumps(pending), task["id"]))
+
+    def _migrate_provider_sessions(self):
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS provider_sessions (
+                provider TEXT NOT NULL, session_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                worktree TEXT NOT NULL, PRIMARY KEY(provider, session_id))""")
+            self._conn.execute("""UPDATE tasks SET provider_session_id=codex_thread_id
+                WHERE provider='codex' AND provider_session_id IS NULL AND codex_thread_id IS NOT NULL""")
+            self._conn.execute("""INSERT OR IGNORE INTO provider_sessions SELECT provider, provider_session_id, id, worktree
+                FROM tasks WHERE provider_session_id IS NOT NULL AND provider_session_id != ''""")
+            self._conn.execute("UPDATE task_attempts SET provider_session_id=codex_thread_id WHERE provider='codex' AND provider_session_id IS NULL")
+
+    def bind_session(self, task_id: str, session_id: str) -> None:
+        """Reserve session ownership and persist its identity atomically. Never reassign a session."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            task = self._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if task is None:
+                raise ValueError("session task does not exist")
+            owner = self._conn.execute("SELECT * FROM provider_sessions WHERE provider=? AND session_id=?",
+                                       (task["provider"], session_id)).fetchone()
+            if owner and (owner["task_id"] != task_id or owner["worktree"] != task["worktree"]):
+                raise ValueError("session belongs to another task or worktree")
+            self._conn.execute("INSERT OR IGNORE INTO provider_sessions VALUES(?,?,?,?)",
+                               (task["provider"], session_id, task_id, task["worktree"]))
+            self._conn.execute("UPDATE tasks SET provider_session_id=? WHERE id=?", (session_id, task_id))
+            if task["provider"] == "codex":
+                self._conn.execute("UPDATE tasks SET codex_thread_id=? WHERE id=?", (session_id, task_id))
+
+    def backup(self, destination: Path) -> None:
+        """Consistent SQLite snapshot, including WAL; never copy an open database file.
+
+        Restoration is offline into a separate data directory. No live restore API.
+        """
+        destination = Path(destination)
+        if destination.resolve() == self.path:
+            raise ValueError("backup destination must differ from the active database")
+        fd, temporary = tempfile.mkstemp(prefix=".codex-gui-backup-", dir=destination.parent)
+        os.close(fd)
+        try:
+            target = sqlite3.connect(temporary)
+            try:
+                with self._lock:
+                    self._conn.backup(target)
+            finally:
+                target.close()
+            os.replace(temporary, destination)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
     def close(self) -> None:
         self._conn.close()
@@ -792,10 +862,16 @@ class Database:
     def _guarded(self, task_id: str, old: str, new: str, extra_where: str, fields: dict, message=None) -> bool:
         """UPDATE ... WHERE id = ? AND status = old [AND extra]: one atomic step. True if this call made the change."""
         assignments = ", ".join(f"{k} = ?" for k in {**fields, "status": new})
+        guard_params = []
+        if "provider" in fields:
+            # Never retarget an existing scheduled turn into a different engine.
+            extra_where += (" AND (provider = ? OR NOT EXISTS (SELECT 1 FROM scheduled_instructions "
+                            f"WHERE task_id=tasks.id AND status IN ({_in(SCHEDULED_OPEN)})))")
+            guard_params.append(fields["provider"])
         with self._lock, self._conn:
             cur = self._conn.execute(
                 f"UPDATE tasks SET {assignments} WHERE id = ? AND status = ? {extra_where}",
-                [*fields.values(), new, task_id, old])
+                [*fields.values(), new, task_id, old, *guard_params])
             changed = cur.rowcount == 1
             if changed:
                 self._audit_auto_approval(task_id, fields)
@@ -949,6 +1025,8 @@ class Database:
     def update_task(self, task_id: str, **fields) -> dict:
         if "status" in fields:
             raise ValueError("use set_status() to change status")
+        if "codex_thread_id" in fields and (fields.get("provider") or self.get_task(task_id)["provider"]) == "codex":
+            fields["provider_session_id"] = fields["codex_thread_id"]
         return self._update(task_id, fields)
 
     def set_status(self, task_id: str, new_status: str, message=None, **fields) -> dict:
@@ -1135,7 +1213,7 @@ class Database:
                 if cur.rowcount != 1:
                     raise _Rollback()
                 cur = self._conn.execute(
-                    f"UPDATE tasks SET {assignments} WHERE id = ? AND status = '{SCHEDULED_IDLE_TASK_STATUS}' AND codex_thread_id = ?",
+                    f"UPDATE tasks SET {assignments} WHERE id = ? AND status = '{SCHEDULED_IDLE_TASK_STATUS}' AND COALESCE(provider_session_id, CASE WHEN provider='codex' THEN codex_thread_id END) = ?",
                     [*task_fields.values(), "queued", row["task_id"], thread_id])
                 if cur.rowcount != 1:
                     raise _Rollback()
@@ -1150,7 +1228,8 @@ class Database:
 
     def legacy_scheduled_retry(self, task, prompt, thread):
         """Prefer a live reservation. Neither creation order nor second-resolution times identify a claim."""
-        if not thread or thread != task["codex_thread_id"]:
+        from .providers import session_id
+        if not thread or thread != session_id(task):
             return None
         with self._lock:
             active = self._conn.execute("""SELECT id, status, prompt FROM scheduled_instructions
@@ -1171,13 +1250,14 @@ class Database:
 
     def retry_scheduled(self, task, sid, prompt, fields):
         """A manual retry before turn start reuses the exact instruction and thread."""
+        from .providers import session_id
         if set(fields) - set(TASK_COLUMNS) or task["status"] not in ("failed", "stopped"):
             raise InvalidTransition("invalid scheduled retry")
         task_id = task["id"]
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             if sid is None:  # A pending turn saved before instruction IDs were recorded.
-                last = self.legacy_scheduled_retry(task, prompt, task["codex_thread_id"])
+                last = self.legacy_scheduled_retry(task, prompt, session_id(task))
                 if not last or last["id"] is None:
                     raise InvalidTransition("cannot identify scheduled instruction")
                 sid = last["id"]
@@ -1192,8 +1272,11 @@ class Database:
                 raise InvalidTransition("scheduled reservation changed")
             assignments = ", ".join(f"{key} = ?" for key in fields)
             changed = self._conn.execute(f"""UPDATE tasks SET status = 'queued', {assignments}
-                WHERE id = ? AND status = ? AND codex_thread_id = ? AND pending_turn = ?""",
-                [*fields.values(), task_id, task["status"], task["codex_thread_id"], task["pending_turn"]])
+                WHERE id = ? AND status = ? AND provider = ?
+                  AND COALESCE(provider_session_id, CASE WHEN provider='codex' THEN codex_thread_id END) = ?
+                  AND pending_turn = ?""",
+                [*fields.values(), task_id, task["status"], task["provider"],
+                 session_id(task), task["pending_turn"]])
             if changed.rowcount != 1:
                 raise InvalidTransition("task changed during scheduled retry")
         self._notify(task_id, task["status"], "queued")
@@ -1257,7 +1340,8 @@ class Database:
                            allow_subagents, tool_output_preset, tool_output_limit, skills_preset, skills_budget,
                            auto_approval, adaptive_reasoning
                     FROM tasks
-                    WHERE status IN ('completed','failed','stopped','interrupted')
+                    WHERE provider = 'codex' AND status IN ('completed','failed','stopped','interrupted')
+                      AND NOT EXISTS (SELECT 1 FROM turns prior WHERE prior.task_id = tasks.id AND prior.provider != 'codex')
                       AND completion_pending = 0 AND manual_override = 0 AND outcome_source != 'legacy'
                       AND coalesce(nullif(completion_checked_at,''), finished_at, created_at) BETWEEN ? AND ?
                 ), usage AS (

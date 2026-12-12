@@ -5,6 +5,7 @@ import uuid
 from contextlib import contextmanager
 
 from app.models import now_iso
+from app.providers import session_id
 from .policy import canonical, digest, input_digest
 
 SCHEMA = """
@@ -347,7 +348,7 @@ class Ledger:
                 or r["generation"] != latest_review
                 or r["payload"].get("run_generation") != w["generation"]
                 or not r["payload"].get("session")
-                or r["payload"].get("session") == task["codex_thread_id"]
+                or r["payload"].get("session") == session_id(dict(task))
                 or r["payload"].get("scope") != current_scope
                 or current_scope != p["scope"]
                 or r["payload"].get("blocking")
@@ -467,6 +468,7 @@ class Ledger:
                     "id", "name", "status", "task_outcome", "completion_pending", "codex_thread_id",
                     "model", "reasoning_effort", "branch", "worktree", "outcome_reason",
                 )}
+                n["task"]["session_id"] = session_id(task)
                 n["task"]["thread_busy"] = task["status"] in BUSY_STATUSES or bool(task["completion_pending"])
             else:
                 n["task"] = None

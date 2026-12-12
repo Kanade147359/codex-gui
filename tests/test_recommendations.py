@@ -248,3 +248,14 @@ def test_incomparable_inputs_or_unknown_execution_defer(db, difference):
     result = compare(db)
     assert result["profiles"]["fix / small"]["source"] == "deferred"
     assert "private" not in str(result)
+
+
+def test_claude_turns_do_not_enter_codex_history(db):
+    for i in range(5):
+        sample(db, f"a{i}")
+        sample(db, f"b{i}", "beta", costs=(1,))
+    assert compare(db)["profiles"]["fix / small"]["source"] == "history"
+    db._execute("UPDATE turns SET provider='claude' WHERE task_id='a0'")
+    db.update_task("b1", provider="claude")
+    result = compare(db)["profiles"]["fix / small"]
+    assert result["source"] == "deferred" and result["tasks"] == 8

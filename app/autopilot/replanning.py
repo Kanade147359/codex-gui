@@ -10,7 +10,9 @@ from app.models import now_iso
 from . import goals, git
 from .policy import canonical, digest
 from .ledger import unpack
-from .providers import ProviderFailure
+from .providers import ProviderFailure, reader_slot
+from app.providers import session_id
+from .roles import reader_policy
 from .runner import redact
 
 TASK_SCHEMA = goals.obj(dict(
@@ -155,14 +157,10 @@ async def run(ap, node):
         return
     candidate = ap.ledger.get("candidates", node["candidate_id"])
     root = await ap._snapshot(candidate)
+    planner_provider = "codex"
     try:
         fixed = await fixed_input(ap, node, record, root)
-        with ap.ledger.transaction() as c:
-            current = c.execute("SELECT state FROM ap_replans WHERE id=?", (record["id"],)).fetchone()
-            live = unpack(c.execute("SELECT * FROM ap_workflows WHERE id=?", (node["workflow_id"],)).fetchone())
-            if current["state"] != "queued" or live["state"] != "running" or digest(live["plan"]) != fixed["expected_plan"]:
-                raise ValueError("stale replan dispatch")
-            c.execute("UPDATE ap_replans SET state='running',payload=? WHERE id=?", (canonical(dict(record["payload"], fixed_input=fixed)), record["id"]))
+        live = ap.ledger.get("workflows", node["workflow_id"])
         log_dir = ap.root / "logs" / record["id"]
         log_dir.mkdir(parents=True, exist_ok=True)
         attempt = dict(id=record["id"], event_log=str(log_dir / "replan.jsonl"))
@@ -174,12 +172,28 @@ async def run(ap, node):
                 row = unpack(c.execute("SELECT * FROM ap_replans WHERE id=?", (record["id"],)).fetchone())
                 c.execute("UPDATE ap_replans SET payload=? WHERE id=?", (canonical(dict(row["payload"], identity=value)), record["id"]))
 
-        slots = ap.manager._slots
+        planner_provider = live["plan"]["policy"].get("roles", {}).get("planner", {}).get("provider", "codex")
+        planner_policy = reader_policy(live["plan"]["policy"], "planner", planner_provider)
+        slots = ap.manager._slots if planner_provider == "codex" else None
         if slots:
             await slots.acquire()
         try:
-            result = await ap.providers["codex"].start_replan(dict(candidate, replan_input=fixed),
-                        live["plan"]["policy"], root, attempt, on_identity)
+            async with reader_slot(ap.manager.providers, planner_provider):
+                # Reserve only after acquiring the slot and rechecking the pause.
+                with ap.ledger.transaction() as c:
+                    current = c.execute("SELECT state FROM ap_replans WHERE id=?", (record["id"],)).fetchone()
+                    live = unpack(c.execute("SELECT * FROM ap_workflows WHERE id=?", (node["workflow_id"],)).fetchone())
+                    if (current["state"] == "queued" and live["state"] == "paused"
+                            and digest(live["plan"]) == fixed["expected_plan"]):
+                        c.execute("UPDATE ap_nodes SET state='replan_queued' WHERE id=? AND state='replanning' "
+                                  "AND candidate_id=? AND generation=?",
+                                  (node["id"], node["candidate_id"], node["generation"]))
+                        return
+                    if current["state"] != "queued" or live["state"] != "running" or digest(live["plan"]) != fixed["expected_plan"]:
+                        raise ValueError("stale replan dispatch")
+                    c.execute("UPDATE ap_replans SET state='running',payload=? WHERE id=?", (canonical(dict(record["payload"], fixed_input=fixed)), record["id"]))
+                result = await ap.providers[planner_provider].start_replan(dict(candidate, replan_input=fixed),
+                            planner_policy, root, attempt, on_identity)
         finally:
             if slots:
                 slots.release()
@@ -189,8 +203,8 @@ async def run(ap, node):
         sessions = {r["payload"].get("session") for r in reviews}
         sessions.update(e.get("session") for r in reviews for e in r["payload"].get("partition_evidence", []))
         session = result.get("session")
-        if not session or session == task["codex_thread_id"] or session in sessions or identity.get("session") != session:
-            raise ValueError("replanner must use its own independent Codex thread")
+        if not session or session == session_id(task) or session in sessions or identity.get("session") != session:
+            raise ValueError("replanner must use its own independent provider session")
         await ap._snapshot(candidate)
         await verify_live_candidate(ap, node, candidate)
         with ap.ledger.transaction() as c:
@@ -201,11 +215,14 @@ async def run(ap, node):
         from .planning import propose_graph
         propose_graph(ap, node, record, fixed, proposal, session)
     except asyncio.CancelledError:
-        await ap.providers["codex"].cancel(record["id"])
+        await ap.providers[planner_provider].cancel(record["id"])
         raise
     except (ProviderFailure, ValueError, OSError, KeyError) as error:
         with ap.ledger.transaction() as c:
             row = unpack(c.execute("SELECT * FROM ap_replans WHERE id=?", (record["id"],)).fetchone())
+            if isinstance(error, ProviderFailure) and error.kind == "provider_paused" and row["state"] == "queued":
+                c.execute("UPDATE ap_nodes SET state='replan_queued' WHERE id=? AND state='replanning'", (node["id"],))
+                return
             c.execute("UPDATE ap_replans SET state='blocked',payload=? WHERE id=? AND state IN ('queued','running')",
                       (canonical(dict(row["payload"], reason=redact(str(error)))), record["id"]))
             c.execute("UPDATE ap_nodes SET state='blocked_replan',reason=? WHERE id=? AND state='replanning'",

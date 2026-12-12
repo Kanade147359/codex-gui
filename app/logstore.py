@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 from .codex_runner import parse_line
+from .providers import redact
 from .models import now_iso
 
 READ_CHUNK_BYTES = 2 * 1024 * 1024
@@ -34,7 +35,7 @@ class TaskLog:
             self._first_write = False
         try:
             line = json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n"
-            data = line.encode()
+            data = redact(line).encode()
         except (ValueError, RecursionError):
             # A parsed summary can omit IDs and the offending fields. Keep the
             # source text, or an escaped notification when there is no source line.
@@ -43,7 +44,7 @@ class TaskLog:
                     original = json.dumps(entry, ensure_ascii=True)
                 except (ValueError, RecursionError):
                     original = entry["message"]
-            data = (json.dumps(dict(ts=entry["ts"], stream=entry["stream"], type="raw",
+            data = redact(json.dumps(dict(ts=entry["ts"], stream=entry["stream"], type="raw",
                                     message=original.encode(errors="backslashreplace").decode(), event=None)) + "\n").encode()
         self._f.write(prefix + data)
         self._f.flush()

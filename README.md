@@ -243,13 +243,15 @@ The **Context** panel on the task detail (Current / Model window / bar) and the 
 
 The top of the dashboard shows the result of `account/rateLimits/read` (every 15 seconds; cached for 30 seconds on the server).
 
+Claude Code Usage displays remaining capacity and reset times from rate_limit_event during ordinary tasks. Unavailable, expired or unverified data appears as Unknown. Each window expires at its reset or after five minutes. Checking usage starts no model turn. The provider preference only preselects the New Task form.
+
 ```text
 Codex Usage (prolite)
-Weekly   ██░░░░░░░░   11%   Reset: Oct 8 18:20
+Weekly   █████████░   89% left   Reset: Oct 8 18:20
 Running: 4
 ```
 
-- Windows are classified as **5 hour / Weekly** by `windowDurationMins`. **Depending on the plan, only a single weekly window is returned and there is no 5-hour window** (only weekly in the environment checked; some plans return two). Windows that do not exist are not shown.
+- Windows are classified as **5 hour / Weekly** by `windowDurationMins`. **Depending on the plan, only a single weekly window is returned and there is no 5-hour window** (only weekly in the environment checked; some plans return two). Unreported windows show Unknown. The bars indicate the percentage remaining.
 - `Available resets: N` (number of available resets) is display only. **The GUI never uses a reset.**
 - Usage-limit history is saved to the `rate_limit_history` table (always at the start and end of each task turn; update notifications from Codex at most once every 5 minutes). It is for analysing per-task consumption later and is **not used for automatic control**.
   It can be fetched from `GET /api/limits/history?task_id=...`.
@@ -588,3 +590,17 @@ tests/
 ## License
 
 [MIT](LICENSE)
+
+## Claude Code and execution providers
+
+New Task supports Codex (default) and the official Claude Code CLI. Configure CLI
+paths, default models/effort/subagents/permission modes and provider concurrency
+in Dashboard Settings. Claude requires a verified subscription login, explicit
+confirmation that extra usage is disabled, and repository trust; there is no API
+billing fallback. Missing Claude does not affect Codex.
+
+Both engines share sessions, history/images, queue/dependency/scheduled work,
+completion/evidence gates and shutdown/recovery. Autopilot supports node/role
+provider routing, heterogeneous reviews and report-based Research Mode. See
+[provider architecture and configuration](docs/providers.md) and
+[verification results/limitations](docs/provider-verification.md).

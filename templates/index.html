@@ -25,8 +25,20 @@
   <h2>Codex Usage <span class="muted" id="usage-plan"></span></h2>
   <div id="limits" class="muted">loading…</div>
   <p class="muted small" id="limits-note"></p>
+  <h2>Claude Code Usage</h2>
+  <div id="claude-limits" class="muted">Unknown</div>
+  <p class="muted small" id="claude-limits-note"></p>
   <p class="running-line">Running: <b id="running-count">0</b>
     <button id="resume-all-btn" hidden title="Continue every interrupted task in its existing Codex thread">Resume interrupted</button></p>
+</section>
+
+<section class="usage-box" data-mobile-panel="settings">
+  <h2>Execution providers</h2>
+  <label>Default provider for new tasks
+    <select id="default-provider"><option value="codex">Codex</option><option value="claude">Claude Code</option></select>
+  </label>
+  <span id="default-provider-note" role="status"></span>
+  <div id="provider-settings"></div><p id="provider-settings-message" role="status"></p>
 </section>
 
 <section class="usage-box" data-mobile-panel="settings">
@@ -139,6 +151,15 @@
   <form id="new-task-form" method="dialog">
     <div id="form-body">
       <h2>New Task</h2>
+      <label>Provider<select name="provider" id="provider-select"><option value="codex">Codex</option><option value="claude">Claude Code</option></select></label>
+      <fieldset id="claude-options" hidden><legend>Claude Code</legend>
+        <label>Permission mode<select name="claude_permission" id="claude-permission"></select></label>
+        <label>Manual effort (optional)<input name="claude_effort_custom" placeholder="CLI effort value"></label>
+        <label class="check"><input type="checkbox" name="claude_subagents"> Allow subagents</label>
+        <label class="check"><input type="checkbox" name="claude_trusted"> I trust this repository for non-interactive execution</label>
+        <label>Timeout (seconds)<input name="claude_timeout" type="number" min="1" max="86400" value="3600"></label>
+        <p class="muted small" id="claude-provider-note">Model IDs can be entered manually. CLI subscription login and confirmed extra usage disabled are required.</p>
+      </fieldset>
       <div class="field">
         <span class="label">Repository</span>
         <div class="repo-row">

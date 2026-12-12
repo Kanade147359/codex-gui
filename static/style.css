@@ -530,6 +530,12 @@ body.graph-wide .graph-shell { grid-template-columns:minmax(0,1fr); height:calc(
   .ap-review-summary { padding: .75rem; }
 }
 
+/* Quota bars show remaining allowance; unknown never implies full. */
+.bar.unknown { background: #7775; }
+.bar.unknown .fill { background: #888; }
+.limit-row .bar.ok .fill { background: var(--green, #3fb950); }
+.limit-pct { min-width: 5em; }
+
 /* Files use wrapping rows so filenames, metadata and actions remain usable on phones. */
 .file-toolbar { display:flex; flex-wrap:wrap; align-items:end; gap:.5rem; margin:.6rem 0; }
 .file-toolbar label { flex:1 1 12rem; min-width:0; }
