@@ -10,7 +10,7 @@ Codex CLI を複数同時に動かして一画面で管理する、ローカル 
 - worktree は GUI 側が管理（Codex の `--worktree` は使わない）
 - 複数 Codex プロセスの並列実行、ログのリアルタイム表示、Git status / diff / log の確認
 - Stop、Commit / Push、Worktree / Branch の削除、SQLite による履歴保存
-- [Autopilot](docs/autopilot/README.md): Markdownから大タスクを登録し、検証・独立レビュー・修正・統合を管理。基本モデルを指定でき、推論強度は既定High、Markdown指定を優先します。[大タスク詳細とメンター](docs/autopilot/workflow-controls.md)から、進捗・集約した確認事項・追加指示・追加タスクを操作できます。
+- [Autopilot](docs/autopilot/README.md) の新規起動は既定で凍結しています。既存の実行は停止・継続でき、履歴も残ります。通常タスクと手動の依存関係は引き続き利用できます。新規の自律実行には独立した HIRO を使用してください。任意の `CODEX_GUI_HIRO_URL` にはループバック HTTP(S) URL または同じサイトの絶対パスを指定できます。
 
 - ファイルの添付・Filesタブでの取得・不変Artifactのタスク間転送（[操作・API・安全性と検証](docs/file-transfer/README.md)）
 

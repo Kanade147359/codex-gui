@@ -82,7 +82,7 @@ details summary { cursor: pointer; color: var(--muted); }
 .log .entry.system .type, .log .entry.system .msg { color: var(--yellow); }
 .log .entry.raw .type { color: var(--muted); }
 .log .entry.agent_message .type { color: var(--green); }
-.log pre.raw-json { margin: 4px 0; padding: 6px; background: #12161c; border: 1px solid var(--border); border-radius: 3px; white-space: pre-wrap; word-break: break-all; color: var(--muted); }
+.log pre.raw-json { max-height: 40vh; overflow: auto; margin: 4px 0; padding: 6px; background: #12161c; border: 1px solid var(--border); border-radius: 3px; white-space: pre-wrap; word-break: break-all; color: var(--muted); }
 .tabs { display: flex; gap: 4px; margin-bottom: 8px; }
 .tabs button.active { border-color: var(--accent); color: var(--accent); }
 .diff .add { color: var(--green); }
@@ -289,7 +289,7 @@ body.graph-wide .graph-shell { grid-template-columns:minmax(0,1fr); height:calc(
 /* Desktop layout remains above; mobile presentation uses the same controls and APIs. */
 [hidden] { display: none !important; }
 .mobile-only, .mobile-nav, a.button.mobile-only { display: none; }
-.log-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.log-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .log-heading h2 { margin: 0; }
 .log .entry.literal .msg { white-space: pre; overflow-x: auto; word-break: normal; }
 :root { --mobile-nav-height: calc(56px + env(safe-area-inset-bottom, 0px)); }
