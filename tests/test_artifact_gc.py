@@ -882,3 +882,81 @@ def test_same_device_bind_mount_appearing_before_removal_is_protected(environmen
     with pytest.raises(ValueError, match="mount_or_shared_directory"):
         gc.remove_verified(target, settings.worktrees_dir, preview["identity"])
     assert target.is_dir()
+
+
+@pytest.mark.parametrize("wait", ["storage", "dependency", "final_probe"])
+def test_pending_input_survives_gc(environment, make_manager, monkeypatch, wait):
+    settings, db, root, now, _ = environment
+    _, objects = kbuild_cache(root, now)
+    source = objects / "sched/core.o"
+    ref = {"source_task_id": "owner", "path": str(source.relative_to(root))}
+    m = make_manager()
+    monkeypatch.setattr(m, "_storage_check", lambda *a, **kw: {"can_start": False, "reason": "full"})
+    repo = db.get_task("owner")["repository"]
+
+    async def request():
+        deps = []
+        if wait == "dependency":
+            other = await m.create_task(repository=repo, prompt="another input")
+            deps.append(other["id"])
+        child = await m.create_task(repository=repo, prompt="consume", artifact_refs=[ref], depends_on=deps)
+        assert child["status"] == ("waiting_dependencies" if deps else "queued")
+        assert db.artifact_requests(child["id"])[0]["attachment_id"] is None
+        return child
+
+    children = []
+    if wait != "final_probe":
+        children.append(asyncio.run(request()))
+    probes = []
+    def probe(roots):
+        probes.append(1)
+        if wait == "final_probe" and len(probes) == 3:
+            children.append(asyncio.run(request()))
+        return set(), False
+
+    monkeypatch.setattr(gc, "process_usage", probe)
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(5, True)
+    report = service.run(False)
+    assert children and source.is_file() and report["released_bytes"] == 0
+    child = children[0]
+    m.artifacts.prepare_requests(child["id"], m._pending_turn(child))
+    assert db.artifact_requests(child["id"])[0]["attachment_id"]
+    assert service.run()["candidate_count"] == 1
+
+
+def test_late_protected_kbuild_file_survives_final_probe(environment, monkeypatch):
+    settings, db, root, now, _ = environment
+    _, objects = kbuild_cache(root, now)
+    late = objects / "sched/late.py"
+    calls = []
+    def probe(roots):
+        calls.append(1)
+        if len(calls) == 3:
+            late.write_text("keep")
+        return set(), False
+
+    monkeypatch.setattr(gc, "process_usage", probe)
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(5, True)
+    report = service.run(False)
+    assert len(calls) >= 3 and late.is_file() and (objects / "sched/core.o").is_file()
+    assert report["released_bytes"] == 0
+
+
+def test_hidden_reverse_reference_from_other_target_preserves_kbuild(environment):
+    settings, db, root, now, _ = environment
+    _, objects = kbuild_cache(root, now)
+    other = root.parent / "other"
+    command("git", "worktree", "add", "-qb", "other", str(other), cwd=root)
+    db.create_task(id="other", name="other", repository=db.get_task("owner")["repository"],
+                   worktree=str(other), branch="other", base_ref="main", base_sha="abc",
+                   prompt="ok", created_at=gc.iso(now), status="running")
+    alias = other / "target/result"
+    alias.parent.mkdir()
+    alias.symlink_to(objects / "sched/core.o")
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(5, True)
+    report = service.run(False)
+    assert alias.is_file() and report["released_bytes"] == 0
+    assert report["excluded_reasons"]["referenced_or_shared_directory"] >= 1

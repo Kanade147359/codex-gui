@@ -461,3 +461,19 @@ def test_missing_proc_keeps_owned_scratch(scratch, tmp_path, monkeypatch):
     result = collector.collect(True, 5)
     assert not result["candidate_count"] and payload.is_dir()
     assert "process_inspection_unavailable" in result["items"][0]["reasons"]
+
+
+def test_late_protected_marker_survives_final_probe(scratch):
+    collector, _, payload, _ = scratch
+    marker = payload / ".codex-gui-keep"
+    calls = []
+    def probe(roots):
+        calls.append(1)
+        if len(calls) == 2:
+            marker.touch()
+        return set(), False
+
+    collector.probe = probe
+    report = collector.collect(False, 5)
+    assert len(calls) >= 2 and marker.is_file() and (payload / "temporary.bin").is_file()
+    assert report["released_bytes"] == 0
