@@ -57,6 +57,9 @@ def test_missing_thread_id_is_logged(git_repo, make_manager):
         # starting a new session is still possible, and it does not need a resumable thread
         await m.start_new_session(t["id"], "ok")
         assert (await wait_for(lambda: m.get(t["id"])["codex_thread_id"] and m.get(t["id"])))["codex_thread_id"]
+        # The thread ID precedes process exit and asynchronous completion
+        # checks. Keep the event loop alive until the second turn settles.
+        assert (await finished(m, t["id"]))["status"] == "completed"
 
     go(scenario())
 

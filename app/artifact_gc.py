@@ -425,6 +425,7 @@ class Scanner:
         self._kbuild_sources.clear()
         self._kbuild_artifacts.clear()
         roots = sorted({Path(t["worktree"]) for t in self.tasks}, key=str)
+        pending_roots = {Path(t["worktree"]) for t in self.tasks if t.get("worktree_pending")}
         scratch = self.home / "tmp" / "tasks"
         mountpoints = set()
         if sys.platform.startswith("linux"):
@@ -472,7 +473,7 @@ class Scanner:
             except (OSError, ValueError):
                 errors.append({"path": str(root), "reason": "worktree_unavailable"})
                 continue
-            reference_only = {root} if extra else set()
+            reference_only = {root} if extra or root in pending_roots else set()
             def onerror(error):
                 errors.append({"path": error.filename, "reason": "discovery_unreadable"})
             for current, dirs, files in os.walk(root, followlinks=False, onerror=onerror):
@@ -606,6 +607,8 @@ class Scanner:
                     reasons.append("needs_review")
                 if task.get("worktree_removed"):
                     reasons.append("removed_worktree")
+                if task.get("worktree_pending"):
+                    reasons.append("unconfirmed_checkout")
                 try:
                     last.extend(task_times(task))
                 except ValueError:
@@ -621,15 +624,22 @@ class Scanner:
             if any(has_keep(p) for p in protected):
                 reasons.append("explicit_keep")
             row["worktrees"] = self._worktrees(path, owner)
-            if plan is not None:
-                plan.protected = protected
-                plan.probe = self.probe
-                plan.roots = {Path(w["path"]) for w in row["worktrees"]}
-                for repository in plan.roots:
+            repositories = {Path(w["path"]) for w in row["worktrees"]}
+            # Unverifiable ignore inputs must not consume the deletion budget.
+            # Only preview can share the Git result across adjacent candidates.
+            for repository in repositories:
+                if plan is None:
+                    if repository not in self.inventory.git_sources:
+                        self.inventory.git_sources[repository] = git_inputs(repository)
+                else:
                     inputs = git_inputs(repository)
                     plan.inventory.git_sources[repository] = inputs
                     for source in inputs:
                         plan.inventory.watch(source)  # absence is evidence too
+            if plan is not None:
+                plan.protected = protected
+                plan.probe = self.probe
+                plan.roots = repositories
             # A linked checkout can obscure tracked files in an enclosing
             # index. Only the innermost worktree supplies the ignore rules.
             for worktree in row["worktrees"]:

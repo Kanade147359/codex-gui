@@ -2298,8 +2298,18 @@ class TaskManager:
         log = TaskLog(self.log_path(task["id"]))
         try:
             log.add_system(why)
-            self._settle(task["id"], log, self._in_flight_turn(task), "failed",
-                         failure=recovery.process_lost(why), retry_trigger="restart_recovery")
+            turn = self._in_flight_turn(task)
+            failure = recovery.process_lost(why)
+            if turn.scheduled_launch and not turn.started and turn.scheduled_id is None:
+                # Only after confirming the old process is gone can we settle
+                # an ambiguous pre-submission retry without losing a live job.
+                row = self.db.legacy_scheduled_retry(task, turn.prompt, turn.resume_thread)
+                if row and row["status"] == "running":
+                    turn.scheduled_id = row["id"]
+                else:
+                    failure = Failure("unknown_reservation", recovery.NON_RETRYABLE,
+                                      "Cannot identify the scheduled instruction for this retry.")
+            self._settle(task["id"], log, turn, "failed", failure=failure, retry_trigger="restart_recovery")
         finally:
             log.close()
 

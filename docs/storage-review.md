@@ -344,6 +344,27 @@ The WSL preservation check compares both full task rows and GC protections.
 python -m pytest -q tests/test_artifact_gc.py -k 'unrelated_telemetry or deletion_backlog'
 ```
 
+## Independent review of 8dcddf4
+
+Five failures and one control in `1aac4d4` cover one P1 and two P2 findings.
+An unconfirmed checkout can protect another task by reference, but cannot
+authorize collection of its own artifacts or scratch. A symlinked Git ignore
+configuration now excludes the affected targets before the batch is chosen.
+Eight such targets no longer prevent a smaller eligible target from being
+removed. Ambiguous scheduled retries in starting or running state fail
+without automatic retry once recovery confirms the original process is gone.
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py tests/test_scheduled_instructions.py \
+  -k 'unconfirmed_checkout or unverified_git_inputs or ambiguous_legacy_claim'
+```
+
+The local session suite stalled during event-loop teardown after both mock
+CLI processes had exited. The diagnostic log showed the second turn still
+cancelling in `TaskManager._run`. The group passed on rerun. The session
+test now asserts that the second turn reaches completed status before teardown
+and passed ten consecutive isolated runs.
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

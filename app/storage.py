@@ -156,6 +156,8 @@ class TemporaryCollector:
                 raise ValueError("invalid_temp_owner")
             if task.get("worktree_removed"):
                 reasons.append("removed_owner_manual_review")
+            if task.get("worktree_pending"):
+                reasons.append("unconfirmed_checkout")
             if plan is not None:
                 plan.record(path, identity)
                 plan.owner = (marker, plan.owner_signature(info))
