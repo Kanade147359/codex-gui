@@ -121,6 +121,28 @@ def test_storage_wait_resume_preserves_thread_and_uncommitted_work(git_repo, mak
 
 
 @pytest.mark.parametrize("backend", ["exec", "app-server"])
+def test_invalid_build_directory_does_not_consume_retries(git_repo, make_manager, backend):
+    m = make_manager(backend=backend, build_cache_enabled=False, default_auto_retry=True,
+                     default_max_retries=3, retry_backoff_seconds=(60,))
+
+    async def scenario():
+        try:
+            owner = m.build_environment.owner_root
+            owner.parent.mkdir(exist_ok=True, parents=True)
+            owner.write_bytes(b"existing file")
+            task = await m.create_task(repository=str(git_repo), prompt="ok")
+            done = await wait_for(lambda: m.get(task["id"])["status"] not in
+                                  {"queued", "starting", "running"} and m.get(task["id"]))
+            assert done["status"] == "failed" and done["last_failure_kind"] == "build_environment"
+            assert done["retry_count"] == 0 and done["next_retry_at"] is None
+            assert not done["codex_thread_id"] and owner.read_bytes() == b"existing file"
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["exec", "app-server"])
 def test_build_environment_ownership_rejection_is_not_retried(git_repo, make_manager, backend):
     m = make_manager(backend=backend, build_cache_enabled=False, default_auto_retry=True,
                      default_max_retries=3, retry_backoff_seconds=(0.01,))

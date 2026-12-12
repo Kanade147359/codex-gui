@@ -1005,6 +1005,24 @@ def test_reference_obscured_by_overmount(proc_tree, reference):
         assert result["busy"] == [0]
 
 
+@pytest.mark.parametrize("source", ["cwd", "exe", "maps"])
+def test_detached_backing_mount_cannot_clear_usage(proc_tree, monkeypatch, source):
+    proc, uid, root, add = proc_tree
+    process = add()
+    if source == "maps":
+        dev = root.stat().st_dev
+        (process / "maps").write_text(
+            f"1000-2000 r--p 00000000 {os.major(dev):x}:{os.minor(dev):x} 12345 /detached.so\n")
+    else:
+        (process / source).unlink()
+        (process / source).symlink_to("/")
+        # Kernel mount ID of a lazy-unmounted bind is absent from mountinfo.
+        monkeypatch.setattr(processes, "_magic_mount_id", lambda link: b"570" if link.name == source else b"90",
+                            raising=False)
+    result = processes.observe([root], uid, proc)
+    assert result["unknown"] and not result["permission_only"]
+
+
 def test_same_namespace_bind_alias_requires_an_actual_reference(proc_tree):
     proc, uid, root, add = proc_tree
     process = add()

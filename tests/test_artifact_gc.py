@@ -1337,6 +1337,28 @@ def test_legacy_unpaired_auto_delete_is_held_across_restarts(environment):
             reopened.close()
 
 
+@pytest.mark.parametrize("name", gc.KBUILD_MARKERS)
+def test_kbuild_marker_read_after_claim_preserves_objects(environment, monkeypatch, name):
+    settings, db, root, now, _ = environment
+    output, objects = kbuild_cache(root, now)
+    marker = output / name
+    before = marker.stat()
+    reads = []
+
+    def probe(roots):
+        if not objects.exists():
+            assert any(path.name == "tree" for path in roots)
+            marker.read_bytes()
+            reads.append(marker.stat())
+        return set(), False
+
+    monkeypatch.setattr(gc, "process_usage", probe)
+    report = _collection(environment).run(False)
+    assert reads and reads[0].st_atime_ns != before.st_atime_ns
+    assert reads[0].st_ctime_ns == before.st_ctime_ns
+    assert (objects / "sched/core.o").exists() and report["released_bytes"] == 0
+
+
 @pytest.mark.parametrize("change", ["busy", "unknown", "keep", "link", "cargo", "reuse", "interrupt"])
 def test_claim_conflict_and_recovery(environment, monkeypatch, change):
     settings, db, root, now, _ = environment
