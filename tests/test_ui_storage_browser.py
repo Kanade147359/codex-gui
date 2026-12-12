@@ -108,3 +108,27 @@ def test_mobile_storage_saved_report_lazy_pages_and_filters(gui_url):
             assert not page.locator('#gc-item-details').evaluate('(el) => el.open')
         finally:
             browser.close()
+
+
+def test_storage_distinguishes_opt_in_from_audited_result(gui_url, monkeypatch):
+    playwright = pytest.importorskip('playwright.sync_api')
+    url, app = gui_url
+    monkeypatch.setenv("CODEX_GUI_GC_PROCESS_HELPER", "1")
+    monkeypatch.setattr("app.routes._trusted_helper", lambda: True)
+    monkeypatch.setattr("app.gc_processes._helper_snapshot", lambda roots: pytest.fail("no helper on page load"))
+    db = app.state.manager.db
+    run = db.gc_start(True, "fixture")
+    db.gc_finish(run, dict(items=[], dry_run=True, status="completed",
+                           last_observation=dict(source="local", unknown=True, helper_failed=True),
+                           excluded_reasons={"removed_owner_manual_review": 1}))
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.goto(url + "/storage")
+            status = page.locator("#gc-helper-status")
+            playwright.expect(status).to_contain_text("利用設定あり（動作未確認）")
+            playwright.expect(status).to_contain_text("ヘルパー呼び出し失敗、不明（削除保留）")
+            playwright.expect(page.locator("#gc-reasons")).to_contain_text("所有元の作業ツリーは削除済み")
+        finally:
+            browser.close()

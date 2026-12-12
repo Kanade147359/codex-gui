@@ -6,13 +6,14 @@ task-list API. Collection runs under ArtifactGC's existing launch/collection gat
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import time
 from collections import Counter
 from pathlib import Path
 
 from .artifact_gc import (DATABASE_SUFFIXES, DAY, SOURCE_SUFFIXES, TERMINAL, check_mounts,
-                          iso, overlaps, plain_path, process_usage, remove_verified, stamp)
+                          RemovalPlan, iso, overlaps, plain_path, process_usage, remove_verified, task_times)
 
 GIB = 1024 ** 3
 WAIT_PREFIX = "Waiting for storage: "
@@ -63,7 +64,8 @@ class StorageGuard:
                  ("Worktree", Path(worktree) if worktree else self.settings.worktrees_dir),
                  ("Task temporary files", self.settings.home / "tmp" / "tasks")]
         if self.settings.build_cache_enabled:
-            paths.append(("Compiler cache", self.settings.home / "build-cache"))
+            cache = self.settings.home / "build-cache"
+            paths.extend((("Compiler cache", cache), ("sccache", cache / "sccache"), ("ccache", cache / "ccache")))
         rows, reasons = [], []
         for label, path in paths:
             row = disk_state(path)
@@ -127,6 +129,7 @@ class TemporaryCollector:
                 raise ValueError("worktree_reference_source_missing")
             if not stat.S_ISDIR(info.st_mode) or worktree.is_mount():
                 raise ValueError("worktree_reference_inspection_unavailable")
+            check_mounts(worktree, managed)
             roots[worktree] = (info.st_dev, info.st_ino)
         visited = set()
         def onerror(error):
@@ -158,7 +161,7 @@ class TemporaryCollector:
                 raise ValueError("worktree_reference_source_changed")
         return False
 
-    def _inspect(self, path, task, retention_days, now, snapshot=None):
+    def _inspect(self, path, task, retention_days, now, snapshot, *, plan=None):
         row = {"path": str(path), "kind": "managed_tmp", "task_ids": [path.name], "bytes": 0,
                "candidate": False, "reasons": [], "last_used_at": None, "size_complete": True}
         reasons = row["reasons"]
@@ -172,7 +175,8 @@ class TemporaryCollector:
             fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
                 info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+                if (not stat.S_ISREG(info.st_mode) or info.st_size > 16384 or info.st_uid != os.getuid()
+                        or info.st_nlink != 1 or info.st_mode & 0o022):
                     raise ValueError("invalid_temp_owner")
                 owner = json.loads(os.read(fd, 16385))
             finally:
@@ -184,14 +188,18 @@ class TemporaryCollector:
                     or owner.get("device") != identity.st_dev or owner.get("inode") != identity.st_ino):
                 raise ValueError("invalid_temp_owner")
             row["identity"] = [identity.st_dev, identity.st_ino]
+            if identity.st_uid != os.getuid():
+                raise ValueError("invalid_temp_owner")
+            if task.get("worktree_removed"):
+                reasons.append("removed_owner_manual_review")
+            if plan is not None:
+                plan.record(path, identity)
+                plan.owner = (marker, plan.owner_signature(info))
             if task["status"] not in TERMINAL or task.get("completion_pending") or task.get("gc_pending_work"):
                 reasons.append("active_or_pending_owner")
             if task.get("task_outcome") == "needs_review":
                 reasons.append("needs_review")
-            finished = stamp(task.get("finished_at"))
-            if finished is None:
-                reasons.append("unknown_finish_time")
-            latest = max((stamp(task.get(key)) or 0 for key in ("finished_at", "started_at", "last_turn_at")), default=0)
+            latest = max(task_times(task))
             contract = json.loads(task.get("completion_contract") or "{}")
             if not isinstance(contract, dict):
                 raise ValueError("invalid_completion_contract")
@@ -218,6 +226,10 @@ class TemporaryCollector:
                     for entry in children:
                         entry_path = Path(entry.path)
                         info = entry.stat(follow_symlinks=False)
+                        if plan is not None:
+                            plan.record(entry_path, info)
+                        if info.st_uid != os.getuid():
+                            reasons.append("unknown_file_owner")
                         if entry.name == ".codex-gui-keep":
                             reasons.append("keep_marker")
                         if entry.name in {".git", ".hg", ".svn", "Cargo.toml", "pyproject.toml", "package.json", "CMakeLists.txt", "Kbuild", "Makefile"}:
@@ -250,12 +262,10 @@ class TemporaryCollector:
             # Do not inventory all worktrees per scratch directory when
             # the shared process observation already rules out collection.
             roots = {path, Path(task["worktree"])}
-            busy, unknown = snapshot or (set(), False)
+            busy, unknown = snapshot
             if not reasons and not unknown and not roots.intersection(busy):
                 if self._worktree_refers_to(path, task):
                     reasons.append("referenced_by_worktree")
-            if snapshot is None:
-                busy, unknown = self.probe(roots)
             if unknown:
                 reasons.append("process_inspection_unavailable")
             if roots.intersection(busy):
@@ -293,25 +303,35 @@ class TemporaryCollector:
             if dry_run or not row["candidate"]:
                 continue
             config = self.db.get_settings("artifact_gc.")
-            current = {task["id"]: task for task in self.db.gc_tasks()}.get(path.name)
-            check = self._inspect(path, current, int(config.get("artifact_gc.retention_days", "5")), time.time())
+            inventory = self.db.gc_tasks()
+            current = {task["id"]: task for task in inventory}.get(path.name)
+            days = int(config.get("artifact_gc.retention_days", "5"))
+            plan = RemovalPlan(path)
+            check = self._inspect(path, current, days, time.time(), snapshot, plan=plan)
             if (config.get("artifact_gc.auto_delete") != "true" or not check["candidate"]
                     or check.get("identity") != row.get("identity")):
                 row.update(candidate=False, reasons=check["reasons"] or ["changed_before_delete"])
                 continue
-            # A source inventory can take time. Queueing may change the DB while
-            # dispatch is held behind the GC gate, so check the owner once more.
-            latest_owner = next((task for task in self.db.gc_tasks() if task["id"] == path.name), None)
-            latest_config = self.db.get_settings("artifact_gc.")
-            if (latest_owner != current or latest_config.get("artifact_gc.auto_delete") != "true"
-                    or latest_config.get("artifact_gc.retention_days", "5") != config.get("artifact_gc.retention_days", "5")):
+            final_usage = self.probe({path, Path(current["worktree"])})
+            if self.db.gc_tasks() != inventory:
                 row.update(candidate=False, reasons=["changed_before_delete"])
                 continue
+            final_plan = RemovalPlan(path)
+            final = self._inspect(path, current, days, time.time(), final_usage, plan=final_plan)
+            if final != check or plan.entries != final_plan.entries or plan.owner != final_plan.owner:
+                row.update(candidate=False, reasons=final["reasons"] or ["changed_before_delete"])
+                continue
             try:
-                remove_verified(path, self.root, row["identity"])
+                with self.db.gc_delete_guard():
+                    latest_config = self.db.get_settings("artifact_gc.")
+                    if (self.db.gc_tasks() != inventory or latest_config.get("artifact_gc.auto_delete") != "true"
+                            or latest_config.get("artifact_gc.retention_days", "5") != str(days)):
+                        row.update(candidate=False, reasons=["changed_before_delete"])
+                        continue
+                    remove_verified(path, self.root, row["identity"], plan=plan)
                 row["deleted"] = True
                 report["released_bytes"] += check["bytes"]
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, sqlite3.Error) as error:
                 row.update(candidate=False, reasons=[f"delete_failed: {error}"])
                 report.update(status="partial", released_bytes_incomplete=True)
         report.update(total_bytes=sum(row["bytes"] for row in report["items"]),

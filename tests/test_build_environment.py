@@ -318,3 +318,22 @@ def test_managed_ancestors_must_not_be_symlinks(build_setup):
     with pytest.raises(ValueError, match="symlink"):
         BuildEnvironment(settings).prepare(task(base))
     assert not list(foreign.iterdir())
+
+
+@pytest.mark.parametrize("file,text", [
+    (".cargo/config.toml", "[build]\nincremental=true"),
+    (".cargo/config", "build = { incremental = false }"),
+    (".cargo/config.toml", '[env]\nCARGO_BUILD_INCREMENTAL="1"'),
+    ("Cargo.toml", "[profile.dev]\nincremental=true"),
+])
+@pytest.mark.parametrize("has_sccache", [False, True])
+def test_cargo_incremental_config_preserved(build_setup, file, text, has_sccache):
+    base, binaries, settings = build_setup
+    if has_sccache:
+        rust_cache(binaries)
+    original = task(base)
+    config = Path(original["worktree"]) / file
+    config.parent.mkdir(exist_ok=True)
+    config.write_text(text)
+    values = BuildEnvironment(settings).prepare(original)["build_env"]
+    assert "CARGO_INCREMENTAL" not in values and "RUSTC_WRAPPER" not in values

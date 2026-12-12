@@ -31,7 +31,9 @@ When installed, **sccache 0.20.0 or newer** can use a shared local cache under
 isolated Unix socket, so compilation remains in the calling task's sandbox.
 Older/unknown/prerelease versions, an overlong socket path, or explicit wrapper,
 sccache or incremental-build settings cause managed sccache to be skipped.
-Existing Cargo wrapper settings are respected, including inline TOML tables.
+Cargo configuration and profile settings in the working directory and its
+ancestors are checked before setting a wrapper or overriding incremental mode.
+Explicit incremental settings are preserved even without sccache.
 
 When no explicit incremental setting exists and compiler-cache management is ON,
 the GUI sets `CARGO_INCREMENTAL=0` to avoid accumulating per-worktree incremental
@@ -56,7 +58,9 @@ cache correctness or silently rewrite debug information to increase hits.
 ## Capacity policy
 
 Before creating an immediate worktree or claiming a queued task, the GUI checks
-the data, worktree, managed temporary and compiler-cache filesystems. Unreadable
+the data, worktree, managed temporary and compiler-cache filesystems. With
+cache management enabled, probes include both tool subdirectories so a separate
+mount cannot be hidden by a healthy parent. Unreadable
 capacity information and inode exhaustion prevent dispatch. The admission
 budget on each filesystem is:
 
@@ -69,7 +73,9 @@ checkout. An exclusive interprocess lock serializes that checkout with GC and
 dispatch. If the lock is busy, checkout waits for dispatch. Dispatch checks the
 current budget and atomically claims the task under the same lock. A queued task reports `Waiting for storage`, keeps its instruction and retry
 count, and starts after space returns. A new task waiting for storage does not
-create its worktree yet. Continuations preserve their thread and source changes.
+create its worktree yet. An ordinary deferred task keeps its validated commit.
+Tasks with dependencies re-resolve the ref and revalidate the selected working
+directory before checkout. Continuations preserve their thread and source changes.
 The GUI and Storage page remain available while tasks wait. A separate 32 MiB
 startup check provides a useful diagnostic before SQLite initializes WAL/SHM.
 
@@ -95,7 +101,13 @@ files, source checkouts/manifests, databases, explicit artifacts and keep marker
 prevent collection. Ownership and process state are checked again before a
 directory-descriptor-anchored removal. References from registered worktrees also
 protect scratch data; an unreadable or unexpectedly missing source tree prevents
-collection. Bare Git metadata is retained as well. Existing `/tmp` and `/run/shm` directories
+collection. Invalid start, finish or last-turn timestamps block deletion.
+If the owner worktree was explicitly removed, `removed_owner_manual_review`
+retains its scratch. Open the excluded items in Storage, match the task ID,
+path, device and inode to the record under `tmp/owners`, and verify there are
+no remaining consumers before deciding separately how to archive the files.
+Do not recreate a missing worktree or change owner records to force collection.
+Bare Git metadata is retained as well. Existing `/tmp` and `/run/shm` directories
 are never adopted or deleted by this feature.
 
 For Kbuild, only positively identified object-only subdirectories are collected.

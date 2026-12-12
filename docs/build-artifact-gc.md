@@ -42,18 +42,13 @@ The Storage page identifies the GUI process's helper opt-in and distinguishes
 `更新` (reload the latest saved result) from `Dry Run` (start a new scan).
 A successful shell `--check` does not change the already-running GUI process.
 
-Run analysis in the host PID namespace. Inside a Codex sandbox or a container
-without a recognizable init process, process visibility is incomplete and
-`process_inspection_unavailable` excludes candidates. An empty process list is
-never accepted as proof of inactivity. No running production GUI needs to be
-restarted for this read-only analysis.
-
-Hardened same-user processes can also deny `/proc` inspection on the host. Such
-failures exclude collection rather than treating an inaccessible process as idle.
-An [optional root-owned process observer](gc-process-helper.md) can resolve those
-permission failures while the GUI and deletion remain unprivileged. It requires
-explicit administrator installation and a separate launch opt-in; other GC
-protections remain in effect.
+Run analysis in the host PID and user namespaces. The collector checks the
+initial Linux namespace identifiers, procfs visibility and a live process of
+the caller. A recognizable PID 1 alone cannot clear a private namespace.
+Missing evidence or an unresolved build environment alias excludes collection.
+The [optional process observer](gc-process-helper.md) can add busy roots.
+Protocol v3 cannot certify environment aliases denied to the local observer,
+so those observations remain incomplete even after a successful response.
 
 ## What can be collected
 
@@ -76,7 +71,9 @@ protections remain in effect.
   logs or databases. Dirty source files elsewhere in a worktree are preserved;
   Git state is inspected without refreshing/writing its index or running fsmonitor.
 - `required_paths` / `required_changed_paths` in completion contracts are protected
-  along with their enclosing caches. Place `.codex-gui-keep` in a cache or any
+  along with their enclosing caches. An unbound Artifact request protects its
+  source path until the consumer has a durable attachment. Reverse references
+  are inventoried inside other caches too, even under a pruned target. Place `.codex-gui-keep` in a cache or any
   ancestor within its task worktree to explicitly preserve it.
 
 Only `completed`, `failed`, `stopped` or `blocked` owners can qualify. Running,
@@ -116,13 +113,24 @@ collection gate prevents duplicate manual/daily runs without blocking dispatch
 for Dry Runs. These gates apply to GUI processes running this version; the
 standalone CLI is intentionally only an uncoordinated, read-only snapshot.
 
-Immediately before each removal the collector refreshes owners/scheduled work,
-processes (cwd, executable, open FDs, mappings and Cargo target environment), shared
-references, Git state, cache identity and file times. Unknown state fails closed.
-Removal is anchored with directory descriptors, `O_NOFOLLOW`, inode identity and
-Python's symlink-resistant `rmtree`; Python 3.10 uses a Linux `/proc/self/fd`
-parent anchor. No Git worktree or branch operation is performed. GUI-owned task
-temporary directories use the same gate and audit run; see [build storage](build-storage.md).
+Each deletion uses an in-memory list of verified files and directories.
+After a fresh process probe, GC repeats the eligibility and reference checks
+and requires the same list and metadata. A SQLite write reservation protects
+the final task, pending input and policy comparison through removal. This can
+delay other writes during large collections. Existing automatic deletion
+preferences cannot skip these checks.
+
+GC opens directories relative to parent descriptors without following links.
+Each file is moved to a private staging directory beneath the managed root
+and checked against the list before unlinking. Directories are removed only
+when empty. An unexpected entry or changed identity stops that removal.
+GC attempts to restore a mismatched file without overwriting its old name.
+If restoration is impossible, inspect the reported `.gc-*/entry` path manually.
+An interrupted operation may leave staged files. Previously removed files
+cannot be rolled back. The launch lock coordinates GUI jobs, but cannot freeze
+unrelated external writers. Keep deletion off when other writers may race GC.
+No Git worktree or branch operation is performed. Managed scratch uses the
+same gate and audit run. See [build storage](build-storage.md).
 
 Settings reuse `app_settings` (`artifact_gc.retention_days`,
 `artifact_gc.auto_delete`). The idempotently created `artifact_gc_runs` table

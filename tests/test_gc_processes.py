@@ -22,7 +22,8 @@ def proc_tree(tmp_path):
     (proc / "1" / "comm").write_text("systemd\n")
     (proc / "self" / "ns").mkdir(parents=True)
     (proc / "self" / "ns" / "mnt").symlink_to("mnt:[100]")
-    (proc / "self" / "ns" / "pid").symlink_to("pid:[100]")
+    (proc / "self" / "ns" / "pid").symlink_to("pid:[4026531836]")
+    (proc / "self" / "ns" / "user").symlink_to("user:[4026531837]")
     device = tmp_path.stat().st_dev
     simulated_device = f"{os.major(device)}:{os.minor(device)}"
     (proc / "self" / "mountinfo").write_text(
@@ -45,6 +46,7 @@ def proc_tree(tmp_path):
         (directory / "stat").write_text(
             f"{pid} (worker (with spaces)) {state} " + "0 " * 18 + str(start) + " 0\n"
         )
+        (directory / "root").symlink_to("/")
         (directory / "cwd").symlink_to(cwd or tmp_path)
         (directory / "exe").symlink_to("/usr/bin/compiler")
         (directory / "fd").mkdir()
@@ -85,6 +87,7 @@ def test_real_effective_saved_and_filesystem_uid_are_protected(proc_tree, field)
 
 def test_other_users_processes_do_not_create_false_busy_roots(proc_tree):
     proc, uid, root, add = proc_tree
+    add(pid=43)  # Visible caller control, independent of the other user.
     add(cwd=root, uids=[uid + 1] * 4)
     snapshot = processes.observe([root], uid, proc_root=proc)
     assert snapshot["busy"] == [] and snapshot["unknown"] is False
@@ -144,6 +147,7 @@ def test_missing_live_process_link_is_not_mistaken_for_a_process_exit(proc_tree)
 
 def test_zombie_with_closed_links_does_not_block_collection(proc_tree):
     proc, uid, root, add = proc_tree
+    add(pid=43)  # A live caller remains visible.
     process = add(cwd=root, state="Z")
     (process / "cwd").unlink()
     (process / "exe").unlink()
@@ -463,6 +467,7 @@ def test_process_identity_changes_during_snapshot_remain_unknown(proc_tree, monk
 
 def test_process_that_exits_during_snapshot_does_not_block_forever(proc_tree, monkeypatch):
     proc, uid, root, add = proc_tree
+    add(pid=43)  # A live caller remains visible.
     process = add()
     original = os.readlink
 
@@ -850,7 +855,7 @@ def test_foreign_mount_with_host_pid_namespace_does_not_mark_idle_root_busy(proc
     (process / "ns" / "mnt").unlink()
     (process / "ns" / "mnt").symlink_to("mnt:[101]")
     (process / "ns" / "pid").unlink()
-    (process / "ns" / "pid").symlink_to("pid:[100]")
+    (process / "ns" / "pid").symlink_to("pid:[4026531836]")
     (process / "mountinfo").write_text("3 1 100:999 / / rw - overlay overlay rw\n")
     result = processes.observe([root], uid, proc_root=proc)
     assert result["busy"] == [] and result["unknown"] is False
@@ -991,3 +996,61 @@ def test_ambiguous_host_mount_is_unknown(proc_tree):
     result = processes.observe([root], uid, proc_root=proc)
     assert result["unknown"]
     assert result["errors"][0]["reason"] == "host_mountinfo_ambiguous_process_mount"
+
+
+@pytest.mark.parametrize("missing", ["caller", "private_pid", "private_user", "hidepid"])
+def test_init_name_never_suffices_for_process_visibility(proc_tree, missing):
+    proc, uid, root, add = proc_tree
+    (proc / "1/comm").write_text("tini\n")
+    if missing != "caller":
+        add()
+    if missing in ("private_pid", "private_user"):
+        ns = proc / "self/ns" / missing.split("_")[1]
+        ns.unlink()
+        ns.symlink_to("isolated:[123]")
+    if missing == "hidepid":
+        with (proc / "self/mountinfo").open("a") as out:
+            out.write("3 1 0:22 / /proc rw - proc proc rw,hidepid=2\n")
+    result = processes.observe([root], uid, proc)
+    assert result["unknown"] and not result["permission_only"]
+
+
+@pytest.mark.parametrize("key", ["TMPDIR", "CARGO_TARGET_DIR", "KBUILD_OUTPUT"])
+def test_local_environment_symlink_alias_is_busy(proc_tree, key, monkeypatch):
+    proc, uid, root, add = proc_tree
+    worker = add()
+    link = root.parent / "alias"
+    link.symlink_to(root)
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    (worker / "environ").write_bytes(os.fsencode(f"{key}={link}") + b"\0")
+    result = processes.observe([root], uid, proc)
+    assert result["busy"] == [0] and not result["unknown"]
+    link.unlink()
+    assert processes.observe([root], uid, proc)["unknown"]
+
+
+def test_privileged_scan_never_resolves_environment_paths(proc_tree, monkeypatch):
+    proc, uid, root, add = proc_tree
+    worker = add()
+    (worker / "environ").write_bytes(b"TMPDIR=/unverified/alias\0")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(Path, "resolve", lambda *a, **kw: pytest.fail("no privileged resolution"))
+    assert processes.observe([root], uid, proc)["unknown"]
+
+
+def test_permission_denial_cannot_clear_unknown_aliases_with_v3(proc_tree, monkeypatch):
+    proc, uid, root, add = proc_tree
+    worker = add()
+    add(pid=43)
+    original = processes._read
+    def deny(path, *args):
+        if path == worker / "environ":
+            raise PermissionError
+        return original(path, *args)
+    monkeypatch.setattr(processes, "_read", deny)
+    local = processes.observe([root], uid, proc)
+    assert local["permission_denied"] and not local["permission_only"]
+    monkeypatch.setattr(processes, "observe", lambda roots, caller: local)
+    monkeypatch.setattr(processes, "_helper_snapshot", lambda roots: snapshot(uid=uid))
+    monkeypatch.setenv("CODEX_GUI_GC_PROCESS_HELPER", "1")
+    assert processes.process_usage([root]) == (set(), True)

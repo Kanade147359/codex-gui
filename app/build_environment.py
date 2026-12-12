@@ -237,21 +237,32 @@ class BuildEnvironment:
                           "An already running managed sccache daemon keeps its startup cache size until it exits."]}
 
     @staticmethod
-    def _cargo_wrapper_configured(task, env):
+    def _cargo_configured(task, env):
         cwd = Path(task_cwd(task)).absolute()
         locations = {base / ".cargo" / name for base in (cwd, *cwd.parents) for name in ("config", "config.toml")}
         cargo_home = Path(env.get("CARGO_HOME", str(Path.home() / ".cargo"))).expanduser()
         locations.update(cargo_home / name for name in ("config", "config.toml"))
+        locations.update(base / "Cargo.toml" for base in (cwd, *cwd.parents))
+
+        def incremental(table):
+            return isinstance(table, dict) and ("incremental" in table or any(incremental(v) for v in table.values()))
+
         for path in locations:
             try:
-                if not path.is_file():
+                try:
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        return True
+                    with path.open(encoding="utf-8") as config_file:
+                        raw = config_file.read(1024 * 1024 + 1)
+                    if len(raw) > 1024 * 1024:
+                        return True
+                except FileNotFoundError:
                     continue
-                raw = path.read_text()
                 if tomllib is None:
                     # Covers inline and dotted tables too. Escaped keys/includes
                     # cannot be ruled out safely without a TOML parser.
                     if (any(key in raw for key in ("rustc-wrapper", "rustc-workspace-wrapper", *RUST_WRAPPERS,
-                                                  "SCCACHE_", "CARGO_INCREMENTAL", "\\u", "\\U"))
+                                                  "SCCACHE_", "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "incremental", "\\u", "\\U"))
                             or re.search(r"(?m)^\s*[\"']?include[\"']?\s*=", raw)):
                         return True
                     continue
@@ -259,6 +270,9 @@ class BuildEnvironment:
                 build = config.get("build", {})
                 configured_env = config.get("env", {})
                 if ("include" in config or not isinstance(build, dict) or not isinstance(configured_env, dict)
+                        or "incremental" in build or incremental(config.get("profile"))
+                        or "CARGO_BUILD_INCREMENTAL" in configured_env
+                        or any(k.startswith("CARGO_PROFILE_") and k.endswith("_INCREMENTAL") for k in configured_env)
                         or any(key in build for key in ("rustc-wrapper", "rustc-workspace-wrapper"))
                         or any(key in configured_env for key in (*RUST_WRAPPERS, "CARGO_INCREMENTAL"))
                         or any(key.startswith("SCCACHE_") for key in configured_env)):
@@ -306,12 +320,13 @@ class BuildEnvironment:
             roots.append(str(temporary))
             if not self.enabled:
                 return prepared
-            if "CARGO_INCREMENTAL" not in env and "CARGO_BUILD_INCREMENTAL" not in env and not any(
+            cargo_configured = self._cargo_configured(task, env)
+            if not cargo_configured and "CARGO_INCREMENTAL" not in env and "CARGO_BUILD_INCREMENTAL" not in env and not any(
                     name.startswith("CARGO_PROFILE_") and name.endswith("_INCREMENTAL") for name in env):
                 values["CARGO_INCREMENTAL"] = "0"
 
             rust = self._sccache(env)
-            if rust["enabled"] and self._cargo_wrapper_configured(task, env):
+            if rust["enabled"] and cargo_configured:
                 rust.update(enabled=False, reason="user_cargo_wrapper")
             if rust["enabled"]:
                 self._directory(Path(rust["path"]))

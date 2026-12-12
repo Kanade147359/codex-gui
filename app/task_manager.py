@@ -831,9 +831,16 @@ class TaskManager:
             repo, wt = task["repository"], Path(task["worktree"])
             async with self._repo_locks.setdefault(repo, asyncio.Lock()):
                 try:
-                    sha = await git.resolve_commit(repo, task["base_ref"])  # the base as it is now, not as it was at creation
+                    # Only dependency waits follow the moving ref. Storage and gate
+                    # contention must not change an ordinary task's validated input.
+                    sha = (await git.resolve_commit(repo, task["base_ref"])
+                           if self.db.dependencies_of(task["id"]) else task["base_sha"])
                     if sha is None:
                         return Failure("git_invalid", recovery.NON_RETRYABLE, f"base ref not found: {task['base_ref']}")
+                    try:
+                        await check_subdir_in_ref(repo, sha, task["cwd_subdir"])
+                    except ValueError as error:
+                        return Failure("git_invalid", recovery.NON_RETRYABLE, str(error))
                     await git.create_worktree(repo, wt, task["branch"], sha)
                 except git.GitError as e:
                     return recovery.classify_git_error(str(e))

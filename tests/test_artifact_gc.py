@@ -960,3 +960,80 @@ def test_hidden_reverse_reference_from_other_target_preserves_kbuild(environment
     report = service.run(False)
     assert alias.is_file() and report["released_bytes"] == 0
     assert report["excluded_reasons"]["referenced_or_shared_directory"] >= 1
+
+
+@pytest.mark.parametrize("race", ["swap", "add"])
+def test_removal_only_unlinks_validated_entries(environment, monkeypatch, race):
+    settings, db, root, now, _ = environment
+    path = cache(root, now)
+    expected = path / "debug/deps/libdemo.rlib"
+    injected = []
+    original = os.rename
+    def intervene(src, dest, **kwargs):
+        if src == expected.name:
+            injected.append(True)
+            if race == "swap":
+                original(expected, root / "saved")
+                expected.write_bytes(b"do not collect")
+            else:
+                (expected.parent / "late.py").write_bytes(b"do not collect")
+        return original(src, dest, **kwargs)
+
+    monkeypatch.setattr(os, "rename", intervene)
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(5, True)
+    report = service.run(False)
+    assert injected and report["status"] == "partial" and report["released_bytes_incomplete"]
+    assert report["released_bytes"] == 0
+    protected = expected if race == "swap" else expected.parent / "late.py"
+    assert protected.read_bytes() == b"do not collect"
+
+
+def test_gc_final_decision_excludes_other_sqlite_writers(environment, monkeypatch):
+    import sqlite3
+    settings, db, root, now, _ = environment
+    target = cache(root, now)
+    original = gc.remove_verified
+    observed = []
+    def verify(*args, **kwargs):
+        other = sqlite3.connect(settings.db_path, timeout=0)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("BEGIN IMMEDIATE")
+            observed.append(True)
+        finally:
+            other.close()
+        original(*args, **kwargs)
+    monkeypatch.setattr(gc, "remove_verified", verify)
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(5, True)
+    assert service.run(False)["released_bytes"] > 0
+    assert observed == [True] and not target.exists()
+
+
+def test_gc_recorded_observation_is_limited_and_per_run(environment, monkeypatch):
+    from app import gc_processes
+    settings, db, root, now, _ = environment
+    cache(root, now)
+    monkeypatch.setattr(gc, "process_usage", gc_processes.process_usage)
+    monkeypatch.setattr(gc_processes, "inspect_usage", lambda roots: {
+        "source": "local", "busy": [], "unknown": True,
+        "errors": [{"pid": 123, "reason": "helper_unavailable"}]})
+    service = gc.ArtifactGC(settings.home, db)
+    report = service.run()
+    assert report["last_observation"] == {"source": "local", "unknown": True, "helper_failed": True}
+    assert json.loads(db.gc_history()[0]["report_json"])["last_observation"] == report["last_observation"]
+    monkeypatch.setattr(gc, "process_usage", lambda roots: (set(), False))
+    assert service.run()["last_observation"] is None
+
+
+def test_verified_removal_accounts_for_internal_hardlinks(environment):
+    settings, db, root, now, _ = environment
+    target = cache(root, now)
+    os.link(target / "debug/deps/libdemo.rlib", target / "debug/second.rlib")
+    service = gc.ArtifactGC(settings.home, db)
+    service.configure(5, True)
+    expected = service.run()["candidate_bytes"]
+    report = service.run(False)
+    assert report["status"] == "completed" and report["released_bytes"] == expected > 0
+    assert not target.exists()

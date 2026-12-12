@@ -3,6 +3,7 @@ import logging
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -1179,6 +1180,17 @@ class Database:
             return self._conn.execute(
                 "INSERT INTO artifact_gc_runs (started_at, dry_run, trigger) VALUES (?, ?, ?)",
                 (now_iso(), int(dry_run), trigger)).lastrowid
+
+    @contextmanager
+    def gc_delete_guard(self):
+        """Serialize the last GC decision and removal with all SQLite writers.
+
+        Acquire after the launch gate. Never run Git, helpers or inventory scans
+        in this section. A failed lock acquisition must prevent removal.
+        """
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
 
     def gc_tasks(self) -> list[dict]:
         from .artifact_gc import TASK_SNAPSHOT_SQL

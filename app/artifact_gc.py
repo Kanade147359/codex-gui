@@ -7,7 +7,7 @@ import fcntl
 import json
 import os
 import re
-import shutil
+import secrets
 import sqlite3
 import stat
 import subprocess
@@ -18,14 +18,17 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .gc_processes import _mounts, process_usage
+from .gc_processes import _mounts, last_observation, process_usage
 
 DAY = 86400
 TERMINAL = {"completed", "failed", "stopped", "blocked"}
 TASK_SNAPSHOT_SQL = """SELECT t.*, EXISTS (
     SELECT 1 FROM scheduled_instructions s WHERE s.task_id = t.id
     AND s.status IN ('waiting_dependencies', 'waiting_thread', 'ready', 'running', 'blocked')
-) AS gc_pending_work FROM tasks t"""
+) AS gc_pending_work, (
+    SELECT json_group_array(r.relative_path) FROM artifact_requests r
+    WHERE r.source_task_id = t.id AND r.attachment_id IS NULL
+) AS gc_pending_inputs FROM tasks t"""
 
 
 SOURCE_SUFFIXES = {
@@ -49,6 +52,19 @@ def stamp(value):
         return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp()
     except (ValueError, TypeError):
         return None
+
+
+def task_times(task):
+    times = []
+    for key in ("finished_at", "started_at", "last_turn_at"):
+        value = task.get(key)
+        if value is None and key != "finished_at":
+            continue
+        parsed = stamp(value) if isinstance(value, str) else None
+        if parsed is None:
+            raise ValueError("unknown_task_last_use" if key != "finished_at" else "unknown_finish_time")
+        times.append(parsed)
+    return times
 
 
 def overlaps(a, b):
@@ -219,19 +235,34 @@ class Scanner:
         self.progress = progress or (lambda event: None)
 
     def discover(self):
-        """Walk managed roots recursively without following links or entering Git metadata/cache contents."""
+        """Prune cache candidates independently of the reverse-reference inventory."""
         found = {}
         errors = []
+        self._references.clear()
         self._kbuild_sources.clear()
         self._kbuild_artifacts.clear()
-        roots = sorted({Path(t["worktree"]) for t in self.tasks if not t.get("worktree_removed")}, key=str)
+        roots = sorted({Path(t["worktree"]) for t in self.tasks}, key=str)
         visited = set()
         for root in roots:
             if not root.is_relative_to(self.root) or not plain_path(root) or root == self.root:
                 errors.append({"path": str(root), "reason": "unmanaged_or_symlink_worktree"})
                 continue
-            if not root.is_dir():
+            try:
+                if not stat.S_ISDIR(root.lstat().st_mode):
+                    raise ValueError("invalid_worktree")
+            except FileNotFoundError:
+                if any(not (t.get("worktree_removed") or t.get("worktree_pending"))
+                       for t in self.tasks if Path(t["worktree"]) == root):
+                    errors.append({"path": str(root), "reason": "missing_worktree"})
                 continue
+            except (OSError, ValueError):
+                errors.append({"path": str(root), "reason": "worktree_unavailable"})
+                continue
+            try:
+                check_mounts(root, self.root)
+            except (OSError, ValueError):
+                errors.append({"path": str(root), "reason": "worktree_mount_unknown"})
+            reference_only = set()
             def onerror(error):
                 errors.append({"path": error.filename, "reason": "discovery_unreadable"})
             for current, dirs, files in os.walk(root, followlinks=False, onerror=onerror):
@@ -240,7 +271,8 @@ class Scanner:
                     dirs[:] = []
                     continue
                 visited.add(current)
-                if "Makefile" in files and ".config" in files:
+                references_only = current in reference_only
+                if not references_only and "Makefile" in files and ".config" in files:
                     source = kbuild_source(current, root)
                     if source is not None:
                         self._kbuild_sources[current] = source
@@ -252,12 +284,17 @@ class Scanner:
                             onerror(error)
                 for name in dirs + files:
                     link = current / name
-                    if link.is_symlink():
+                    try:
+                        is_link = stat.S_ISLNK(link.lstat().st_mode)
+                    except OSError as error:
+                        onerror(error)
+                        continue
+                    if is_link:
                         try:
                             # Kbuild's proven local source link does not share the output cache.
                             if name == "source" and link.resolve() == self._kbuild_sources.get(current):
                                 continue
-                            self._references.add(link.resolve())
+                            self._references.add(link.resolve(strict=True))
                         except (OSError, RuntimeError):
                             errors.append({"path": str(link), "reason": "unresolved_link"})
                 if current.name == ".cargo":
@@ -271,14 +308,15 @@ class Scanner:
                                 errors.append({"path": str(cfg), "reason": "shared_configuration_unreadable"})
                 for name in list(dirs):
                     path = current / name
-                    if path in self._kbuild_artifacts:
-                        dirs.remove(name)
-                    elif name in {"target", "build"}:
+                    if not references_only and name in {"target", "build"}:
                         found[str(path)] = path
-                        if name == "target" or path.is_symlink() or path.is_mount():
-                            dirs.remove(name)
-                    elif name == ".git" or path.is_symlink() or path.is_mount():
+                    if name == ".git" or path.is_symlink():
                         dirs.remove(name)
+                    elif path.is_mount():
+                        errors.append({"path": str(path), "reason": "uninspected_mount"})
+                        dirs.remove(name)
+                    elif references_only or name == "target" or path in self._kbuild_artifacts:
+                        reference_only.add(path)
         return list(found.values()), errors
 
     def _worktrees(self, artifact, owner):
@@ -303,7 +341,7 @@ class Scanner:
             states.append({"path": str(root), "dirty": bool(git(root, "status", "--porcelain", "-uno"))})
         return states
 
-    def inspect(self, path, busy=(), process_unknown=False):
+    def inspect(self, path, busy=(), process_unknown=False, *, plan=None):
         row = {"path": str(path), "bytes": 0, "size_complete": False, "last_used_at": None, "reasons": [],
                "candidate": False, "worktrees": [], "task_ids": []}
         reasons = row["reasons"]
@@ -317,7 +355,7 @@ class Scanner:
                 raise ValueError("no_managed_owner")
             owner = max((Path(t["worktree"]) for t in ancestors), key=lambda p: len(p.parts))
             row["task_ids"] = [t["id"] for t in owners]
-            if len({t["worktree"] for t in owners}) != 1:
+            if len(owners) != 1:
                 reasons.append("shared_between_tasks")
             if any(overlaps(path, reference) for reference in self._references):
                 reasons.append("referenced_or_shared_directory")
@@ -330,11 +368,13 @@ class Scanner:
                     reasons.append("needs_review")
                 if task.get("worktree_removed"):
                     reasons.append("removed_worktree")
-                finished = stamp(task.get("finished_at"))
-                if finished is None or any(task.get(key) and stamp(task[key]) is None
-                                           for key in ("started_at", "last_turn_at")):
+                try:
+                    last.extend(task_times(task))
+                except ValueError:
                     reasons.append("unknown_task_last_use")
-                last.extend(v for v in (finished, stamp(task.get("started_at")), stamp(task.get("last_turn_at"))) if v is not None)
+                for rel in json.loads(task.get("gc_pending_inputs", "[]")):
+                    if overlaps(path, (Path(task["worktree"]) / rel).resolve()):
+                        reasons.append("pending_artifact_input")
                 contract = json.loads(task.get("completion_contract") or "{}")
                 for rel in contract.get("required_paths", []) + contract.get("required_changed_paths", []):
                     if overlaps(path, (Path(task["worktree"]) / rel).resolve()):
@@ -389,6 +429,10 @@ class Scanner:
             device = path.stat().st_dev
             identity = path.stat()
             row["identity"] = [identity.st_dev, identity.st_ino]
+            if identity.st_uid != os.getuid():
+                reasons.append("unknown_file_owner")
+            if plan is not None:
+                plan.record(path, identity)
             files = 0
             seen = set()
             links = {}
@@ -398,6 +442,10 @@ class Scanner:
                 for name in dirs + names:
                     child = Path(current) / name
                     info = child.lstat()
+                    if info.st_uid != os.getuid():
+                        reasons.append("unknown_file_owner")
+                    if plan is not None:
+                        plan.record(child, info)
                     if info.st_dev != device or (stat.S_ISDIR(info.st_mode) and child.is_mount()):
                         reasons.append("mount_or_shared_directory")
                         if name in dirs:
@@ -479,27 +527,141 @@ class Scanner:
                 "discovery_errors": errors, "released_bytes": 0, "dry_run": True}
 
 
-def remove_verified(path, root, identity):
-    """Anchor removal to directory FDs; neither ancestor nor target symlink substitution is followed."""
-    if not shutil.rmtree.avoids_symlink_attacks:
-        raise ValueError("safe_removal_unavailable")
+class RemovalPlan:
+    """In-memory allowlist. Never reconstruct it from a saved report or during removal."""
+    def __init__(self, path):
+        self.path = path
+        self.entries = {}
+        self.children = {}
+        self.owner = None
+        self.remaining_links = {}
+
+    @staticmethod
+    def owner_signature(info):
+        # Reading the marker can itself update its access time.
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_size, info.st_ctime_ns)
+
+    @staticmethod
+    def signature(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_nlink, info.st_size, info.st_mtime_ns,
+                info.st_atime_ns if stat.S_ISREG(info.st_mode) else None, info.st_ctime_ns)
+
+    def record(self, path, info):
+        self.entries[path] = self.signature(info)
+        if path != self.path:
+            self.children.setdefault(path.parent, set()).add(path.name)
+
+    def verify(self, path, info):
+        expected = self.entries.get(path)
+        if expected and stat.S_ISREG(info.st_mode):
+            expected = self.remaining_links.get(expected[:2], expected)
+        if info.st_uid != os.getuid() or expected != self.signature(info):
+            raise ValueError("artifact_changed")
+
+
+_DIR_FLAGS = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+
+
+def _remove_file(parent, path, plan, staging, recovery):
+    # A name can change even between fstatat and unlinkat. Claim it first in
+    # an empty, private directory outside the task, then verify what moved.
+    expected = plan.entries[path]
+    expected = plan.remaining_links.get(expected[:2], expected)
+    os.rename(path.name, "entry", src_dir_fd=parent, dst_dir_fd=staging)
+    moved = os.stat("entry", dir_fd=staging, follow_symlinks=False)
+    # rename changes ctime. All other fields, including identity, must match.
+    if plan.signature(moved)[:-1] != expected[:-1]:
+        try:
+            # Restore without overwriting a concurrent replacement.
+            os.link("entry", path.name, src_dir_fd=staging, dst_dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            raise ValueError(f"artifact_changed; preserved at {recovery}") from error
+        os.unlink("entry", dir_fd=staging)
+        raise ValueError("artifact_changed")
+    if moved.st_nlink == 1:
+        os.unlink("entry", dir_fd=staging)
+        return
+    # All links were counted inside this plan. Pin the inode to account for
+    # the exact link-count and ctime change caused by our own unlink.
+    fd = os.open("entry", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=staging)
+    try:
+        if not os.path.samestat(moved, os.fstat(fd)):
+            raise ValueError("artifact_changed")
+        os.unlink("entry", dir_fd=staging)
+        current = plan.signature(os.fstat(fd))
+        if current[:-1] != (*expected[:5], moved.st_nlink - 1, *expected[6:-1]):
+            raise ValueError("artifact_changed")
+        plan.remaining_links[expected[:2]] = current
+    finally:
+        os.close(fd)
+
+
+def _walk_plan(parent, path, plan, staging=None, recovery=None):
+    fd = os.open(path.name, _DIR_FLAGS, dir_fd=parent)
+    try:
+        directory = os.fstat(fd)
+        plan.verify(path, directory)
+        names = plan.children.get(path, set())
+        if set(os.listdir(fd)) != names:
+            raise ValueError("artifact_changed")
+        for name in sorted(names):
+            child = path / name
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            plan.verify(child, info)
+            if stat.S_ISDIR(info.st_mode):
+                _walk_plan(fd, child, plan, staging, recovery)
+            elif not stat.S_ISREG(info.st_mode):
+                raise ValueError("unexpected_file_type")
+            elif staging is not None:
+                _remove_file(fd, child, plan, staging, recovery)
+        if staging is not None:
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(directory, current):
+                raise ValueError("artifact_changed")
+            # No recursive fallback. A new entry makes rmdir fail.
+            os.rmdir(path.name, dir_fd=parent)
+    finally:
+        os.close(fd)
+
+
+def remove_verified(path, root, identity, *, plan=None):
     check_mounts(path, root)
     relative = path.relative_to(root)
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    if not relative.parts or ".." in relative.parts or not root.is_absolute():
+        raise ValueError("invalid_removal_path")
+    fd = os.open("/", _DIR_FLAGS)
+    managed = None
     try:
-        for part in (*root.parts[1:], *relative.parts[:-1]):
-            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        for index, part in enumerate((*root.parts[1:], *relative.parts[:-1]), 1):
+            next_fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = next_fd
+            if index == len(root.parts) - 1:
+                managed = os.dup(fd)
         info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
-        if [info.st_dev, info.st_ino] != identity or not stat.S_ISDIR(info.st_mode):
+        if ([info.st_dev, info.st_ino] != identity or not stat.S_ISDIR(info.st_mode)
+                or managed is None or plan is None or plan.path != path):
             raise ValueError("artifact_changed")
-        if sys.version_info >= (3, 11):
-            shutil.rmtree(path.name, dir_fd=fd)
-        else:
-            # Python 3.10 has FD-safe rmtree but no public dir_fd argument; Linux /proc anchors its parent.
-            shutil.rmtree(f"/proc/self/fd/{fd}/{path.name}")
+        _walk_plan(fd, path, plan)
+        if plan.owner is not None:
+            marker, signature = plan.owner
+            if not plain_path(marker) or plan.owner_signature(marker.lstat()) != signature:
+                raise ValueError("invalid_temp_owner")
+        name = ".gc-" + secrets.token_hex(16)
+        os.mkdir(name, 0o700, dir_fd=managed)
+        staging = os.open(name, _DIR_FLAGS, dir_fd=managed)
+        try:
+            _walk_plan(fd, path, plan, staging, root / name / "entry")
+        finally:
+            os.close(staging)
+            try:
+                os.rmdir(name, dir_fd=managed)
+            except OSError as error:
+                raise ValueError(f"GC stopped; inspect {root / name}") from error
     finally:
+        if managed is not None:
+            os.close(managed)
         os.close(fd)
 
 
@@ -541,6 +703,7 @@ class ArtifactGC:
             if trigger == "daily" and not self.due():
                 return {"status": "not_due"}
             run_id = self.db.gc_start(dry_run, trigger)
+            token = last_observation.set(None)
             report = {"dry_run": dry_run, "released_bytes": 0, "items": []}
             try:
                 report = Scanner(self.home, self.db.gc_tasks(), config["retention_days"]).scan()
@@ -555,7 +718,9 @@ class ArtifactGC:
                         roots = {Path(t["worktree"]) for t in scanner.tasks}
                         roots.add(Path(row["path"]).parent)
                         busy, unknown = scanner.probe(roots)
-                        check = scanner.inspect(Path(row["path"]), busy, unknown) if Path(row["path"]) in paths and not errors else None
+                        path = Path(row["path"])
+                        plan = RemovalPlan(path)
+                        check = scanner.inspect(path, busy, unknown, plan=plan) if path in paths and not errors else None
                         if not self.settings()["auto_delete"] or not check or not check["candidate"] or check.get("identity") != row.get("identity"):
                             if check:
                                 row.update(check)
@@ -572,22 +737,25 @@ class ArtifactGC:
                                 reasons.append("worktree_process_active")
                             row.update(candidate=False, reasons=reasons)
                             continue
-                        # Sending a continuation can queue an owner while the
-                        # helper is running, even though dispatch is gated.
-                        previous_owners = {task["id"]: task for task in scanner.tasks
-                                           if task["id"] in check["task_ids"]}
-                        current_owners = {task["id"]: task for task in self.db.gc_tasks()
-                                          if overlaps(row["path"], task["worktree"])}
-                        latest_config = self.settings()
-                        if (current_owners != previous_owners or not latest_config["auto_delete"]
-                                or latest_config["retention_days"] != scanner.retention_days):
+                        # A probe can take seconds. Rebuild the reverse index and all
+                        # eligibility evidence. Never extend the original allowlist.
+                        paths, errors = scanner.discover()
+                        final_plan = RemovalPlan(path)
+                        final = scanner.inspect(path, busy, unknown, plan=final_plan) if path in paths and not errors else None
+                        if final != check or plan.entries != final_plan.entries:
                             row.update(candidate=False, reasons=["changed_before_delete"])
                             continue
                         try:
-                            remove_verified(Path(row["path"]), scanner.root, row["identity"])
+                            with self.db.gc_delete_guard():
+                                latest_config = self.settings()
+                                if (self.db.gc_tasks() != scanner.tasks or not latest_config["auto_delete"]
+                                        or latest_config["retention_days"] != scanner.retention_days):
+                                    row.update(candidate=False, reasons=["changed_before_delete"])
+                                    continue
+                                remove_verified(path, scanner.root, row["identity"], plan=plan)
                             row["deleted"] = True
                             report["released_bytes"] += check["bytes"]
-                        except (OSError, ValueError) as error:
+                        except (OSError, ValueError, sqlite3.Error) as error:
                             row.update(deleted=False, candidate=False, reasons=[f"delete_failed: {error}"])
                             report["status"] = "partial"
                             report["released_bytes_incomplete"] = True
@@ -614,6 +782,8 @@ class ArtifactGC:
                 report.update(status="failed", error=str(error))
                 raise
             finally:
+                report["last_observation"] = last_observation.get()
+                last_observation.reset(token)
                 self.db.gc_finish(run_id, report)
 
 

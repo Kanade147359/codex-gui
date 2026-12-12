@@ -1,5 +1,6 @@
 """Capacity admission, recovery, and bounded ownership of disposable task scratch."""
 import asyncio
+from contextlib import nullcontext
 import json
 import os
 import time
@@ -193,6 +194,8 @@ def test_dispatch_capacity_claim_requires_exclusive_gate(git_repo, make_manager,
 
 
 class TemporaryDB:
+    gc_delete_guard = nullcontext
+
     def __init__(self, task):
         self.task = task
         self.settings = {"artifact_gc.auto_delete": "true", "artifact_gc.retention_days": "5"}
@@ -295,10 +298,10 @@ def test_temp_symlink_swap_immediately_before_delete_is_rejected(scratch, tmp_pa
     (outside / "valuable").write_text("keep")
     original = storage.remove_verified
 
-    def swap(path, root, identity):
+    def swap(path, root, identity, *, plan):
         path.rename(path.with_name("saved"))
         path.symlink_to(outside, target_is_directory=True)
-        original(path, root, identity)
+        original(path, root, identity, plan=plan)
 
     monkeypatch.setattr(storage, "remove_verified", swap)
     result = collector.collect(False, 5)
@@ -477,3 +480,89 @@ def test_late_protected_marker_survives_final_probe(scratch):
     report = collector.collect(False, 5)
     assert len(calls) >= 2 and marker.is_file() and (payload / "temporary.bin").is_file()
     assert report["released_bytes"] == 0
+
+
+@pytest.mark.parametrize("field", ["last_turn_at", "started_at"])
+def test_invalid_scratch_time_blocks_collection(scratch, field):
+    collector, db, payload, _ = scratch
+    db.task[field] = "invalid"
+    report = collector.collect(False, 5)
+    assert report["released_bytes"] == 0 and payload.is_dir()
+    assert report["excluded_reasons"]["unknown_task_last_use"] == 1
+
+
+def test_removed_owner_keeps_scratch_for_manual_review(scratch):
+    collector, db, payload, _ = scratch
+    Path(db.task["worktree"]).rmdir()
+    db.task["worktree_removed"] = 1
+    report = collector.collect(False, 5)
+    assert report["released_bytes"] == 0 and payload.is_dir()
+    assert report["excluded_reasons"]["removed_owner_manual_review"] == 1
+
+
+@pytest.mark.parametrize("tool", ["sccache", "ccache"])
+@pytest.mark.parametrize("failure", [{"free": 0}, {"inodes": 0}])
+def test_nested_cache_filesystem_has_its_own_admission_check(tmp_path, monkeypatch, tool, failure):
+    child = tmp_path / "build-cache" / tool
+    def disk(path):
+        if path == child:
+            return {**measured(path, **failure), "device": 2}
+        return measured(path)
+    monkeypatch.setattr(storage, "disk_state", disk)
+    result = StorageGuard(Settings(home=tmp_path)).check()
+    assert not result["can_start"] and str(child) in result["reason"]
+
+
+@pytest.mark.parametrize("dependent", [False, True])
+def test_deferred_checkout_uses_validated_base_and_cwd(git_repo, make_manager, settings, dependent):
+    import subprocess
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(git_repo), *args], text=True).strip()
+
+    (git_repo / "nested").mkdir()
+    (git_repo / "nested/file").touch()
+    git("add", "nested/file")
+    git("commit", "-qm", "include cwd")
+    validated = git("rev-parse", "HEAD")
+    m = make_manager()
+
+    async def scenario():
+        try:
+            with launch_guard(settings.home, exclusive=True) as acquired:
+                assert acquired
+                deps = []
+                if dependent:
+                    parent = await m.create_task(repository=str(git_repo), prompt="ok")
+                    deps.append(parent["id"])
+                task = await m.create_task(repository=str(git_repo), prompt="ok", cwd_subdir="nested", depends_on=deps)
+                assert task["worktree_pending"] and task["base_sha"] == validated
+                git("rm", "-q", "nested/file")
+                git("commit", "-qm", "remove cwd")
+            m._tick_queue()
+            await wait_for(lambda: m.get(task["id"])["status"] in ("completed", "failed"))
+            done = m.get(task["id"])
+            if dependent:
+                assert done["status"] == "failed" and not Path(done["worktree"]).exists()
+                assert "working directory" in done["last_failure_message"]
+            else:
+                assert done["status"] == "completed" and done["base_sha"] == validated
+                assert (Path(done["worktree"]) / "nested/file").is_file()
+        finally:
+            await m.shutdown()
+    asyncio.run(scenario())
+
+
+def test_scratch_owner_replaced_during_probe_is_not_authority(scratch):
+    collector, _, payload, owner = scratch
+    calls = []
+    def probe(roots):
+        calls.append(1)
+        if len(calls) == 2:
+            new = owner.with_suffix(".new")
+            new.write_bytes(owner.read_bytes())
+            new.replace(owner)
+        return set(), False
+    collector.probe = probe
+    assert collector.collect(False, 5)["released_bytes"] == 0
+    assert payload.is_dir()

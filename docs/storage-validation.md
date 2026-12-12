@@ -1,5 +1,12 @@
 # Storage acceptance for PR #27
 
+## Review follow-up
+
+See [the eleven review findings and regression checks](storage-review.md).
+The observations below describe the earlier revision. Private PID namespaces
+now require a **negative** control even with tini as PID 1. A helper reply alone
+cannot clear denied environment visibility.
+
 ## Integration on 2026-12-12
 
 The starting PR head was `ae722d1`. Integration with main `8807c0f` required
@@ -76,35 +83,17 @@ zero released bytes, unchanged files and tasks, and SQLite integrity `ok`.
 An inconclusive result exits nonzero. A busy index means an observed
 reference. Unknown means the observer could not clear the remaining roots.
 
-For a reproducible positive control on WSL or Linux with unprivileged user
+For a reproducible negative control on WSL or Linux with unprivileged user
 namespaces and an available tini binary, use the following isolated command.
 No sudo is required. A successful isolated run cannot clear host uncertainty.
 
 ```bash
 CODEX_GUI_GC_PROCESS_HELPER=0 unshare --map-current-user --mount \
   --propagation private --pid --fork --mount-proc -- tini -- \
-  python -m tools.check_storage_gc
+  python -m tools.check_storage_gc --expect-incomplete
 ```
 
-The WSL host had a protocol 2 observer installed. This PR requires protocol 3.
-The old helper was neither invoked nor modified. If the ordinary host check
-reports permission denials, only the owner may authorize a replacement after
-reviewing the [helper and installer](gc-process-helper.md#install-from-a-reviewed-checkout).
-Run the preflight first. Stop on errors. The second command installs privileged
-files and must wait for explicit approval. The final commands verify the
-observer and repeat the disposable test on the host.
-
-```bash
-bash tools/install-gc-process-helper.sh --check
-# Owner approval required before installation
-bash tools/install-gc-process-helper.sh
-CODEX_GUI_GC_PROCESS_HELPER=1 /usr/bin/python3 -I -S app/gc_processes.py --check
-CODEX_GUI_GC_PROCESS_HELPER=1 python -m tools.check_storage_gc
-```
-
-Require complete observations and the same candidate set on the host.
-Permission fallback cannot clear other errors. Preserve exclusions and inspect
-the reported stages if visibility remains unknown. Do not enable automatic GC,
-restart the service or point another GUI at production for these checks.
-Before merge, obtain independent review of the final diff and resolve any
-P0/P1/P2 findings, then confirm final-head CI and the remaining acceptance gates.
+The negative control requires the open FD, incomplete visibility and zero
+candidates. A pass does not certify host visibility. Leave automatic deletion
+off if the ordinary host check is inconclusive. Helper installation and
+production changes are outside this validation.

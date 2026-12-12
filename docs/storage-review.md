@@ -1,0 +1,43 @@
+# Storage review follow-up for PR #27
+
+[Independent review of a0164d0](https://github.com/Kanade147359/codex-gui/pull/27#issuecomment-7645048091)
+against main `8807c0f`. The table records implementation and regression evidence.
+Independent approval of the revised head is a separate decision.
+
+| Finding | Change | Focused regression |
+| --- | --- | --- |
+| P1.1 Pending inputs | Include unbound Artifact requests in the source snapshot. Compare again under a SQLite write reservation held through removal. A committed attachment releases the hold. | `test_pending_input_survives_gc` covers storage, dependency and final-probe registration. `test_gc_final_decision_excludes_other_sqlite_writers` uses a second connection. |
+| P1.2 Late content | Freeze an in-memory list of names and identities before the last probe. Recheck contents, references and ownership, claim only listed files in private staging and remove only empty directories. | Both `test_late_protected_*` cases, `test_removal_only_unlinks_validated_entries` and `test_scratch_owner_replaced_during_probe_is_not_authority`. |
+| P1.3 Hidden reverse links | Continue reference discovery in pruned output subtrees. Missing, unreadable, mounted or unresolved sources prevent deletion. | `test_hidden_reverse_reference_from_other_target_preserves_kbuild` |
+| P2.1 PID scope | Require initial Linux PID and user namespaces, visible procfs and a successfully observed caller process. A saved delete preference cannot bypass this. | `test_init_name_never_suffices_for_process_visibility` |
+| P2.2 Environment aliases | Match resolved aliases under ordinary permissions in a shared filesystem view. Unresolved aliases and denied local visibility protect remaining roots, including with v3. | `test_local_environment_symlink_alias_is_busy`, `test_privileged_scan_never_resolves_environment_paths`, `test_permission_denial_cannot_clear_unknown_aliases_with_v3` |
+| P2.3 Checkout | Preserve the validated commit for ordinary delayed tasks. Revalidate cwd on the actual commit before creating a dependent worktree. | `test_deferred_checkout_uses_validated_base_and_cwd` |
+| P2.4 Cache volumes | Check both compiler-cache children for space and free inodes even when the parent has room. | `test_nested_cache_filesystem_has_its_own_admission_check` |
+| P2.5 Cargo settings | Read Cargo configuration and profile policy before setting incremental mode, including when sccache is absent. | `test_cargo_incremental_config_preserved` |
+| P2.6 Times | Use the same timestamp validity checks for managed scratch and compiler outputs. | `test_invalid_scratch_time_blocks_collection` |
+| P3.1 Removed worktree | Keep scratch for manual review and explain that decision in Storage and the [operator guide](build-storage.md). | `test_removed_owner_keeps_scratch_for_manual_review` |
+| P3.2 Observer display | Separate configured preference, installation checks and the last recorded observation. Store only source and status flags. | `test_gc_recorded_observation_is_limited_and_per_run`, `test_storage_distinguishes_opt_in_from_audited_result` |
+
+## Verification
+
+The six P1 reproductions were committed first in `faccb27`. All six failed
+on the original implementation because protected files disappeared. The
+same selection passed after the change.
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py tests/test_storage.py \
+  -k 'pending_input or late_protected or hidden_reverse_reference'
+```
+
+The [disposable WSL check](storage-validation.md#owner-runbook) on Linux
+6.18.58.1 under WSL2 detected only the open FD, reported unknown visibility,
+zero candidates and zero released bytes. All 50 files and seven task rows
+were unchanged and SQLite integrity passed. The negative control passed.
+Full WSL host visibility remains unverified. The normal Linux job exercises
+the regression and browser suites. The macOS job covers capacity, scratch,
+cache configuration and retention without procfs. See the PR for final job
+results, outstanding review and limitations.
+
+Only disposable test data is used for deletion. The installed privileged
+observer and production settings are outside this change. Keep automatic
+deletion off pending independent review and host acceptance.

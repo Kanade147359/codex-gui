@@ -4,6 +4,7 @@ This file is also installed, unchanged, as an optional root-owned helper. Keep i
 standalone and standard-library-only: privileged execution must never import the
 user-writable checkout, inspect Git/DB data, or open paths supplied in a request.
 """
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -14,6 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Thread-local status for the current audit report. Never cache a deletion decision.
+last_observation = ContextVar("gc_last_observation", default=None)
 VERSION = 3
 HELPER_PATH = Path("/usr/local/libexec/codex-gui/proc_observer.py")
 MAX_REQUEST = 1024 * 1024
@@ -136,7 +139,7 @@ def _host_mount_roots(roots, mounts):
 
 
 
-def _process_paths(proc):
+def _process_paths(proc, environment):
     """Snapshot only path references for one thread; no content is returned.
 
     Mirrors same-namespace checks: cwd, executable, file descriptors, memory
@@ -158,11 +161,13 @@ def _process_paths(proc):
         if value.startswith(ENV_PATHS):
             ref = os.fsdecode(value.split(b"=", 1)[1])
             if ref:
-                refs.add(os.path.normpath(os.path.join(cwd, ref)))
+                absolute = os.path.join(cwd, ref)
+                environment.add(absolute)
+                refs.add(os.path.normpath(absolute))
     return {path for path in refs if path.startswith("/")}
 
 
-def _observe_threads(proc, identity, mapped, busy):
+def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
     """Observe actual references across mount namespaces, not mount access.
 
     A process can mount the same filesystem and still be completely idle with
@@ -191,7 +196,23 @@ def _observe_threads(proc, identity, mapped, busy):
             mounts_by_namespace[namespace] = _mounts(thread)
             mount_readers[namespace] = thread
         mounts = mounts_by_namespace[namespace]
-        for ref in _process_paths(thread):
+        environment = set()
+        references = _process_paths(thread, environment)
+        unresolved = False
+        for raw in environment:
+            # Only the unprivileged local observer may resolve environment
+            # aliases. Never open caller paths as root or guess a foreign root.
+            if os.geteuid() == 0 or namespace != local_namespace:
+                unresolved = True
+                continue
+            try:
+                if not os.path.samefile(thread / "root", "/"):
+                    unresolved = True
+                    continue
+                references.add(str(Path(raw).resolve(strict=True)))
+            except (OSError, RuntimeError):
+                unresolved = True
+        for ref in references:
             device, source, mountpoint = _covering_mount(ref, mounts, "unmapped_process_reference")
             if device not in mapped:
                 continue
@@ -205,6 +226,8 @@ def _observe_threads(proc, identity, mapped, busy):
                 if fs_path == "/":
                     break
                 fs_path = os.path.dirname(fs_path)
+        if unresolved and len(busy) != root_count:
+            raise ValueError("unresolved_build_reference")
 
     if identity[3] > 1:
         current = {thread.name: os.readlink(thread / "ns" / "mnt")
@@ -226,7 +249,7 @@ SAFE_FAILURE_CODES = {
     "unmapped_gc_root", "incomplete_process_threads",
     "process_threads_changed", "process_mounts_changed",
     "unmapped_process_reference", "ambiguous_process_mount",
-    "opaque_process_reference",
+    "opaque_process_reference", "unresolved_build_reference",
 }
 
 
@@ -257,7 +280,14 @@ def observe(roots, uid, proc_root=Path("/proc")):
     try:
         if _read(proc_root / "1" / "comm", 4096).strip() not in {b"systemd", b"init", b"tini", b"dumb-init"}:
             error(1, "visibility_unknown")
-        mount_namespace = os.readlink(proc_root / "self" / "ns" / "mnt")
+        # Linux reserves these inodes for the initial PID and user
+        # namespaces. An init name alone also matches isolated containers.
+        ns = proc_root / "self" / "ns"
+        if (os.readlink(ns / "pid") != "pid:[4026531836]"
+                or os.readlink(ns / "user") != "user:[4026531837]"
+                or b"hidepid=" in _read(proc_root / "self" / "mountinfo")):
+            error(0, "visibility_unknown")
+        mount_namespace = os.readlink(ns / "mnt")
         processes = list(proc_root.iterdir())
         host_mounts = None
         host_roots = None
@@ -265,6 +295,7 @@ def observe(roots, uid, proc_root=Path("/proc")):
         return {"uid": uid, "busy": [], "unknown": True, "permission_only": False,
                 "permission_denied": False,
                 "errors": [{"pid": 0, "reason": "visibility_unknown"}]}
+    observed_caller = False
     for proc in processes:
         if not proc.name.isdigit():
             continue
@@ -287,7 +318,7 @@ def observe(roots, uid, proc_root=Path("/proc")):
                 host_mounts = _mounts(proc_root / "self")
                 host_roots = _host_mount_roots(roots, host_mounts)
             stage = "foreign_mountinfo" if process_namespace != mount_namespace else "local_mountinfo"
-            _observe_threads(proc, before, host_roots, busy)
+            _observe_threads(proc, before, host_roots, busy, mount_namespace, len(roots))
             stage = "identity_recheck"
             after = _identity(proc)
             if (before[:2] != after[:2] or before[3] != after[3]
@@ -295,6 +326,8 @@ def observe(roots, uid, proc_root=Path("/proc")):
                 error(proc.name, "process_changed")
             elif after[2] in {b"Z", b"X"} and not _dead(after):
                 error(proc.name, "leader_exited_with_live_threads")
+            elif not _dead(after):
+                observed_caller = True
         except (FileNotFoundError, ProcessLookupError):
             # Missing cwd/exe/maps on a *live* process is not proof of exit.
             try:
@@ -317,6 +350,13 @@ def observe(roots, uid, proc_root=Path("/proc")):
             error(0, "host_mounts_changed")
     except (OSError, ValueError) as exception:
         error(0, _observation_failure("host_mountinfo", exception))
+    if not observed_caller and not unknown:
+        error(0, "caller_visibility_unknown")
+    if permission_denied:
+        # An installed v3 helper cannot certify environment symlink targets
+        # for a process which was inaccessible locally. Use it for busy hints
+        # only; its successful response cannot remove that uncertainty.
+        error(0, "environment_visibility_unknown")
     return {"uid": uid, "busy": sorted(busy), "unknown": unknown,
             "permission_only": permission_only, "permission_denied": permission_denied,
             "errors": errors}
@@ -417,8 +457,11 @@ def process_usage(roots):
     try:
         roots = _roots(sorted({str(root) for root in roots}))
         result = inspect_usage(roots)
+        last_observation.set({"source": result["source"], "unknown": result["unknown"],
+                              "helper_failed": any(e["reason"] == "helper_unavailable" for e in result["errors"])})
         return {roots[index] for index in result["busy"]}, result["unknown"]
     except (OSError, ValueError, KeyError, TypeError):
+        last_observation.set({"source": "local", "unknown": True, "helper_failed": False})
         return set(), True
 
 

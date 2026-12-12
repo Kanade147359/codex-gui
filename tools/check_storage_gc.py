@@ -2,6 +2,7 @@
 
 Run from the checkout with python -m tools.check_storage_gc. Never enable deletion.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -27,7 +28,7 @@ def snapshot(settings):
             for path in root.rglob("*") if path.is_file()}
 
 
-def check(settings, db):
+def check(settings, db, *, expect_incomplete=False):
     repo = settings.home / "repo"
 
     def git(*args):
@@ -100,6 +101,12 @@ def check(settings, db):
             or len(report["items"]) != len(expected)
             or actual - wanted or any(row["candidate"] and row["reasons"] for row in rows.values())):
         raise RuntimeError("Unexpected GC inventory or unsafe candidate")
+    if expect_incomplete:
+        if (not observation["unknown"] or observation["busy"] != [1] or actual
+                or not report["excluded_reasons"].get("process_inspection_unavailable")):
+            raise RuntimeError("Expected an incomplete observation, a detected FD and no candidates")
+        print("Incomplete visibility prevented collection. Host acceptance remains unverified.")
+        return
     if observation["unknown"] or report["excluded_reasons"].get("process_inspection_unavailable"):
         raise SystemExit("INCONCLUSIVE: process visibility incomplete. Keep deletion disabled.")
     if (observation["busy"] != [1] or actual != wanted or report["candidate_count"] != len(wanted)
@@ -109,6 +116,10 @@ def check(settings, db):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-incomplete", action="store_true",
+                        help="Negative control for isolated PID namespaces only")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="storage-check-") as directory:
         settings = Settings(home=Path(directory).resolve(), build_cache_enabled=False)
         settings.ensure_dirs()
@@ -120,4 +131,4 @@ if __name__ == "__main__":
                           GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
                           GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
         with closing(Database(settings.db_path)) as database:
-            check(settings, database)
+            check(settings, database, expect_incomplete=args.expect_incomplete)

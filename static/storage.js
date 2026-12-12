@@ -59,7 +59,10 @@
       : `#${runId} / ${info.dry_run ? 'Dry Run' : 'GC'}: 候補 ${info.candidate_count ?? 0} 件 / ${size(info.candidate_bytes)}、検出 ${info.item_count ?? 0} 件 / ${size(info.total_bytes)}、解放 ${size(info.released_bytes)}（${date(info.scanned_at)}）`;
     if (info.size_complete === false) $('gc-summary').textContent += ' ※ 容量は一部未集計です。';
     if (info.released_bytes_incomplete) $('gc-summary').textContent += ' ※ 解放量は未確定です。';
-    $('gc-reasons').textContent = Object.entries(info.excluded_reasons || {}).map(([reason, count]) => `${reason}: ${count}`).join(' / ');
+    $('gc-reasons').textContent = Object.entries(info.excluded_reasons || {}).map(([reason, count]) =>
+      reason === 'removed_owner_manual_review'
+        ? `所有元の作業ツリーは削除済みです。明細で一時ファイルを確認してください（${count}件、自動削除なし）`
+        : `${reason}: ${count}`).join(' / ');
     if (info.discovery_error_count) $('gc-reasons').textContent += ` / 調査できなかったパス: ${info.discovery_error_count} 件`;
     $('gc-item-details').open = false;
     $('gc-items').replaceChildren();
@@ -118,11 +121,15 @@
     const serial = ++reportSerial;
     const [state, capacity] = await Promise.all([request('/api/artifact-gc/summary'), request('/api/storage')]);
     storage(capacity);
-    $('gc-helper-status').textContent = state.helper_enabled
-      ? (state.helper_installed
-        ? 'GCプロセスヘルパー: このGUIプロセスで有効'
-        : 'GCプロセスヘルパー: 有効指定ですが、インストール状態を確認できません')
-      : 'GCプロセスヘルパー: このGUIプロセスでは無効です。判定できない項目は削除しません。';
+    const observation = state.latest?.report?.last_observation;
+    const configured = !state.helper_enabled ? '利用設定なし'
+      : state.helper_installed ? '利用設定あり（動作未確認）' : '利用設定あり（配置を確認できません）';
+    const source = observation?.helper_failed ? 'ヘルパー呼び出し失敗'
+      : observation?.source === 'helper' ? 'ヘルパー応答あり' : '通常権限のみ';
+    const result = observation
+      ? `#${state.latest.id} の最終観測: ${source}、${observation.unknown ? '不明（削除保留）' : '観測完了'}`
+      : '前回の観測記録なし';
+    $('gc-helper-status').textContent = `GCプロセスヘルパー: ${configured}。 ${result}`;
     if (loadSettings) {
       $('gc-days').value = state.settings.retention_days;
       $('gc-delete').checked = state.settings.auto_delete;

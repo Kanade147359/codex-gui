@@ -794,7 +794,7 @@ def _gc_report_summary(report: dict) -> dict:
     """Only bounded metadata; full reports remain persisted for audit."""
     fields = ("scanned_at", "retention_days", "status", "dry_run",
               "candidate_count", "candidate_bytes", "total_bytes",
-              "released_bytes", "size_complete", "released_bytes_incomplete")
+              "released_bytes", "size_complete", "released_bytes_incomplete", "last_observation")
     return {
         **{key: report[key] for key in fields if key in report},
         "item_count": len(report.get("items") or []),

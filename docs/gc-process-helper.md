@@ -25,10 +25,11 @@ It does not change ptrace policy or process protections.
   process identity and namespaces, reads bounded `/proc` data, and returns
   matching root indexes and bounded diagnostics. Environment values, file
   contents and process paths are not returned.
-- The normal process scan runs first. The helper can supplement permission
-  failures even if other uncertainty also exists; it never clears independent
-  uncertainty. A missing permission, timeout, invalid response or incomplete
-  observation keeps candidates.
+- The local scan runs first. Only the unprivileged observer resolves local
+  build environment symlinks, with matching root and mount namespace.
+  Unresolved references cannot clear other roots. Permission denial can also
+  hide such aliases. The v3 helper can provide additional busy evidence but
+  cannot clear this uncertainty. Its privileged path never resolves aliases.
 - All threads are checked against host and thread mount inventories,
   including threads whose leader shares the host mount namespace. The
   observer translates actual cwd, executable, FD, mapped-file and build-output
@@ -85,10 +86,11 @@ production worktrees:
 CODEX_GUI_GC_PROCESS_HELPER=1 /usr/bin/python3 -I -S app/gc_processes.py --check
 ```
 
-`"source": "helper"` with `"unknown": false` confirms that the privileged
-fallback completed. `"source": "local"` with `"unknown": false` means the normal
-scan was already sufficient. An `unknown` result exits with status 1 and keeps
-GC protected; the helper does not turn other exclusions into candidates.
+Storage shows the launch preference and the last saved observation separately.
+Loading the page never tests sudo. A helper response confirms transport only.
+The local observer must independently establish visibility. Unknown results
+exit with status 1 and protect candidates even when automatic GC was enabled
+before upgrade.
 
 No service restart is required for acceptance. From a normal WSL shell, after
 the owner approves and installs the reviewed helper, use the disposable
@@ -118,9 +120,8 @@ The `--check` result lists bounded failure stages, such as
 `host_mountinfo_oserror_13`, without exposing paths or process contents.
 `busy: [0]` refers to the single broad worktree root used for the check; it
 does not mean that every individual GC candidate is busy. The Storage Dry Run
-performs candidate-specific checks. A successful helper check resolves process
-visibility only; source references, recent use and other GC exclusions remain
-in effect.
+performs candidate-specific checks. A successful helper response cannot establish complete
+local visibility. All GC exclusions remain in effect.
 
 ## Disable or remove
 
