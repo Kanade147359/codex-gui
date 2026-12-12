@@ -76,7 +76,10 @@ and deferred checkouts. An exclusive interprocess lock serializes checkout with 
 dispatch. If the lock is busy, checkout waits for dispatch. Dispatch checks the
 current budget and atomically claims the task under the same lock. A queued task reports `Waiting for storage`, keeps its instruction and retry
 count, and starts after space returns. A new task waiting for storage does not
-create its worktree yet. An ordinary deferred task keeps its validated commit.
+create its worktree yet. An ordinary task keeps its validated commit even
+when creating the worktree used enough space to delay initial dispatch.
+Recovery verifies ordinary first launches on older queues as well. Autopilot
+can advance a prepared integration branch before dispatch.
 Tasks with dependencies re-resolve the ref and revalidate the selected working
 directory before checkout. The resolved commit is saved before Git starts.
 After an interruption, an existing checkout is reused only if the registration,
@@ -116,8 +119,10 @@ The same audited GC run collects owned task temporary directories after their
 owner finishes and retention expires. Running/pending/review work, unknown
 process state, ownership mismatch, symlinks, external hardlinks, mounts, special
 files, source checkouts/manifests, databases, explicit artifacts and keep markers
-prevent collection. Ownership and process state are checked again before a
-whole-directory claim. Links and Cargo output paths in managed worktrees and
+prevent collection. Ownership includes the worktree's Git registration,
+repository and branch. Moving the checkout and replacing it with an empty
+directory cannot authorize scratch collection. Ownership and process state
+are checked again before a whole-directory claim. Links and Cargo output paths in managed worktrees and
 scratch protect either kind of output. Directory owners must have read, write
 and search permission throughout the removal tree. GC also checks that it
 can retire the scratch record before considering the directory eligible.

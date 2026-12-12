@@ -378,6 +378,28 @@ the registered owner, and watch the per-worktree HEAD file.
 python -m pytest -q tests/test_artifact_gc.py -k registered_checkout_must_still
 ```
 
+## Independent review of 7c9ed60
+
+Six failures and six controls in `a342d16` cover one P1 and one P2 finding.
+Scratch uses the same checkout registration, repository and branch checks
+as build outputs. A worktree moved out of the inventory cannot lose its
+referenced scratch when an empty directory replaces it. Positive fixtures
+now create actual linked worktrees, including the backlog cases.
+Immediate checkout can consume enough space to delay the first launch.
+Two additional failures in `e87d2fd` cover saved queues from before the
+pin fields existed. Branch and commit changes prevent the first launch.
+A continuation on the same thread still accepts subsequent commits.
+
+```sh
+python -m pytest -q tests/test_artifact_gc.py tests/test_storage.py \
+  -k 'scratch_checkout_registration or immediate_checkout_loses_admission or deletion_backlog or owned_temp_dry_run or scratch_preview_shares'
+```
+
+The dependency cycle test also reached teardown before a requested stop
+had settled. Its isolated database showed the predecessor still starting
+while the independent task had completed. The test now waits for stopped
+status and passed ten consecutive isolated runs.
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

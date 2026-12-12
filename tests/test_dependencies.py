@@ -528,6 +528,7 @@ def test_set_dependencies_refuses_a_cycle_and_a_started_task(git_repo, make_mana
         await m.set_dependencies(c["id"], [])  # no prerequisites left: it can start
         await reaches(m, c["id"], {"completed"})
         await m.stop(a["id"])
+        await reaches(m, a["id"], {"stopped"})
 
     go(scenario())
 

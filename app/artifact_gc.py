@@ -144,7 +144,12 @@ def git_inputs(root, checkout):
             if not repo or not branch or not Path(repo).is_absolute() or not plain_path(repo):
                 raise ValueError("unconfirmed_checkout")
             expected = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-            if common != Path(expected) or git(root, "symbolic-ref", "HEAD") != f"refs/heads/{branch}":
+            registrations = git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0")
+            ref = f"refs/heads/{branch}"
+            if (common != Path(expected) or Path(git(root, "rev-parse", "--show-toplevel")) != root
+                    or git(root, "symbolic-ref", "HEAD") != ref
+                    or not any(entry.startswith(f"worktree {root}\0") and f"branch {ref}" in entry.split("\0")
+                               for entry in registrations)):
                 raise ValueError("unconfirmed_checkout")
     except subprocess.SubprocessError as error:
         raise ValueError("git_check_failed") from error
@@ -375,6 +380,18 @@ class ReferenceInventory:
         if path not in self.sources:
             self.sources[path] = self.version(path)
         return self.sources[path]
+
+    def bind_git(self, root, task, *, preview):
+        """Both collectors require a registered owner. Nested Git inputs have no separate task."""
+        checkout = (task.get("repository"), task.get("branch")) if task is not None else None
+        cached = self.git_sources.get(root)
+        if preview and cached and cached[0] == checkout:
+            return
+        inputs = git_inputs(root, checkout)
+        self.git_sources[root] = (checkout, inputs)
+        if not preview:
+            for source in inputs:
+                self.watch(source)  # absence is evidence too
 
     def cargo(self, directory):
         for name in ("config", "config.toml"):
@@ -636,15 +653,7 @@ class Scanner:
             # Unverifiable ignore inputs must not consume the deletion budget.
             # Only preview can share the Git result across adjacent candidates.
             for repository in repositories:
-                checkout = (owner_task.get("repository"), owner_task.get("branch")) if repository == owner else None
-                cached = self.inventory.git_sources.get(repository)
-                if plan is None and cached and cached[0] == checkout:
-                    continue
-                inputs = git_inputs(repository, checkout)
-                self.inventory.git_sources[repository] = (checkout, inputs)
-                if plan is not None:
-                    for source in inputs:
-                        plan.inventory.watch(source)  # absence is evidence too
+                self.inventory.bind_git(repository, owner_task if repository == owner else None, preview=plan is None)
             if plan is not None:
                 plan.protected = protected
                 plan.probe = self.probe

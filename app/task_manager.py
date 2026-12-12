@@ -401,10 +401,15 @@ class TaskManager:
                         except git.GitError as e:
                             raise TaskError(f"git worktree add failed: {e}") from e
 
+        # Immediate checkout can consume the last available space and leave
+        # dispatch waiting across a restart. Integration branches are prepared
+        # by Autopilot after creation and intentionally advance before launch.
+        pin_initial = not deps and _branch is None
+        initial = _Turn(prompt, trigger="initial", attachment_ids=list(attachment_ids), first_launch=pin_initial)
         try:
             self.db.create_task(
                 artifact_refs=refs,
-                depends_on=deps, message=_Turn(prompt, trigger="initial", attachment_ids=list(attachment_ids)).message(),
+                depends_on=deps, message=initial.message(),
                 id=task_id, name=name, repository=repo, worktree=str(wt), branch=branch,
                 base_ref=base_ref, base_sha=base_sha, prompt=prompt, model=model,
                 reasoning_effort=reasoning_effort, auto_approval=int(auto_approval),
@@ -414,9 +419,9 @@ class TaskManager:
                 writable_dirs="\n".join(dirs), feature_flags=" ".join(flags), last_prompt=prompt,
                 status="waiting_dependencies" if deps else "queued",
                 git_summary="not started" if defer_worktree else "clean", worktree_pending=int(defer_worktree),
-                checkout_pinned=int(defer_worktree and not deps),
+                checkout_pinned=int(pin_initial),
                 dependency_policy=dependency_policy, auto_retry_enabled=int(auto_retry), max_retries=max_retries,
-                pending_turn=_Turn(prompt, trigger="initial", attachment_ids=list(attachment_ids)).to_json(), created_at=now_iso(), **ctx_fields,
+                pending_turn=initial.to_json(), created_at=now_iso(), **ctx_fields,
                 completion_contract=json.dumps(rules),
             )
         except DependencyError as e:
@@ -915,6 +920,11 @@ class TaskManager:
 
     async def _ensure_worktree(self, task: dict, log: TaskLog) -> Optional[Failure]:
         """Create the worktree of a task that waited for its dependencies. An existing one that has vanished is NOT recreated."""
+        turn = self._pending_turn(task)
+        # Legacy storage waits predate both pin fields. A generated task
+        # branch identifies an ordinary checkout even after a task rename.
+        ordinary = task["branch"].startswith(f"codex-gui/{task['id']}-")
+        verify_first = (turn.first_launch or turn.trigger == "initial") and (task["checkout_pinned"] or ordinary)
         if task["worktree_pending"]:
             repo, wt = task["repository"], Path(task["worktree"])
             async with self._repo_locks.setdefault(repo, asyncio.Lock()):
@@ -949,7 +959,7 @@ class TaskManager:
                             await git.create_worktree(repo, wt, task["branch"], sha)
                 except git.GitError as e:
                     return recovery.classify_git_error(str(e))
-        elif task["checkout_pinned"] and self._pending_turn(task).first_launch:
+        elif verify_first:
             # Shutdown or a dependency wait can leave a completed checkout
             # queued without ever starting Codex. Its original pin still applies.
             repo, wt = task["repository"], Path(task["worktree"])

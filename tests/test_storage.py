@@ -437,7 +437,7 @@ def test_unknown_worktree_reference_state_protects_temp(scratch, tmp_path, monke
     collector, db, payload, _ = scratch
     worktree = Path(db.task["worktree"])
     if state == "missing_owner":
-        worktree.rmdir()
+        worktree.rename(tmp_path / "missing-owner-checkout")
     elif state == "missing_other":
         other = {**db.task, "id": "task-2", "worktree": str(worktree.parent / "missing-task")}
         monkeypatch.setattr(db, "gc_tasks", lambda: [dict(db.task), dict(other)])
@@ -591,7 +591,7 @@ def test_invalid_scratch_time_blocks_collection(scratch, field):
 
 def test_removed_owner_keeps_scratch_for_manual_review(scratch):
     collector, db, payload, _ = scratch
-    Path(db.task["worktree"]).rmdir()
+    subprocess.run(["git", "-C", db.task["repository"], "worktree", "remove", db.task["worktree"]], check=True)
     db.task["worktree_removed"] = 1
     report = collector.collect(False, 5)
     assert report["released_bytes"] == 0 and payload.is_dir()

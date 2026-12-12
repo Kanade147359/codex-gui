@@ -248,6 +248,7 @@ class TemporaryCollector:
                     if inventory is None or not Path(task["worktree"]).is_dir():
                         raise ValueError("worktree_reference_inspection_unavailable")
                     referenced = inventory.refers_to(path)
+                inventory.bind_git(Path(task["worktree"]), task, preview=plan is None)
                 if plan is not None:
                     plan.inventory = inventory
                 if referenced:
