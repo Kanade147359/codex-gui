@@ -513,7 +513,7 @@ def test_nested_cache_filesystem_has_its_own_admission_check(tmp_path, monkeypat
     assert not result["can_start"] and str(child) in result["reason"]
 
 
-@pytest.mark.parametrize("dependent", [False, True])
+@pytest.mark.parametrize("dependent", [False, True, "removed"])
 def test_deferred_checkout_uses_validated_base_and_cwd(git_repo, make_manager, settings, dependent):
     import subprocess
 
@@ -539,6 +539,8 @@ def test_deferred_checkout_uses_validated_base_and_cwd(git_repo, make_manager, s
                 assert task["worktree_pending"] and task["base_sha"] == validated
                 git("rm", "-q", "nested/file")
                 git("commit", "-qm", "remove cwd")
+                if dependent == "removed":
+                    await m.set_dependencies(task["id"], [])
             m._tick_queue()
             await wait_for(lambda: m.get(task["id"])["status"] in ("completed", "failed"))
             done = m.get(task["id"])

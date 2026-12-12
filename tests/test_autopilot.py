@@ -157,6 +157,37 @@ def test_T22_migration_preserves_legacy(db, settings):
     # Fixture teardown closes the connection again; sqlite close is idempotent.
 
 
+@pytest.mark.parametrize("blocked", ["gate", "storage"])
+def test_autopilot_retries_checkout_before_materializing(make_manager, git_repo, monkeypatch, blocked):
+    from contextlib import nullcontext
+    from app.artifact_gc import launch_guard
+    from app.autopilot.inputs import DIRECTORY
+
+    async def scenario():
+        m = make_manager()
+        ap = install(m)
+        try:
+            identity = await register(ap, plan(git_repo))
+            gate = launch_guard(m.settings.home, exclusive=True) if blocked == "gate" else nullcontext()
+            with gate, monkeypatch.context() as patch:
+                if blocked == "storage":
+                    patch.setattr(m, "_storage_check", lambda *a, **kw: {"can_start": False})
+                ap.tick()
+                assert ap.jobs
+                await asyncio.gather(*ap.jobs.values())
+                node = ap.ledger.view(identity)["nodes"][0]
+                assert node["state"] == "pending" and not node["task_id"]
+                assert not m.db.list_tasks()
+            await drive(m, lambda: ap.ledger.view(identity)["state"] == "completed")
+            task, = m.db.list_tasks()
+            assert (Path(task["worktree"]) / DIRECTORY / "requirements.json").is_file()
+            assert ap.ledger.view(identity)["nodes"][0]["state"] == "accepted"
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_T01_T02_T11_acceptance_and_successor_once(make_manager, git_repo):
     async def scenario():
         m = make_manager()

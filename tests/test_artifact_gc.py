@@ -1193,6 +1193,44 @@ def test_review_cargo_reverse_reference(environment, kind, config):
     assert path.is_dir() and report["released_bytes"] == 0
 
 
+@pytest.mark.parametrize("kind", ["target", "scratch"])
+@pytest.mark.parametrize("via", ["link", "cargo"])
+def test_external_bind_reverse_reference(environment, tmp_path, monkeypatch, kind, via):
+    settings, db, root, now, _ = environment
+    other = _other_task(environment)
+    path = cache(root, now) if kind == "target" else _scratch(settings, root)
+    if kind == "scratch":
+        (path / "scratch.bin").write_bytes(b"keep")
+    # An external mount of the parent exposes the candidate under a different name.
+    alias = tmp_path / "alias"
+    (alias / path.name).mkdir(parents=True)
+    mounts = [((8, 1), "/", "/"), ((8, 1), str(path.parent), str(alias))]
+    monkeypatch.setattr(gc, "_mounts", lambda proc: mounts)
+    if via == "link":
+        (other / "input").symlink_to(alias / path.name)
+    else:
+        (other / ".cargo").mkdir()
+        (other / ".cargo/config.toml").write_text(f'build.target-dir = "{alias / path.name}/output"')
+    service = _collection(environment)
+    preview = service.run(True)
+    report = service.run(False)
+    assert path.is_dir() and report["released_bytes"] == 0 and preview["candidate_count"] == 0
+    mounts[1] = ((8, 1), str(tmp_path / "unrelated"), str(alias))
+    assert service.run(False)["released_bytes"] > 0 and not path.exists()
+
+
+def test_scratch_config_read_preserves_atime(environment):
+    settings, db, root, now, _ = environment
+    config = _scratch(settings, root) / ".cargo/config.toml"
+    config.parent.mkdir()
+    config.write_text("[build]\njobs = 2\n")
+    os.utime(config, (now - 20 * gc.DAY,) * 2)
+    before = config.stat().st_atime_ns
+    preview = _collection(environment).run(True)
+    assert config.stat().st_atime_ns == before
+    assert preview["candidate_count"] == 1
+
+
 def test_review_settings_atomic_across_connections(environment):
     settings, db, root, now, _ = environment
     target = cache(root, now)
