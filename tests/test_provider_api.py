@@ -42,6 +42,7 @@ def test_cli_paths_apply_to_independent_roles_and_survive_restart(settings):
             assert response.status_code == 200
             assert app.state.manager.autopilot.providers[provider].binary == binary
         assert app.state.catalog.codex_bin == '/configured/codex'
+        assert app.state.cli_updates.command == '/configured/codex'
     db = Database(settings.db_path)
     restarted_settings = Settings(home=settings.home, backend='exec')
     other = TaskManager(restarted_settings, db, FakeRunner())

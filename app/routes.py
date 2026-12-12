@@ -16,7 +16,7 @@ from .attachments import AttachmentError, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSA
 from . import agents_audit, agents_md, completion, ctx_config, recommendations
 from . import git_manager as git
 from .codex_login import LoginError
-from .cli_updates import UpdateSettings, UpdatesStopped
+from .cli_updates import CLIUpdates, UpdateSettings, UpdatesStopped
 from .dependency_graph import graph_view
 from .fs_browser import BrowseError, list_dir
 from .task_manager import RETRY_TRIGGERS, TaskError, TaskManager
@@ -377,6 +377,11 @@ async def provider_settings(request: Request, provider: str, body: ProviderSetti
                 m._app_server = None
             request.app.state.catalog.codex_bin = settings["binary"]
             request.app.state.catalog._cached = None
+            if request.app.state.cli_updates.command != settings["binary"]:
+                await request.app.state.cli_updates.stop()
+                updates = CLIUpdates(m.db, settings["binary"], m.settings.backend)
+                request.app.state.cli_updates = updates
+                updates.start()
         return settings
     finally:
         m._provider_reconfiguring = False

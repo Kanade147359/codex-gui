@@ -34,7 +34,7 @@ def codex_model(gui):
         pytest.skip('NOT_RUN: Codex included-plan usage cannot be confirmed; no paid credits/fallback')
     providers = gui.request('GET', '/api/providers')['providers']
     info = next(provider for provider in providers if provider['id'] == 'codex')
-    model = os.environ.get('CODEX_GUI_REAL_MODEL') or info.get('default_model') or info.get('recommended_model')
+    model = os.environ.get('CODEX_GUI_REAL_MODEL') or info.get('default_model') or info.get('preferred_model')
     if not model:
         pytest.skip('NOT_RUN: no verified Codex model metadata')
     return model

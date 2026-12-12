@@ -23,7 +23,7 @@ def test_claude_create_images_continue_schedule_and_settings(browser, gui_url, g
     app.state.manager.providers.get('codex').describe = offline_codex
     async def offline_catalog():
         return dict(models=[dict(slug='fixture-codex', name='Fixture Codex', efforts=['low', 'high'],
-                    default_effort='low', service_tiers=[])], recommended_model='fixture-codex',
+                    default_effort='low', service_tiers=[])], preferred_model='fixture-codex',
                     default_model='', default_effort='low', error='')
     app.state.catalog.get = offline_catalog  # Settings invalidates the cache; discovery must stay offline too.
     context = browser.new_context(base_url=url, viewport={'width':width, 'height':900})
@@ -47,6 +47,8 @@ def test_claude_create_images_continue_schedule_and_settings(browser, gui_url, g
     page.locator('#provider-select').select_option('codex')
     page.locator('#provider-select').select_option('claude')
     expect(page.locator('#claude-options')).to_be_visible()
+    expect(page.locator('#task-recommendation')).to_be_hidden()
+    expect(page.locator('#model-select')).to_have_value('')
     expect(page.locator('[name="service_tier"]')).not_to_be_visible()
     assert page.locator('#effort-select option').evaluate_all('(options) => options.map(o => o.value)') == ['default', 'low', 'medium', 'high', 'xhigh', 'max']
     expect(page.locator('#effort-select')).to_have_value('default')
