@@ -164,6 +164,7 @@ class TaskManager:
         self._active_turns: dict[str, dict] = {}   # task id -> {"thread", "turn"} of the turn being run (app-server)
         self._completion_locks: dict[str, asyncio.Lock] = {}
         self._stop_requested: set[str] = set()
+        self._preparing: set[str] = set()
         self._shutdown_starts: set[str] = set()
         self._stop_deadline: dict[str, float] = {}
         self._repo_locks: dict[str, asyncio.Lock] = {}
@@ -664,15 +665,17 @@ class TaskManager:
     def _saved_turn(self, task: dict) -> Optional[_Turn]:
         raw = task["pending_turn"]
         turn = _Turn.from_json(raw)
-        # Old retries stored only the retry trigger. A running reservation
-        # identifies an unsent scheduled instruction, even across restart.
+        # Old retries stored only the retry trigger. Disabling retry or
+        # stopping the wait may already have released the reservation.
         if (turn and turn.trigger in RETRY_TRIGGERS and not turn.started and turn.prompt != RECOVERY_PROMPT
                 and "scheduled_launch" not in json.loads(raw)):
-            for row in self.db.list_scheduled(task["id"], statuses=("running",)):
-                if row["prompt"] == turn.prompt:
-                    turn.scheduled_launch = True
-                    turn.scheduled_id = row["id"]
-                    break
+            row = self.db.legacy_scheduled_retry(task["id"])
+            if (row and row["prompt"] == turn.prompt and turn.resume_thread == task["codex_thread_id"]
+                    and (row["status"] == "running" or (
+                        row["status"] == "failed" and task["status"] in ("failed", "stopped")
+                        and row["message_kind"] == "scheduled_instruction" and row["message_prompt"] == turn.prompt))):
+                turn.scheduled_launch = True
+                turn.scheduled_id = row["id"]
         return turn
 
     def _pending_turn(self, task: dict) -> _Turn:
@@ -769,6 +772,7 @@ class TaskManager:
                 if self._pause_for_dependencies(task_id, turn, log):
                     return
                 self.db.set_status(task_id, "starting")
+                self._preparing.add(task_id)
                 if await self._prepare(task_id, log, turn):
                     if self._pause_for_dependencies(task_id, turn, log):
                         return
@@ -807,6 +811,7 @@ class TaskManager:
                 self._procs.pop(task_id, None)
                 self._active_turns.pop(task_id, None)
                 self._stop_requested.discard(task_id)
+                self._preparing.discard(task_id)
                 self._shutdown_starts.discard(task_id)
                 self._guard_stops.pop(task_id, None)
                 self._stop_deadline.pop(task_id, None)
@@ -1026,6 +1031,13 @@ class TaskManager:
         becomes retry_wait instead of failed. Sync and last: once the status is terminal a new turn may be started.
         Returns the status that was set."""
         task = self.get(task_id)
+        if task_id in self._preparing and task_id in self._stop_requested:
+            # The same cancellation decision applies if an awaited preflight
+            # raises instead of returning to the normal pre-submission gate.
+            if task_id in self._shutdown_starts:
+                self._requeue_start(task_id, turn, log, "shutdown", "")
+                return "queued"
+            status, failure = "stopped", None
         if status == "failed" and task_id in self._stop_requested:  # Stop wins over whatever the stop made fail: never retried
             status, failure = ("interrupted" if self._shutting_down else "stopped"), None
         fields.setdefault("finished_at", now_iso())
@@ -1240,6 +1252,7 @@ class TaskManager:
             client.unsubscribe(thread_id)
             return
         turn_tier = turn.service_tier or task["service_tier"]
+        self._preparing.discard(task_id)
         info = self._active_turns[task_id] = {"thread": thread_id, "turn": None}
         self._note_overlap(task_id)
         try:
@@ -1419,6 +1432,7 @@ class TaskManager:
         if task is None:
             return
         try:
+            self._preparing.discard(task_id)
             proc = await self.runner.spawn(task, turn.resume_thread)
         except OSError as e:
             log.add_system(f"failed to start codex: {e}")
@@ -1737,6 +1751,7 @@ class TaskManager:
                 raise TaskError(f"task changed while it was being stopped: {e}", 409) from e
         if task_id not in self._jobs:
             return self._stop_orphan(task)
+        self._shutdown_starts.discard(task_id)
         self._stop_requested.add(task_id)
         if self.uses_app_server:
             await self._interrupt(task_id)  # no-op until the turn id is known; the turn loop repeats it then
@@ -1776,16 +1791,19 @@ class TaskManager:
         self._shutting_down = True
         # Mark unsubmitted turns before yielding to a scheduler or GC drain.
         # After submission only the normal interrupt path may handle them.
+        preparing = []
         for task_id, job in list(self._jobs.items()):
             task = self.db.get_task(task_id)
-            if not task or task_id in self._stop_requested:
+            if not task:
                 continue
             if task["status"] == "queued":
                 job.cancel()
                 self.db.release_claim(task_id)
-            elif task["status"] == "starting":
-                self._shutdown_starts.add(task_id)
-                self._stop_requested.add(task_id)
+            elif task_id in self._preparing:
+                preparing.append(job)
+                if task_id not in self._stop_requested:
+                    self._shutdown_starts.add(task_id)
+                    self._stop_requested.add(task_id)
         await self.autopilot.shutdown()
         await self.scheduler.stop()
         if self._gc_job is not None:
@@ -1794,11 +1812,15 @@ class TaskManager:
         self.db.remove_status_listener(self._status_changed)
         for task_id in list(self._jobs):
             task = self.db.get_task(task_id)
-            if task and task["status"] in ("starting", "running"):
+            if task and task["status"] in ("starting", "running") and task_id not in self._preparing:
                 try:
                     await self.stop(task_id)
                 except TaskError:
                     pass
+        if preparing:
+            # Git and thread workers can outlive the process stop timeout.
+            # They must persist their result before the lifespan closes SQLite.
+            await asyncio.shield(asyncio.gather(*preparing, return_exceptions=True))
         jobs = list(self._jobs.values())
         if jobs:
             await asyncio.wait(jobs, timeout=self.settings.stop_grace_seconds + READER_DRAIN_SECONDS + 5)

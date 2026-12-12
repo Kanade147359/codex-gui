@@ -1113,6 +1113,17 @@ class Database:
         self._notify(row["task_id"], SCHEDULED_IDLE_TASK_STATUS, "queued")
         return True
 
+    def legacy_scheduled_retry(self, task_id):
+        """Match only the most recent claimed instruction and latest user message."""
+        with self._lock:
+            row = self._conn.execute("""SELECT s.id, s.status, s.prompt,
+                    m.kind AS message_kind, m.prompt AS message_prompt
+                FROM scheduled_instructions s LEFT JOIN task_messages m
+                    ON m.id = (SELECT max(id) FROM task_messages WHERE task_id = s.task_id)
+                WHERE s.task_id = ? AND s.started_at IS NOT NULL
+                ORDER BY s.started_at DESC, s.id DESC LIMIT 1""", (task_id,)).fetchone()
+        return dict(row) if row else None
+
     def retry_scheduled(self, task, sid, prompt, fields):
         """A manual retry before turn start reuses the exact instruction and thread."""
         if set(fields) - set(TASK_COLUMNS) or task["status"] not in ("failed", "stopped"):

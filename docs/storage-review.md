@@ -279,6 +279,26 @@ python -m pytest -q tests/test_scheduled_instructions.py tests/test_build_enviro
   -k 'legacy_scheduled_retry or enclosing_index or stop_wins_over_dependency or shutdown_draining_gc or scratch_publication_failure'
 ```
 
+## Independent review of 529ae4c
+
+Seven cases in `893a6ef` reproduced one P1 and two P2 findings.
+Legacy manual retry checks the latest claimed instruction and message,
+including a reservation released by disabling retries or stopping a wait.
+Shutdown drains unsubmitted work before SQLite closes. A preparation
+exception preserves a shutdown request or honors explicit Stop just as
+a successful return does. Once submission begins this path cannot replay
+the turn.
+
+The session test also waits for the fake CLI's thread notification before
+reading its invocation log. A 250 ms delay before exec reproduced the
+missing log. The test asserts exactly one invocation both before and after
+the task stops.
+
+```sh
+python -m pytest -q tests/test_storage.py tests/test_scheduled_instructions.py tests/test_sessions.py \
+  -k 'legacy_scheduled_retry or shutdown_before_scheduled or shutdown_drains_slow or send_is_refused_while'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

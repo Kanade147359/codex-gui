@@ -153,9 +153,12 @@ def test_send_is_refused_while_the_task_runs(git_repo, make_manager, fake_codex_
             with pytest.raises(TaskError) as ei:
                 await op
             assert ei.value.status == 409 and ei.value.code == "active"
+        # The OS process exists before the fake CLI has written its log.
+        await wait_for(lambda: m.get(t["id"])["codex_thread_id"])
         assert len(invocations(fake_codex_state)) == 1  # no second codex process was started
         await m.stop(t["id"])
         await finished(m, t["id"])
+        assert len(invocations(fake_codex_state)) == 1
 
     go(scenario())
 
