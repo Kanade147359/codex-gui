@@ -20,6 +20,7 @@ from .task_files import FileError
 from .autopilot.routes import router as autopilot_router
 from . import completion, ssh_agent
 from .task_manager import TaskError, TaskManager
+from .storage import ensure_startup_space
 
 
 class NoCacheStaticFiles(StaticFiles):
@@ -37,6 +38,7 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 def create_app(settings: Optional[Settings] = None, runner: Optional[CodexRunner] = None,
                app_server: Optional[AppServerClient] = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    ensure_startup_space(settings.home)
     settings.ensure_dirs()
     db = Database(settings.db_path)
 
