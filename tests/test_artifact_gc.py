@@ -1037,3 +1037,34 @@ def test_verified_removal_accounts_for_internal_hardlinks(environment):
     report = service.run(False)
     assert report["status"] == "completed" and report["released_bytes"] == expected > 0
     assert not target.exists()
+
+
+@pytest.mark.parametrize("trigger", ["daily", "storage_pressure"])
+def test_persisted_auto_delete_never_overrides_incomplete_visibility(environment, monkeypatch, trigger):
+    from app.build_environment import BuildEnvironment
+    from app.storage import TemporaryCollector
+
+    settings, db, root, now, _ = environment
+    target = cache(root, now)
+    settings.build_cache_enabled = False
+    task = {"id": "owner", "worktree": str(root), "sandbox": "workspace-write"}
+    scratch = Path(BuildEnvironment(settings).prepare(task)["build_env"]["TMPDIR"])
+    payload = scratch / "scratch.bin"
+    payload.write_bytes(b"unverified")
+    gc.ArtifactGC(settings.home, db).configure(5, True)
+
+    def incomplete(roots):
+        return set(), True
+
+    monkeypatch.setattr(gc, "process_usage", incomplete)
+    reopened = Database(settings.db_path)
+    try:
+        collector = TemporaryCollector(settings.home, reopened, probe=incomplete)
+        service = gc.ArtifactGC(settings.home, reopened, collector.collect)
+        assert service.settings()["auto_delete"]
+        report = service.run(False, trigger=trigger)
+        assert report["candidate_count"] == report["released_bytes"] == 0
+        assert report["excluded_reasons"]["process_inspection_unavailable"] == 2
+        assert target.is_dir() and payload.read_bytes() == b"unverified"
+    finally:
+        reopened.close()
