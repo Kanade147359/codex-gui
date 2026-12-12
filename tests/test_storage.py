@@ -1080,8 +1080,9 @@ def test_stop_waiting_for_checkout_lock_is_terminal(git_repo, make_manager):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("change", ["branch", "commit", "stable"])
-def test_immediate_checkout_loses_admission(git_repo, make_manager, monkeypatch, fake_codex_state, change):
+def test_immediate_checkout_loses_admission(git_repo, make_manager, monkeypatch, fake_codex_state, change, legacy):
     first = make_manager()
     checks = []
     def check(*args, **kwargs):
@@ -1094,6 +1095,10 @@ def test_immediate_checkout_loses_admission(git_repo, make_manager, monkeypatch,
         tid, wt = task["id"], Path(task["worktree"])
         assert wt.is_dir() and not task["worktree_pending"]
         assert first.get(tid)["status_detail"].startswith(WAIT_PREFIX)
+        if legacy:
+            pending = json.loads(first.db.get_task(tid)["pending_turn"])
+            pending.pop("first_launch", None)
+            first.db.update_task(tid, pending_turn=json.dumps(pending), checkout_pinned=0)
         await first.shutdown()
         if change == "branch":
             subprocess.run(["git", "-C", wt, "switch", "-qc", "unrelated"], check=True)
