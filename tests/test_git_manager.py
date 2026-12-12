@@ -1,4 +1,5 @@
 import asyncio
+import os
 import subprocess
 
 import pytest
@@ -12,6 +13,34 @@ def run(coro):
 
 def sha(repo, ref="HEAD"):
     return subprocess.run(["git", "-C", str(repo), "rev-parse", ref], capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.mark.parametrize("reader", ["summary", "diff", "autopilot_status", "autopilot_diff"])
+def test_observations_do_not_take_optional_index_locks(git_repo, tmp_path, monkeypatch, reader):
+    from app.autopilot import git as autopilot_git
+
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
+    wt = tmp_path / "candidate"
+    base = sha(git_repo)
+    run(git.create_worktree(git_repo, wt, "candidate", base))
+    index = subprocess.check_output(["git", "-C", wt, "rev-parse", "--git-path", "index"], text=True).strip()
+    before = os.stat(index)
+    # Identical contents with stale stat data prompt Git's optional refresh.
+    os.utime(wt / "README.md", (1234567890, 1234567890))
+    if reader == "summary":
+        assert run(git.summary(wt, base)) == "clean"
+    elif reader == "diff":
+        assert not run(git.diff(wt, base)).strip()
+    elif reader == "autopilot_status":
+        assert not run(autopilot_git.git(wt, "status", "--porcelain"))[1].strip()
+    else:
+        assert not run(autopilot_git.changed_paths(wt, base))
+    assert os.path.samestat(before, os.stat(index))
+    assert os.stat(index).st_mtime_ns == before.st_mtime_ns
+    (wt / "owned.txt").write_text("implementation")
+    task = {"worktree": str(wt), "base_sha": base}
+    assert run(autopilot_git.submit_head(task, {"paths": ["owned.txt"]}, True)) != base
+    assert run(git.summary(wt, base)) == "1 commit"
 
 
 def test_repo_toplevel(git_repo, tmp_path):
