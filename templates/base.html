@@ -12,6 +12,7 @@
     {% if request.app.state.settings.hiro_url %}<a href="{{ request.app.state.settings.hiro_url }}">HIRO</a>{% endif %}
     <a href="/autopilot">Autopilot history</a>
     <a href="/storage">Storage</a>
+    <a id="cli-notice" href="/#cli-updates" hidden></a>
     {% block topbar %}{% endblock %}
   </header>
   <main>{% block content %}{% endblock %}</main>

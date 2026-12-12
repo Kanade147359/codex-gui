@@ -27,6 +27,7 @@ A local web GUI for running several Codex CLI instances at once and managing the
 **Features**
 
 5. [Signing in to Codex](#signing-in-to-codex)
+    - [Codex CLI update notifications](#codex-cli-update-notifications)
 6. [Follow-up Instructions](#follow-up-instructions)
     - [Image Attachments](#image-attachments)
 7. [Usage Optimization](#usage-optimization)
@@ -107,6 +108,20 @@ When Codex is not signed in to a ChatGPT account (or is signed in with an API ke
 - Passwords and tokens never pass through the GUI. The browser talks to OpenAI directly, and the result is stored in Codex's own location (`~/.codex`). The GUI stores nothing.
 - On failure the reason is shown. Signing in with an API key is not possible (with the default `CODEX_GUI_SUBSCRIPTION_ONLY=1`, tasks do not start under API-key authentication either). There is no sign-out action (use `codex logout` if you need it).
 - Under the hood this uses the app-server methods `account/read` / `account/login/start` (`chatgpt` / `chatgptDeviceCode`) / `account/login/completed` / `account/login/cancel`. The API endpoints are `GET /api/codex/account`, `POST /api/codex/login` (`{"method": "browser" | "device"}`) and `POST /api/codex/login/cancel`.
+
+## Codex CLI update notifications
+
+The dashboard's **Codex CLI** section shows the executable path, installed version, latest stable version for that distribution, update status, last check time and release notes. When an update is available, a header link on every page opens the dashboard. **今すぐ確認** (Check now) works even with automatic checks disabled.
+
+Automatic checks are on by default. The GUI checks the cache at startup and runs in the background every **1, 3, 6, 12 or 24 hours** (default 6). Settings and results persist in the GUI database. Changing or replacing the executable invalidates the cache on restart. A manual check refreshes the cache. Concurrent requests share a single check.
+
+On Linux, WSL and macOS the check uses the same `CODEX_BIN` as tasks (default `codex` on PATH). The symlink target determines the release source because distribution dates can differ. npm uses [@openai/codex latest](https://registry.npmjs.org/@openai%2fcodex/latest), Homebrew uses the [codex cask](https://formulae.brew.sh/cask/codex), and standalone binaries and unrecognized wrappers use [OpenAI's GitHub Releases](https://github.com/openai/codex/releases/latest). The SemVer comparison excludes prerelease candidates.
+
+Missing CLI, execution errors, network failures and invalid versions have separate states from “no update”. CLI and network timeouts are 5 and 10 seconds respectively. Automatic retries start at 5 minutes and double up to the configured interval. Requests ignore proxy environment variables and send no credentials or project details. The check only runs `--version`, consumes no model quota, and is independent of GUI updates. It never installs or updates the CLI or restarts app-server.
+
+With the exec backend, a relative path such as `./codex` can resolve to a different file in each worktree. In that case the GUI skips the check. Set `CODEX_BIN` to an absolute path or use the command name on PATH.
+
+Manual checks return HTTP 202 immediately. The dashboard polls the cached status until the check finishes. During shutdown new requests return 503. The GUI cancels the timer and the shared check and waits up to one second for cleanup. It signals only the probe's own process group and closes its read pipe even if a detached process inherited the output.
 
 ## Follow-up Instructions
 
@@ -203,7 +218,8 @@ There is no usage-limit evasion, automatic fallback to an API key, multi-account
 The task detail shows the latest turn's Input / Cached / Uncached / Cache hit / Output (and Reasoning, if any), a **per-turn table**, and the dashboard's **CACHE** column shows the latest turn's hit rate.
 
 - The app-server's `thread/tokenUsage/updated` (for exec, `turn.completed.usage`) is the **cumulative value for the thread**. The GUI stores the difference from the previous cumulative value as "that turn's usage" in the `turns` table.
-  If the cumulative value decreases, it is treated as a per-turn value and the raw value is used (this is logged).
+  Input and output reset independently. Only a counter that decreases is taken at its raw value along with its subsets. Unverifiable cache hits count as zero. Optional reasoning and cache-write deltas stay unknown across gaps, subset resets or a jump beyond the corresponding turn total.
+- The efficiency API's top-level `total_tokens` sums input and output once across all recorded turns, including retries, interrupted turns and models without pricing. Cached input and reasoning are already included. Attempts without usage reports cannot be measured.
 - Cache hit = `cached_input_tokens / input_tokens × 100`. Not shown when `input_tokens == 0`.
 - Compaction also consumes tokens, so it is kept in `turns` as a row with `kind = compact` (shown as `(compact)` in the table).
 - The prompt cache is best-effort. Sending turns back to back can give a low hit rate (measured: 76% → 76% → 99%).

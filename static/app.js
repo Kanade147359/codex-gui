@@ -145,6 +145,73 @@ function rememberFolds() {
   });
 }
 
+function initCliUpdates() {
+  const notice = $("#cli-notice"), check = $("#cli-check");
+  if (!notice) return;
+  const enabled = $("#cli-enabled"), interval = $("#cli-interval");
+  const messages = {
+    unchecked: "未チェック", available: "更新あり", current: "更新なし",
+    missing: "CLI 未導入またはパスが見つかりません", cli_error: "CLI を実行できません",
+    relative_path: "タスクごとに実行パスが異なるため確認できません。CODEX_BIN に絶対パスを指定してください。",
+    network_error: "配布元との通信に失敗しました", parse_error: "バージョンを解析できません",
+    check_error: "チェックに失敗しました",
+  };
+  let timer, sequence = 0, last;
+
+  function render(data) {
+    notice.hidden = data.status !== "available";
+    notice.textContent = notice.hidden ? "" : `Codex CLI ${data.latest} に更新できます`;
+    if (!check) return;
+    enabled.checked = data.enabled;
+    interval.value = String(data.interval_hours);
+    check.disabled = data.checking || (data.status === "relative_path" && data.path?.includes("/"));
+    const status = $("#cli-status");
+    status.dataset.status = data.status;
+    status.textContent = data.checking ? "確認中…" : messages[data.status];
+    $("#cli-current").textContent = data.current || "—";
+    $("#cli-latest").textContent = data.latest || "—";
+    $("#cli-source").textContent = data.source ? `(${data.source})` : "";
+    $("#cli-path").textContent = data.path || "";
+    $("#cli-time").textContent = data.checked_at ? dt(data.checked_at * 1000) : "—";
+    $("#cli-notes").href = "https://github.com/openai/codex/releases" +
+      (data.latest ? "/tag/rust-v" + encodeURIComponent(data.latest) : "");
+  }
+
+  // Poll only the GUI's cached snapshot. A previous GET must never overwrite a user action.
+  async function refresh(method = "GET", suffix = "", body) {
+    const id = ++sequence;
+    clearTimeout(timer);
+    if (check && method !== "GET") {
+      check.disabled = enabled.disabled = interval.disabled = true;
+      if (method === "POST") $("#cli-status").textContent = "確認中…";
+    }
+    try {
+      const data = await api(method, "/api/cli-updates" + suffix, body);
+      if (id !== sequence) return;
+      last = data;
+      render(data);
+      if (check) $("#cli-error").textContent = "";
+    } catch (_) {
+      if (id !== sequence || !check) return;
+      if (last) render(last);
+      else $("#cli-status").textContent = "状態不明";
+      $("#cli-error").textContent = method === "PUT" ? "設定を保存できませんでした。" : "チェック結果を取得できませんでした。";
+    } finally {
+      if (id === sequence) {
+        if (check) enabled.disabled = interval.disabled = !last;
+        timer = setTimeout(() => refresh(), last?.checking ? 1000 : 30000);
+      }
+    }
+  }
+  if (check) {
+    check.onclick = () => refresh("POST", "/check");
+    enabled.onchange = interval.onchange = () => refresh("PUT", "/settings", {
+      enabled: enabled.checked, interval_hours: Number(interval.value),
+    });
+  }
+  refresh();
+}
+
 // ---------------- dashboard ----------------
 
 function initDashboard() {
@@ -1754,6 +1821,7 @@ function colorDiffText(text) {
 }
 
 const page = document.body.dataset.page;
+initCliUpdates();
 if (page === "dashboard") initDashboard();
 else if (page === "task") initTask();
 else if (page === "agents") initAgents();

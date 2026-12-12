@@ -28,6 +28,7 @@ Codex CLI を複数同時に動かして一画面で管理する、ローカル 
 **機能**
 
 5. [Codex へのサインイン](#codex-へのサインイン)
+    - [Codex CLI の更新通知](#codex-cli-の更新通知)
 6. [追加指示](#追加指示)
     - [画像添付](#画像添付)
 7. [使用量の最適化](#使用量の最適化)
@@ -108,6 +109,20 @@ Codex が ChatGPT アカウントにサインインしていないとき（ま�
 - パスワードやトークンは GUI を通りません。ブラウザが OpenAI と直接やりとりし、結果は Codex 自身の保管場所（`~/.codex`）に保存されます。GUI は何も保存しません。
 - 失敗したときは理由を表示します。API キーでのサインインはできません（`CODEX_GUI_SUBSCRIPTION_ONLY=1` の既定では、API キー認証だと Task も開始しません）。サインアウトの操作はありません（必要なら `codex logout`）。
 - 実体は app-server の `account/read` / `account/login/start`（`chatgpt` / `chatgptDeviceCode`）/ `account/login/completed` / `account/login/cancel` です。API は `GET /api/codex/account`、`POST /api/codex/login`（`{"method": "browser" | "device"}`）、`POST /api/codex/login/cancel`。
+
+## Codex CLI の更新通知
+
+Dashboard の **Codex CLI** に、タスクと共通の `CODEX_BIN`（既定は PATH 上の `codex`）の実行パス、現在のバージョン、配布元の最新安定版、更新の有無、最終チェック日時とリリースノートを表示します。更新があれば各ページのヘッダーから Dashboard に移動できます。**今すぐ確認** は自動チェックが OFF でも使えます。
+
+自動チェックは既定で ON です。起動時にキャッシュを確認し、以後は **1・3・6・12・24 時間**（既定 6 時間）の選択間隔でバックグラウンド実行します。設定と結果は GUI の DB に保存します。CLI の差し替えや PATH の変更を再起動時に検出すると、キャッシュを破棄します。手動チェックはキャッシュを更新し、同時のチェックは 1 回にまとめます。
+
+Linux・WSL・macOS で実行ファイルのリンク先から配布元を判定します。npm 版は [@openai/codex の latest](https://registry.npmjs.org/@openai%2fcodex/latest)、Homebrew 版は [codex cask](https://formulae.brew.sh/cask/codex)、standalone 版や判別できないラッパーは [OpenAI の GitHub Releases](https://github.com/openai/codex/releases/latest) と比較します。配布時期は異なることがあります。SemVer のプレリリースは通知対象外です。
+
+CLI 未検出、実行失敗、通信失敗、解析失敗を「更新なし」と区別します。実行は 5 秒、通信は 10 秒でタイムアウトし、自動再試行は 5 分から設定間隔を上限に倍増します。プロキシ環境変数は使わず、認証情報やプロジェクト情報を送信しません。実行するのは `--version` のみで、モデルの利用枠は消費しません。GUI 自体の更新とは独立しており、CLI のインストールや更新、app-server の再起動は行いません。
+
+exec で `./codex` などの相対パスを指定すると、worktree ごとに異なるファイルを実行できるため、更新確認を見送ります。`CODEX_BIN` には絶対パスか PATH 上のコマンド名を指定してください。
+
+手動確認は HTTP 202 ですぐに受付を返し、Dashboard が完了まで状態を取得します。終了処理の開始後は新規要求を 503 で拒否し、定期処理と実行中の確認をキャンセルします。後処理を待つのは最長 1 秒です。終了シグナルは確認専用のプロセスグループだけに送り、別セッションに標準出力が引き継がれても読み取りを打ち切ります。
 
 ## 追加指示
 
@@ -200,7 +215,8 @@ CODEX_GUI_BROWSER=1 .venv/bin/python -m pytest tests/test_ui_attachments_browser
 Task 詳細に最新ターンの Input / Cached / Uncached / Cache hit / Output（あれば Reasoning）、**ターンごとの表**、ダッシュボードの **CACHE** 列に最新ターンの hit 率を表示します。
 
 - app-server の `thread/tokenUsage/updated`（exec では `turn.completed.usage`）は **thread の累積値**です。GUI は前回累積値との差を「そのターンの usage」として `turns` テーブルに保存します。
-  累積値が減った場合は、ターン単位の値とみなして生の値を使います（ログに記録）。
+  入力と出力は別々にリセットを判定し、減った側とその内訳だけに生の値を使います。確認できないキャッシュヒットは 0 とします。Reasoning とキャッシュ書き込みは、欠測や内訳のリセットをまたぐ場合、または対応する入力・出力の差分を超えた場合に不明とします。
+- Efficiency API 直下の `total_tokens` は再試行、中断、料金未登録モデルを含む記録済みの全ターンの入力と出力の合計です。Cached Input と Reasoning はそれぞれ入力と出力に含まれます。usage が届かなかった試行の消費量は計測できません。
 - Cache hit = `cached_input_tokens / input_tokens × 100`。`input_tokens == 0` のときは表示しません。
 - compaction も token を使うため、`turns` に `kind = compact` の行として残ります（表では `(compact)`）。
 - Prompt cache は best-effort です。直後に連続して送ると hit 率が低いことがあります（実測では 76% → 76% → 99%）。

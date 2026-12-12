@@ -84,6 +84,14 @@ class FakeAppServer(AppServerClient):
 
 
 @pytest.fixture(autouse=True)
+def isolate_cli_updates(monkeypatch):
+    """App lifespan must never probe the developer's CLI or a real distribution server."""
+    from app import cli_updates
+
+    monkeypatch.setattr(cli_updates, "locate", lambda command: None)
+
+
+@pytest.fixture(autouse=True)
 def fake_codex_state(tmp_path_factory, monkeypatch):
     """Where tests/fake_codex.py keeps per-thread usage totals and its invocation log."""
     state = tmp_path_factory.mktemp("fake_state")

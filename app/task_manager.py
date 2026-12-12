@@ -1671,7 +1671,7 @@ class TaskManager(CodexExecution):
         previous = next((json.loads(t["total_json"]) for t in reversed(turns) if t["provider"] == "codex" and t["thread_id"] == thread_id), None)
         delta, not_cumulative = turn_delta(total, previous)
         if not_cumulative:
-            log.add_system("usage went down since the previous turn of this thread; treating it as per-turn usage")
+            log.add_system("usage counter decreased; using raw values only for the reset counter and its subsets")
         threads = list(dict.fromkeys((t["provider"], t["thread_id"]) for t in turns))
         key = ("codex", thread_id)
         session = threads.index(key) + 1 if key in threads else len(threads) + 1
@@ -2390,8 +2390,18 @@ class TaskManager(CodexExecution):
         out = {k: row[k] for k in ("turn", "session", "thread_id", "created_at", "input_tokens", "cached_input_tokens",
                                    "output_tokens", "cache_write_input_tokens", "reasoning_output_tokens",
                                    "kind", "status", "model", "reasoning_effort", "started_at", "finished_at", "provider")}
-        out["uncached_input_tokens"] = row["input_tokens"] - row["cached_input_tokens"]
-        out["cache_hit_rate"] = cache_hit_rate(row["input_tokens"], row["cached_input_tokens"])
+        # Historical rows can predate validation of subset deltas after a counter reset.
+        if not 0 <= row["cached_input_tokens"] <= row["input_tokens"]:
+            out["cached_input_tokens"] = out["uncached_input_tokens"] = None
+        else:
+            out["uncached_input_tokens"] = row["input_tokens"] - row["cached_input_tokens"]
+        out["cache_hit_rate"] = cache_hit_rate(row["input_tokens"], out["cached_input_tokens"])
+        write = row["cache_write_input_tokens"]
+        if write is not None and (out["uncached_input_tokens"] is None or not 0 <= write <= out["uncached_input_tokens"]):
+            out["cache_write_input_tokens"] = None
+        reasoning = row["reasoning_output_tokens"]
+        if reasoning is not None and not 0 <= reasoning <= row["output_tokens"]:
+            out["reasoning_output_tokens"] = None
         # Context Efficiency: what was requested for the turn and what it did (None for turns recorded before these existed)
         for k in ("service_tier", "verbosity", "tool_profile", "requests", "max_request_input", "tool_calls", "large_tool_outputs",
                   "tool_output_tokens_est", "compactions", "idle_before_seconds"):

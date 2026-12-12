@@ -31,14 +31,36 @@ def turn_delta(total: dict, previous_total: Optional[dict]) -> tuple[dict, bool]
     """(usage of this turn, total_was_not_cumulative).
 
     `previous_total` is the last reported total of the same thread (None for its first turn).
-    If any figure went down the CLI evidently reported a per-turn value, so `total` is used as is.
+    Input and output reset independently. Subset counters can disappear or reset across
+    model changes. A recovered cumulative subset must fit within its per-turn parent.
     """
-    if not previous_total:
-        return dict(total), False
-    delta = {k: v - previous_total.get(k, 0) for k, v in total.items()}
-    if any(v < 0 for v in delta.values()):
-        return dict(total), True
-    return delta, False
+    previous = previous_total or {}
+    delta = dict(total)
+    reset = False
+    for parent, subsets in (("input_tokens", ("cached_input_tokens", "cache_write_input_tokens")),
+                            ("output_tokens", ("reasoning_output_tokens",))):
+        if parent not in total:
+            continue
+        baseline = previous
+        if total[parent] < previous.get(parent, 0):
+            baseline = {}
+            reset = True
+        delta[parent] -= baseline.get(parent, 0)
+        for key in subsets:
+            if key not in total:
+                continue
+            value = total[key] - baseline.get(key, 0)
+            if (baseline and key not in baseline) or not 0 <= value <= delta[parent]:
+                if key == "cached_input_tokens":
+                    delta[key] = 0  # required DB field, never credit unverifiable hits
+                else:
+                    delta.pop(key)  # optional fields can express unknown
+            else:
+                delta[key] = value
+    # Cache writes and hits occupy disjoint subsets of this turn's input.
+    if delta.get("cache_write_input_tokens", 0) > delta.get("input_tokens", 0) - delta.get("cached_input_tokens", 0):
+        delta.pop("cache_write_input_tokens", None)
+    return delta, reset
 
 
 def cache_hit_rate(input_tokens: Optional[int], cached_input_tokens: Optional[int]) -> Optional[float]:
@@ -79,8 +101,8 @@ def parse_token_usage(token_usage: Optional[dict]) -> Optional[dict]:
     total = _ints(token_usage.get("total"))
     if not total:
         return None
-    last = token_usage.get("last") if isinstance(token_usage.get("last"), dict) else {}
-    ctx = last.get("totalTokens")
+    last = token_usage.get("last")
+    ctx = last.get("totalTokens") if isinstance(last, dict) else None
     window = token_usage.get("modelContextWindow")
     ok = lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0  # noqa: E731
     return {"total": total, "context_tokens": ctx if ok(ctx) else None, "context_window": window if ok(window) else None}
@@ -154,7 +176,8 @@ def parse_rate_limits(result: Optional[dict]) -> Optional[dict]:
     by_kind = {}
     for w in windows:
         by_kind.setdefault(w["kind"], w)
-    credits = result.get("rateLimitResetCredits") if isinstance(result.get("rateLimitResetCredits"), dict) else {}
+    credits = result.get("rateLimitResetCredits")
+    resets = credits.get("availableCount") if isinstance(credits, dict) else None
     allowed = result.get("ordinaryUsageAllowed")
     return {
         "windows": windows,
@@ -165,7 +188,7 @@ def parse_rate_limits(result: Optional[dict]) -> Optional[dict]:
         "plan_type": snap.get("planType") if isinstance(snap.get("planType"), str) else None,
         "limit_id": snap.get("limitId") if isinstance(snap.get("limitId"), str) else None,
         # Shown only. The GUI never redeems a reset (account/rateLimitResetCredit/consume is not used anywhere).
-        "available_resets": credits.get("availableCount") if isinstance(credits.get("availableCount"), int) else None,
+        "available_resets": resets if type(resets) is int else None,
     }
 
 

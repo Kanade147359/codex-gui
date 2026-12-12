@@ -1059,6 +1059,8 @@ def test_http_api_schedule_list_and_cancel(git_repo, settings, tmp_path):
         x = create_task("ok first", "X")
         a = create_task("sleep", "A")
         wait(x, {"completed"})
+        # The dependency must have an active turn before it can accept the wake-up instruction.
+        wait(a, {"running"})
         r = c.post(f"/api/tasks/{x}/scheduled", json={"prompt": "ok after A", "depends_on": [a], "service_tier": "fast"})
         assert r.status_code == 200 and r.json()["status"] == "waiting_dependencies" and r.json()["speed"] == "Fast"
         sid = r.json()["id"]
@@ -1079,6 +1081,7 @@ def test_http_api_schedule_list_and_cancel(git_repo, settings, tmp_path):
         wake = c.post(f"/api/tasks/{a}/messages", json={"prompt": "wake up"})
         assert wake.status_code == 200, wake.text
         wait(a, {"completed"})
+        assert c.get(f"/api/tasks/{a}").json()["last_prompt"] == "wake up"
         import time
         time.sleep(0.5)
         assert c.get(f"/api/tasks/{x}/scheduled").json()["scheduled"][0]["status"] == "cancelled"
