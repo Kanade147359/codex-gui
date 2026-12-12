@@ -884,6 +884,52 @@ def test_shutdown_preserves_unstarted_checkout(git_repo, make_manager):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("action", ["shutdown", "stop"])
+def test_stop_during_git_add_keeps_completed_checkout(git_repo, make_manager, monkeypatch, action):
+    from app.task_manager import git
+    first = make_manager()
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = git.create_worktree
+    calls = []
+
+    async def pause(repo, path, branch, sha):
+        calls.append(branch)
+        await original(repo, path, branch, sha)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(git, "create_worktree", pause)
+
+    async def scenario():
+        with launch_guard(first.settings.home, exclusive=True):
+            task = await first.create_task(repository=str(git_repo), prompt="ok")
+        tid = task["id"]
+        first._tick_queue()
+        await asyncio.wait_for(entered.wait(), 5)
+        if action == "stop":
+            await first.stop(tid)
+        shutdown = asyncio.create_task(first.shutdown())
+        await wait_for(lambda: tid in first._stop_requested and first._shutting_down)
+        release.set()
+        await shutdown
+        second = make_manager()
+        try:
+            second.recover()
+            waiting = second.get(tid)
+            assert not waiting["worktree_pending"] and waiting["retry_count"] == 0
+            assert waiting["status"] == ("queued" if action == "shutdown" else "stopped")
+            assert not waiting["codex_thread_id"]
+            second._tick_queue()
+            if action == "shutdown":
+                await wait_for(lambda: second.get(tid)["status"] == "completed")
+            else:
+                assert second.get(tid)["status"] == "stopped"
+            assert calls == [task["branch"]]
+        finally:
+            await second.shutdown()
+    asyncio.run(scenario())
+
+
 def test_stop_waiting_for_checkout_lock_is_terminal(git_repo, make_manager):
     m = make_manager(default_auto_retry=True)
 
@@ -939,12 +985,18 @@ def test_capacity_lost_while_waiting_for_checkout_lock(git_repo, make_manager, m
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("mismatch", [False, True, "initializing", "no_index"])
+@pytest.mark.parametrize("mismatch", [False, True, "initializing", "no_index", "redirect"])
 def test_completed_deferred_checkout_reconciles_without_recreating(git_repo, make_manager, monkeypatch, mismatch):
     from app.task_manager import git
     first = make_manager(default_auto_retry=True, default_max_retries=2, retry_backoff_seconds=(3600,))
     original = git.create_worktree
     calls = []
+    if mismatch == "redirect":
+        import subprocess
+        (git_repo / "nested").mkdir()
+        (git_repo / "nested/file").touch()
+        subprocess.check_call(["git", "-C", git_repo, "add", "nested/file"])
+        subprocess.check_call(["git", "-C", git_repo, "commit", "-qm", "add subdirectory"])
 
     async def crash(repo, path, branch, sha):
         calls.append(branch)
@@ -954,6 +1006,10 @@ def test_completed_deferred_checkout_reconciles_without_recreating(git_repo, mak
         if mismatch == "no_index":
             _, directory, _ = await git.run_git(path, "rev-parse", "--absolute-git-dir")
             (Path(directory.strip()) / "index").rename(Path(directory.strip()) / "index.lock")
+        if mismatch == "redirect":
+            (Path(path) / "nested").rename(Path(path) / "saved-dir")
+            (Path(path) / "nested").symlink_to(git_repo, target_is_directory=True)
+            await git.run_git(path, "add", "nested")
         (Path(path) / "saved.txt").write_text("preserve")
         raise asyncio.CancelledError()
 
@@ -961,7 +1017,8 @@ def test_completed_deferred_checkout_reconciles_without_recreating(git_repo, mak
 
     async def scenario():
         with launch_guard(first.settings.home, exclusive=True):
-            task = await first.create_task(repository=str(git_repo), prompt="ok")
+            task = await first.create_task(repository=str(git_repo), prompt="ok",
+                                           cwd_subdir="nested" if mismatch == "redirect" else "")
         tid = task["id"]
         first._tick_queue()
         await wait_for(lambda: tid not in first._jobs)

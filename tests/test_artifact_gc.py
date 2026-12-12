@@ -1377,6 +1377,42 @@ def test_legacy_unpaired_auto_delete_is_held_across_restarts(environment):
             reopened.close()
 
 
+@pytest.mark.parametrize("change", ["remove", "create", "configured", "config_path", "stable"])
+def test_git_exclusion_inputs_bound_to_claim(environment, monkeypatch, change):
+    _, _, root, now, task = environment
+    repo = Path(task["repository"])
+    rules = repo / ".git/info/exclude"
+    if change in ("configured", "config_path"):
+        rules = repo / "custom-ignore"
+        command("git", "config", "core.excludesFile", str(rules), cwd=root)
+    if change == "create":
+        rules.unlink(missing_ok=True)
+    else:
+        (root / ".gitignore").write_text("build/\n")
+        rules.write_text("target/\n")
+    output = cache(root, now)
+    probes = []
+
+    def probe(roots):
+        if not output.exists():
+            assert any(path.name == "tree" for path in roots)
+            probes.append(1)
+            if change == "config_path":
+                command("git", "config", "--unset", "core.excludesFile", cwd=root)
+            elif change != "stable":
+                rules.write_text("!target/\n")
+        return set(), False
+
+    monkeypatch.setattr(gc, "process_usage", probe)
+    report = _collection(environment).run(False)
+    assert probes
+    if change == "stable":
+        assert report["released_bytes"] >= 8192 and not output.exists()
+    else:
+        assert report["released_bytes"] == 0
+        assert (output / "debug/deps/libdemo.rlib").read_bytes() == b"x" * 8192
+
+
 @pytest.mark.parametrize("name", gc.KBUILD_MARKERS)
 def test_kbuild_marker_read_after_claim_preserves_objects(environment, monkeypatch, name):
     settings, db, root, now, _ = environment
