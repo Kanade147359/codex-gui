@@ -400,6 +400,19 @@ had settled. Its isolated database showed the predecessor still starting
 while the independent task had completed. The test now waits for stopped
 status and passed ten consecutive isolated runs.
 
+## Independent review of a050031
+
+Three failures in `e35e21d` cover two P2 findings. A real post-checkout
+hook can switch the branch or advance HEAD even when Git exits successfully.
+Both cases now preserve the unexpected checkout and stop before submission.
+A two-task capacity test consumes the free-space reserve after each Git add.
+Each verified checkout waits for renewed capacity without using a retry.
+Both tasks eventually run exactly once, with one checkout each.
+
+```sh
+python -m pytest -q tests/test_storage.py -k 'deferred_checkout_hook or capacity_lost_while_waiting'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

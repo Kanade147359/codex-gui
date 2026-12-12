@@ -82,6 +82,10 @@ Recovery verifies ordinary first launches on older queues as well. Autopilot
 can advance a prepared integration branch before dispatch.
 Tasks with dependencies re-resolve the ref and revalidate the selected working
 directory before checkout. The resolved commit is saved before Git starts.
+After a deferred checkout, registration, branch and commit must still match
+even if Git returned success. The GUI saves the verified checkout and checks
+space again. If Git used the remaining reserve, dispatch waits without a
+retry or a second checkout.
 After an interruption, an existing checkout is reused only if the registration,
 repository, path, branch and commit agree. A mismatch stops execution without
 resetting any files. Continuations preserve their thread and source changes.

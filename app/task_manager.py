@@ -944,7 +944,7 @@ class TaskManager:
                     if wt != worktree_path(self.settings.worktrees_dir, repo, task["id"]):
                         return Failure("git_invalid", recovery.NON_RETRYABLE, "unexpected pending worktree path")
                     if os.path.lexists(wt):
-                        if not task["checkout_pinned"] or not await git.matches_checkout(repo, wt, task["branch"], sha):
+                        if not task["checkout_pinned"]:
                             return Failure("git_invalid", recovery.NON_RETRYABLE, "pending worktree does not match checkout intent")
                     else:
                         with launch_guard(self.settings.home, exclusive=True) as acquired:
@@ -957,6 +957,10 @@ class TaskManager:
                             # verify the exact branch and resolved commit.
                             self.db.update_task(task["id"], base_sha=sha, checkout_pinned=1)
                             await git.create_worktree(repo, wt, task["branch"], sha)
+                    # A successful post-checkout hook can still change HEAD.
+                    # Require the same evidence for new and recovered checkouts.
+                    if not await git.matches_checkout(repo, wt, task["branch"], sha):
+                        return Failure("git_invalid", recovery.NON_RETRYABLE, "pending worktree does not match checkout intent")
                 except git.GitError as e:
                     return recovery.classify_git_error(str(e))
         elif verify_first:
@@ -989,6 +993,14 @@ class TaskManager:
             self.db.update_task(task["id"], worktree_pending=0, base_sha=sha, git_summary="clean",
                                 pending_turn=pending.to_json())
             log.add_system(f"worktree created: {wt} (branch {task['branch']}, base {task['base_ref']} {sha[:10]})")
+            # Git may have spent the remaining free space. Persist the verified
+            # checkout first so a storage wait never repeats worktree add.
+            with launch_guard(self.settings.home, exclusive=True) as acquired:
+                if not acquired:
+                    raise CheckoutDeferred("checkout gate busy")
+                space = self._storage_check(str(wt), exclude_task_id=task["id"])
+                if not space["can_start"]:
+                    raise CheckoutDeferred(space["reason"])
         return None
 
     async def _record_git_state(self, task: dict, log: TaskLog) -> None:
