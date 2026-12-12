@@ -786,15 +786,12 @@ function initTask() {
   const id = document.body.dataset.taskId;
   const images = window.ImageAttachments?.create($("#instruction"), $("#instruction-attachments"), "task:" + id);
   let task = null;
-  let offset = 0;
   let gitTab = "status";
-  let entryCount = 0;
   let stopping = false;
   let sending = false;
   let gateWorking = false;
   let contractLoaded = false;
   const logEl = $("#log");
-  const MAX_ROWS = 5000;
 
   function setMsg(text, isError) {
     const el = $("#action-msg");
@@ -1188,56 +1185,140 @@ function initTask() {
     try { renderUsage(await api("GET", `/api/tasks/${id}/usage`)); } catch (_) {}
   }
 
-  let followLog = true;
-  const latestBtn = $("#log-latest");
+  // One request at a time. The DOM is a contiguous byte range of this task's JSONL.
+  const latestBtn = $("#log-latest"), olderBtn = $("#log-older"), newerBtn = $("#log-newer");
+  const logError = $("#log-error");
+  const MAX_ROWS = 750;
+  let followLog = true, paused = false, reading = false, initialized = false;
+  let start = 0, offset = 0, logTimer;
+
+  function logControls() {
+    olderBtn.hidden = !start;
+    newerBtn.hidden = !paused;
+    latestBtn.hidden = followLog && !paused;
+    olderBtn.disabled = newerBtn.disabled = latestBtn.disabled = reading;
+  }
   logEl.addEventListener("scroll", () => {
-    followLog = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 30;
-    latestBtn.hidden = followLog;
+    followLog = !paused && logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 30;
+    logControls();
   });
-  latestBtn.addEventListener("click", () => {
-    followLog = true; logEl.scrollTop = logEl.scrollHeight; latestBtn.hidden = true;
-  });
-  function addEntries(entries) {
-    const oldTop = logEl.scrollTop;
-    const frag = document.createDocumentFragment();
-    for (const e of entries) {
-      const div = document.createElement("div");
-      const kind = e.stream === "stdout" ? (e.type === "raw" ? "raw" : "") : e.stream;
-      div.className = "entry " + kind + (/\/(agent_message|agentMessage)$/.test(e.type) ? " agent_message" : "") + (e.event ? " has-event" : "");
-      if (/commandExecution|command_execution|fileChange|file_change/.test(e.type)) div.classList.add("literal");
-      div.innerHTML = `<span class="ts">${esc(hms(e.ts))}</span><span class="type" title="${esc(e.type)}">${esc(e.type)}</span><span class="msg">${esc(e.message)}</span>`;
-      if (e.event) {
-        div.querySelector(".type").addEventListener("click", () => {
-          const next = div.querySelector("pre.raw-json");
-          if (next) { next.remove(); return; }
-          const pre = document.createElement("pre");
-          pre.className = "raw-json";
-          pre.textContent = JSON.stringify(e.event, null, 2);
-          div.querySelector(".msg").appendChild(pre);
-        });
-      }
-      frag.appendChild(div);
+
+  async function logRequest(view, cursor) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(`/api/tasks/${id}/log?view=${view}&offset=${cursor}`, { signal: controller.signal, cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
     }
-    logEl.appendChild(frag);
-    entryCount += entries.length;
-    let removedHeight = 0;
-    while (logEl.childElementCount > MAX_ROWS) {
-      removedHeight += logEl.firstElementChild.offsetHeight;
-      logEl.firstElementChild.remove();
-    }
-    $("#log-count").textContent = `(${entryCount} lines)`;
-    logEl.scrollTop = followLog ? logEl.scrollHeight : Math.max(0, oldTop - removedHeight);
-    latestBtn.hidden = followLog;
   }
 
-  async function pullLog() {
-    for (let i = 0; i < 20; i++) { // a burst may need several chunks
-      const data = await api("GET", `/api/tasks/${id}/log?offset=${offset}`);
-      if (data.offset === offset) return;
-      offset = data.offset;
-      addEntries(data.entries);
+  function logRow(e) {
+    const div = document.createElement("div");
+    div.dataset.start = e.start;
+    div.dataset.end = e.end;
+    const kind = e.stream === "stdout" ? (e.type === "raw" ? "raw" : "") : e.stream;
+    div.className = "entry " + kind + (/\/(agent_message|agentMessage)$/.test(e.type) ? " agent_message" : "") + (e.detail ? " has-event" : "");
+    if (/commandExecution|command_execution|fileChange|file_change/.test(e.type)) div.classList.add("literal");
+    div.innerHTML = `<span class="ts">${esc(hms(e.ts))}</span><span class="type" title="${esc(e.type)}">${esc(e.type)}</span><span class="msg">${esc(e.message)}</span>`;
+    if (e.detail) {
+      div.querySelector(".type").addEventListener("click", async () => {
+        const next = div.querySelector("pre.raw-json");
+        if (next) { next.remove(); return; }
+        const pre = document.createElement("pre");
+        pre.className = "raw-json";
+        pre.textContent = "Loading…";
+        div.querySelector(".msg").appendChild(pre);
+        try {
+          const data = await logRequest("entry", e.start);
+          const item = data.entries[0];
+          if (!item || data.offset !== e.end) throw new Error("Log entry changed");
+          if (pre.isConnected) pre.textContent = item.event == null ? item.message : JSON.stringify(item.event, null, 2);
+        } catch (err) {
+          pre.textContent = err.message;
+        }
+      });
+    }
+    return div;
+  }
+
+  function displayLog(view, data) {
+    const older = view === "older", tail = view === "tail";
+    if (!tail && (older ? data.offset !== start : data.start !== offset)) throw new Error("Log position changed");
+    if (!tail && !data.entries.length) return;
+    // Don't evict what the user is reading when a burst arrives.
+    if (!tail && !older && !paused && !followLog && logEl.childElementCount + data.entries.length > MAX_ROWS) {
+      paused = true;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const e of data.entries) frag.appendChild(logRow(e));
+    const previous = logEl.firstElementChild;
+    if (tail) {
+      logEl.replaceChildren(frag);
+      paused = false;
+      followLog = true;
+    } else if (older) {
+      logEl.prepend(frag);
+      followLog = false;
+    } else {
+      logEl.appendChild(frag);
+      if (paused) paused = data.more;
+    }
+    while (logEl.childElementCount > MAX_ROWS) {
+      if (older) paused = true;
+      (older ? logEl.lastElementChild : logEl.firstElementChild).remove();
+    }
+    start = Number(logEl.firstElementChild?.dataset.start || 0);
+    offset = Number(logEl.lastElementChild?.dataset.end || 0);
+    $("#log-count").textContent = `(${logEl.childElementCount} shown)`;
+    if (followLog) logEl.scrollTop = logEl.scrollHeight;
+    else if (older && previous) {
+      const added = previous.getBoundingClientRect().top - logEl.firstElementChild.getBoundingClientRect().top;
+      logEl.scrollTop = Math.max(0, added - logEl.clientHeight);
     }
   }
+
+  async function pullLog(view = initialized ? "newer" : "tail") {
+    if (reading) return;
+    clearTimeout(logTimer);
+    reading = true;
+    logControls();
+    let delay = task && BUSY.includes(task.status) ? 1000 : 4000;
+    try {
+      let data = await logRequest(view, view === "older" ? start : view === "tail" ? 0 : offset);
+      if (data.reset) {
+        view = "tail";
+        data = await logRequest(view, 0);
+      }
+      displayLog(view, data);
+      initialized = true;
+      if (view === "newer" && data.more && data.entries.length) delay = 50;
+      logError.hidden = true;
+    } catch (err) {
+      logError.textContent = "ログ取得失敗 " + err.message;
+      logError.hidden = false;
+      delay = 1000;
+    } finally {
+      reading = false;
+      logControls();
+      if (!paused) logTimer = setTimeout(() => pullLog(), delay);
+    }
+  }
+  olderBtn.addEventListener("click", () => pullLog("older"));
+  newerBtn.addEventListener("click", async () => {
+    await pullLog("newer");
+    logEl.scrollTop = logEl.scrollHeight;
+  });
+  latestBtn.addEventListener("click", () => {
+    if (paused) return pullLog("tail");
+    followLog = true;
+    logEl.scrollTop = logEl.scrollHeight;
+    logControls();
+  });
+  pullLog();
 
   function colorDiff(text) {
     return text.split("\n").map((l) => {
@@ -1442,7 +1523,6 @@ function initTask() {
       task = await api("GET", `/api/tasks/${id}`);
       renderTask();
       await loadSchedTasks();
-      await pullLog();
       const active = ACTIVE.includes(task.status);
       const now = Date.now();
       if (forceGit || (active && now - lastUsage > 3000) || (wasActive && !active) || lastUsage === 0) {

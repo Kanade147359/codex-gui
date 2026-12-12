@@ -407,6 +407,7 @@ class ClaudeProvider(ReviewProvider):
                     timeout=trusted_review_policy["review_timeout"],
                     on_start=started,
                     log_path=attempt.get("event_log"),
+                    json_stdout=True,
                 )
             finally:
                 self.processes.pop(attempt["id"], None)
@@ -428,7 +429,7 @@ class ClaudeProvider(ReviewProvider):
 
     def consume_events(self, output, version, candidate):
         try:
-            events = [structured_json(line) for line in output.splitlines() if line.strip()]
+            events = [structured_json(line) for line in output.split("\n") if line.strip()]
             if any(not isinstance(e, dict) for e in events):
                 raise ValueError()
         except (ValueError, RecursionError):
