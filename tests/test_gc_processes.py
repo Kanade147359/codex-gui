@@ -102,7 +102,7 @@ def test_all_build_reference_sources_protect_the_worktree(proc_tree, reference):
         (process / reference).unlink()
         (process / reference).symlink_to(path)
     elif reference == "fd":
-        (process / "fd" / "3").symlink_to(str(path) + " (deleted)")
+        _open_fd(process, "3", str(path) + " (deleted)", 2)
     elif reference == "maps":
         (process / "maps").write_text(f"1000-2000 r--p 00000000 00:00 1 {path}\n")
     else:
@@ -230,7 +230,7 @@ def test_noncanonical_foreign_bind_mount_still_protects_managed_root(proc_tree):
         f"3 1 {device} //worktree/// /data/ rw - ext4 /dev/test rw\n"
         "90 0 100:999 / / rw - overlay overlay rw\n"
     )
-    (process / "fd" / "3").symlink_to("/data/active.o")
+    _open_fd(process, "3", "/data/active.o", 3)
     report = processes.observe([root], uid, proc_root=proc)
     assert report["unknown"] is False and report["busy"] == [0]
 
@@ -300,7 +300,7 @@ def test_opaque_foreign_mount_with_active_reference_fails_closed(proc_tree):
         f"3 1 {device} C: /somewhere rw - 9p C: rw\n"
         "90 0 100:999 / / rw - overlay overlay rw\n"
     )
-    (process / "fd" / "3").symlink_to("/somewhere/source.rs")
+    _open_fd(process, "3", "/somewhere/source.rs", 3)
     result = processes.observe([root], uid, proc_root=proc)
     assert result["unknown"] is True
     assert result["errors"] == [{"pid": 42, "reason": "foreign_mountinfo_opaque_process_reference"}]
@@ -340,7 +340,7 @@ def test_foreign_mount_exposing_gc_root_not_busy_without_refs(proc_tree):
     snapshot = processes.observe([root], uid, proc_root=proc)
     assert snapshot["busy"] == [] and snapshot["unknown"] is False
     # A matching FD through that bind mount is actual usage.
-    (process / "fd" / "3").symlink_to("/container/build/active.rlib")
+    _open_fd(process, "3", "/container/build/active.rlib", 3)
     snapshot = processes.observe([root], uid, proc_root=proc)
     assert snapshot["busy"] == [0] and snapshot["unknown"] is False
 
@@ -383,7 +383,7 @@ def test_foreign_mount_ancestor_and_descendant_protect_gc_root(proc_tree, source
     # Visibility alone is not usage, independent of the mount's root.
     assert processes.observe([root], uid, proc_root=proc)["busy"] == []
     referenced = "/mount/worktree/active.o" if source == "/" else "/mount/active.o"
-    (process / "fd" / "3").symlink_to(referenced)
+    _open_fd(process, "3", referenced, 3)
     assert processes.observe([root], uid, proc_root=proc)["busy"] == [0]
 
 
@@ -419,7 +419,7 @@ def test_multiple_threads_all_checked_even_with_local_leader(proc_tree, leader_n
         (thread / "maps").write_text("")
         (thread / "environ").write_bytes(b"")
         if tid == 43:
-            (thread / "fd" / "3").symlink_to("/data/active.o")
+            _open_fd(thread, "3", "/data/active.o", 4)
     snapshot = processes.observe([root], uid, proc_root=proc)
     assert snapshot["busy"] == [0] and snapshot["unknown"] is False
 
@@ -941,7 +941,7 @@ def test_same_pid_namespace_different_mount_namespace_still_detects_fd(proc_tree
         f"3 1 {device} /worktree /builder rw - ext4 /dev/test rw\n"
         "90 0 100:999 / / rw - overlay overlay rw\n"
     )
-    (process / "fd" / "3").symlink_to("/builder/target/referenced.o")
+    _open_fd(process, "3", "/builder/target/referenced.o", 3)
     result = processes.observe([root], uid, proc_root=proc)
     assert result["busy"] == [0] and not result["unknown"]
 
@@ -974,6 +974,37 @@ def test_foreign_mount_alone_never_marks_idle_temp_directory_busy(proc_tree):
     assert result["busy"] == [] and not result["unknown"]
 
 
+def _open_fd(process, name, path, mount):
+    (process / "fd" / name).symlink_to(path)
+    (process / "fdinfo").mkdir(exist_ok=True)
+    (process / "fdinfo" / name).write_text(f"pos:\t0\nmnt_id:\t{mount}\nino:\t251\n")
+
+
+@pytest.mark.parametrize("reference", ["fd", "detached", "missing", "cwd", "exe", "maps"])
+def test_reference_obscured_by_overmount(proc_tree, reference):
+    proc, uid, root, add = proc_tree
+    process = add()
+    (process / "ns/mnt").unlink()
+    (process / "ns/mnt").symlink_to("mnt:[foreign]")
+    with (process / "mountinfo").open("a") as table:
+        table.write(f"4 2 8:99 / {root} rw - ext4 /dev/other rw\n")
+    path = root / "target/active"
+    if reference in ("cwd", "exe"):
+        (process / reference).unlink()
+        (process / reference).symlink_to(path)
+    elif reference == "maps":
+        (process / "maps").write_text(f"1000-2000 r--p 00000000 00:00 1 {path}\n")
+    else:
+        _open_fd(process, "3", path, 555 if reference == "detached" else 2)
+        if reference == "missing":
+            (process / "fdinfo/3").unlink()
+    result = processes.observe([root], uid, proc)
+    if reference in ("missing", "detached"):
+        assert result["unknown"]
+    else:
+        assert result["busy"] == [0]
+
+
 def test_same_namespace_bind_alias_requires_an_actual_reference(proc_tree):
     proc, uid, root, add = proc_tree
     process = add()
@@ -983,7 +1014,7 @@ def test_same_namespace_bind_alias_requires_an_actual_reference(proc_tree):
             stream.write(f"8 1 {device} /worktree /alias rw - ext4 /dev/test rw\n")
     idle = processes.observe([root], uid, proc_root=proc)
     assert idle["busy"] == [] and not idle["unknown"]
-    (process / "fd" / "8").symlink_to("/alias/active.o")
+    _open_fd(process, "8", "/alias/active.o", 8)
     active = processes.observe([root], uid, proc_root=proc)
     assert active["busy"] == [0] and not active["unknown"]
 

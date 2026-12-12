@@ -1194,7 +1194,7 @@ def test_review_cargo_reverse_reference(environment, kind, config):
 
 
 @pytest.mark.parametrize("kind", ["target", "scratch"])
-@pytest.mark.parametrize("via", ["link", "cargo"])
+@pytest.mark.parametrize("via", ["link", "cargo", "descendant"])
 def test_external_bind_reverse_reference(environment, tmp_path, monkeypatch, kind, via):
     settings, db, root, now, _ = environment
     other = _other_task(environment)
@@ -1206,7 +1206,11 @@ def test_external_bind_reverse_reference(environment, tmp_path, monkeypatch, kin
     (alias / path.name).mkdir(parents=True)
     mounts = [((8, 1), "/", "/"), ((8, 1), str(path.parent), str(alias))]
     monkeypatch.setattr(gc, "_mounts", lambda proc: mounts)
-    if via == "link":
+    if via == "descendant":
+        mounts[1] = ((8, 1), str(path.parent), str(alias / "project"))
+        (alias / "project").mkdir()
+        (other / "input").symlink_to(alias)
+    elif via == "link":
         (other / "input").symlink_to(alias / path.name)
     else:
         (other / ".cargo").mkdir()
@@ -1215,7 +1219,7 @@ def test_external_bind_reverse_reference(environment, tmp_path, monkeypatch, kin
     preview = service.run(True)
     report = service.run(False)
     assert path.is_dir() and report["released_bytes"] == 0 and preview["candidate_count"] == 0
-    mounts[1] = ((8, 1), str(tmp_path / "unrelated"), str(alias))
+    mounts[1] = ((8, 1), str(tmp_path / "unrelated"), mounts[1][2])
     assert service.run(False)["released_bytes"] > 0 and not path.exists()
 
 

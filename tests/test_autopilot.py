@@ -158,7 +158,8 @@ def test_T22_migration_preserves_legacy(db, settings):
 
 
 @pytest.mark.parametrize("blocked", ["gate", "storage"])
-def test_autopilot_retries_checkout_before_materializing(make_manager, git_repo, monkeypatch, blocked):
+@pytest.mark.parametrize("timing", ["during_launch", "before_claim"])
+def test_autopilot_retries_checkout_before_materializing(make_manager, git_repo, monkeypatch, blocked, timing):
     from contextlib import nullcontext
     from app.artifact_gc import launch_guard
     from app.autopilot.inputs import DIRECTORY
@@ -169,12 +170,18 @@ def test_autopilot_retries_checkout_before_materializing(make_manager, git_repo,
         try:
             identity = await register(ap, plan(git_repo))
             gate = launch_guard(m.settings.home, exclusive=True) if blocked == "gate" else nullcontext()
+            if timing == "during_launch":
+                ap.tick()
+                assert ap.jobs
             with gate, monkeypatch.context() as patch:
                 if blocked == "storage":
                     patch.setattr(m, "_storage_check", lambda *a, **kw: {"can_start": False})
-                ap.tick()
-                assert ap.jobs
-                await asyncio.gather(*ap.jobs.values())
+                if timing == "during_launch":
+                    await asyncio.gather(*ap.jobs.values())
+                else:
+                    for _ in range(3):
+                        ap.tick()
+                        assert not ap.jobs
                 node = ap.ledger.view(identity)["nodes"][0]
                 assert node["state"] == "pending" and not node["task_id"]
                 assert not m.db.list_tasks()
