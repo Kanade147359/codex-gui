@@ -199,6 +199,40 @@ def test_create_validates_dependencies(git_repo, make_manager):
     go(scenario())
 
 
+def test_dependency_revoked_after_thread_start_preserves_thread(git_repo, make_manager, fake_codex_state, monkeypatch):
+    m = make_manager(backend="app-server")
+
+    async def scenario():
+        try:
+            parent = await create(m, git_repo)
+            await wait_for(lambda: m.get(parent["id"])["task_outcome"] == "success")
+            observer = m.ctx.observer
+            threads = []
+
+            async def revoke(task, model):
+                if not threads:
+                    threads.append(m.get(task["id"])["codex_thread_id"])
+                    m.override_completion(parent["id"], "blocked", "hold", False)
+                return await observer(task, model)
+
+            monkeypatch.setattr(m.ctx, "observer", revoke)
+            child = await create(m, git_repo, "ok child", depends_on=[parent["id"]])
+            tid = child["id"]
+            await wait_for(lambda: threads and tid not in m._jobs)
+            assert threads[0] and m.get(tid)["status"] == "waiting_dependencies"
+            m.override_completion(parent["id"], "success", "reviewed", True)
+            m._evaluate_one(tid)
+            m._tick_queue()
+            await wait_for(lambda: m.get(tid)["status"] == "completed")
+            assert m.get(tid)["codex_thread_id"] == threads[0]
+            calls = [json.loads(line) for line in (fake_codex_state / "invocations.jsonl").read_text().splitlines()]
+            assert sum(c["method"] == "thread/start" for c in calls) == 2
+            assert sum(c["method"] == "turn/start" for c in calls) == 2
+        finally:
+            await m.shutdown()
+    go(scenario())
+
+
 def test_a_dependent_task_has_no_worktree_until_it_runs(git_repo, make_manager, tmp_path):
     m = make_manager()
 

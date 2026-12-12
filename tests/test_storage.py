@@ -264,6 +264,25 @@ def test_owned_temp_dry_run_and_collection_preserve_source_and_record(scratch):
 
 
 @pytest.mark.parametrize("consumer", ["gc", "launch"])
+def test_external_replacement_cannot_reuse_scratch_authority(scratch, consumer):
+    from app.build_environment import BuildEnvironment
+    collector, db, payload, marker = scratch
+    payload.rename(payload.parent.parent / "archived")
+    payload.mkdir()
+    foreign = payload / "foreign"
+    foreign.write_bytes(b"preserve")
+    record = json.loads(marker.read_text())
+    record.update(device=payload.stat().st_dev, inode=payload.stat().st_ino)
+    marker.write_text(json.dumps(record))
+    if consumer == "launch":
+        with pytest.raises(ValueError, match="ownership"):
+            BuildEnvironment(Settings(home=collector.home))._task_tmp(db.task)
+    else:
+        assert collector.collect(False, 5)["candidate_count"] == 0
+    assert foreign.read_bytes() == b"preserve"
+
+
+@pytest.mark.parametrize("consumer", ["gc", "launch"])
 def test_retired_scratch_cannot_authorize_reused_inode(scratch, consumer):
     from app.build_environment import BuildEnvironment
     collector, db, payload, marker = scratch
@@ -828,6 +847,34 @@ def test_legacy_retry_crash_after_checkout_keeps_dependency_gate(git_repo, make_
         finally:
             await second.shutdown()
 
+    asyncio.run(scenario())
+
+
+def test_shutdown_preserves_unstarted_checkout(git_repo, make_manager):
+    first = make_manager(default_auto_retry=True)
+
+    async def scenario():
+        with launch_guard(first.settings.home, exclusive=True):
+            task = await first.create_task(repository=str(git_repo), prompt="ok")
+        tid = task["id"]
+        async with first._repo_locks[task["repository"]]:
+            first._tick_queue()
+            await wait_for(lambda: first.get(tid)["status"] == "starting")
+            shutdown = asyncio.create_task(first.shutdown())
+            await wait_for(lambda: tid in first._stop_requested)
+        await shutdown
+        second = make_manager()
+        try:
+            second.recover()
+            waiting = second.get(tid)
+            assert waiting["status"] == "queued" and not waiting["claimed_by"]
+            assert waiting["worktree_pending"] and waiting["retry_count"] == 0
+            assert waiting["pending_turn"] == task["pending_turn"]
+            second._tick_queue()
+            await wait_for(lambda: second.get(tid)["status"] == "completed")
+            assert second.get(tid)["worktree"] == task["worktree"]
+        finally:
+            await second.shutdown()
     asyncio.run(scenario())
 
 
