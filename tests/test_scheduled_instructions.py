@@ -255,6 +255,41 @@ def test_legacy_scheduled_retry_respects_reservation(db, make_manager, tmp_path,
     go(scenario())
 
 
+@pytest.mark.parametrize("release", ["failed", "stopped"])
+def test_legacy_scheduled_retry_reclaims_released_reservation(db, make_manager, tmp_path, release):
+    first = make_manager()
+    row(db, "x", thread=THREAD, worktree=str(tmp_path))
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    first.tick()
+    db.set_status("x", "starting")
+    db.set_status("x", "retry_wait", pending_turn=json.dumps(
+        dict(prompt="integrate", resume_thread=THREAD, trigger="auto_retry")))
+    async def cancel():
+        if release == "failed":
+            await first.set_auto_retry("x", enabled=False)
+        else:
+            await first.stop("x")
+    go(cancel())
+    first._tick_scheduled()
+    assert st(db, sid) == "failed"
+    first.detach()
+    settle(db, "a", "running")
+    second = make_manager()
+    calls = []
+    second._launch = lambda tid, turn: calls.append(turn)
+
+    async def scenario():
+        await second.retry_task("x")
+        assert not calls and st(db, sid) == "running"
+        settle(db, "a", "completed")
+        second._tick_queue()
+        second._tick_queue()
+        assert len(calls) == 1 and calls[0].scheduled_id == sid and calls[0].resume_thread == THREAD
+        await second.shutdown()
+    go(scenario())
+
+
 @pytest.mark.parametrize("backend", ["exec", "app-server"])
 def test_shutdown_draining_gc_prevents_submission(db, make_manager, tmp_path, monkeypatch, backend):
     manager = make_manager(backend=backend)
@@ -292,8 +327,9 @@ def test_shutdown_draining_gc_prevents_submission(db, make_manager, tmp_path, mo
 
 @pytest.mark.parametrize("backend", ["exec", "app-server"])
 @pytest.mark.parametrize("explicit_stop", [False, True])
+@pytest.mark.parametrize("prepare_error", [False, True])
 def test_shutdown_before_scheduled_submission_keeps_reservation(db, make_manager, tmp_path, monkeypatch,
-                                                               backend, explicit_stop):
+                                                               backend, explicit_stop, prepare_error):
     import threading
     from app.artifact_gc import launch_guard
     first = make_manager(backend=backend)
@@ -308,6 +344,8 @@ def test_shutdown_before_scheduled_submission_keeps_reservation(db, make_manager
     def pause(task):
         entered.set()
         assert release.wait(5)
+        if prepare_error:
+            raise PermissionError("build preparation interrupted")
         return prepare(task)
 
     monkeypatch.setattr(first.build_environment, "prepare", pause)

@@ -856,6 +856,39 @@ def test_legacy_retry_crash_after_checkout_keeps_dependency_gate(git_repo, make_
     asyncio.run(scenario())
 
 
+def test_shutdown_drains_slow_unsubmitted_checkout(git_repo, make_manager, monkeypatch):
+    from app import task_manager
+    m = make_manager(default_auto_retry=False, stop_grace_seconds=0)
+    # Force the ordinary process drain deadline to expire before Git completes.
+    monkeypatch.setattr(task_manager, "READER_DRAIN_SECONDS", -5)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = task_manager.git.create_worktree
+    async def slow(*args):
+        entered.set()
+        await release.wait()
+        await original(*args)
+    monkeypatch.setattr(task_manager.git, "create_worktree", slow)
+
+    async def scenario():
+        with launch_guard(m.settings.home, exclusive=True):
+            task = await m.create_task(repository=str(git_repo), prompt="ok")
+        tid = task["id"]
+        m._tick_queue()
+        await asyncio.wait_for(entered.wait(), 5)
+        shutdown = asyncio.create_task(m.shutdown())
+        try:
+            await wait_for(lambda: tid in m._stop_requested)
+            await asyncio.sleep(0.1)
+            assert not shutdown.done()
+        finally:
+            release.set()
+            await shutdown
+            await wait_for(lambda: tid not in m._jobs)
+        assert m.get(tid)["status"] == "queued" and not m.get(tid)["worktree_pending"]
+        assert not m.get(tid)["claimed_by"] and m.get(tid)["retry_count"] == 0
+    asyncio.run(scenario())
+
+
 def test_shutdown_preserves_unstarted_checkout(git_repo, make_manager):
     first = make_manager(default_auto_retry=True)
 
