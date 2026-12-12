@@ -2431,6 +2431,9 @@ class TaskManager:
         else:
             out["uncached_input_tokens"] = row["input_tokens"] - row["cached_input_tokens"]
         out["cache_hit_rate"] = cache_hit_rate(row["input_tokens"], out["cached_input_tokens"])
+        write = row["cache_write_input_tokens"]
+        if write is not None and (out["uncached_input_tokens"] is None or not 0 <= write <= out["uncached_input_tokens"]):
+            out["cache_write_input_tokens"] = None
         reasoning = row["reasoning_output_tokens"]
         if reasoning is not None and not 0 <= reasoning <= row["output_tokens"]:
             out["reasoning_output_tokens"] = None

@@ -297,3 +297,15 @@ def test_api_offline_and_task_execution(settings, executable, git_repo):
         assert not data["enabled"] and data["interval_hours"] == 24
         assert data["status"] == "network_error"
         cli.fetch_latest.assert_not_awaited()
+
+
+@pytest.mark.parametrize("prefix", ["./bin:", ":"])
+def test_exec_search_depends_on_relative_path_before_match(db, executable, monkeypatch, prefix):
+    parent = Path(executable).parent
+    monkeypatch.setenv("PATH", prefix + str(parent))
+    service = CLIUpdates(db, "my-codex", "exec")
+    assert asyncio.run(service.check())["status"] == "relative_path"
+    cli.fetch_latest.assert_not_awaited()
+    monkeypatch.setenv("PATH", str(parent) + ":./bin")
+    service = CLIUpdates(db, "my-codex", "exec")
+    assert asyncio.run(service.check())["status"] == "available"

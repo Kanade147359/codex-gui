@@ -223,3 +223,17 @@ def test_quota_exhaustion_is_only_what_codex_says():
 def test_quota_error_kinds():
     assert is_quota_error("usageLimitExceeded") and is_quota_error("rateLimitExceeded")
     assert not is_quota_error("contextWindowExceeded") and not is_quota_error("other") and not is_quota_error(None)
+
+
+@pytest.mark.parametrize("write, expected", [(10, 10), (11, None), (101, None), (-1, None)])
+def test_cache_write_must_fit_remaining_input(write, expected):
+    from collections import defaultdict
+    from app.task_manager import TaskManager
+
+    usage = dict(input_tokens=100, output_tokens=1, cached_input_tokens=90, cache_write_input_tokens=write)
+    delta, _ = turn_delta(usage, None)
+    assert delta.get("cache_write_input_tokens") == expected
+    assert delta["cached_input_tokens"] == 90
+    view = TaskManager.present_turn(defaultdict(lambda: None, usage))
+    assert view["cache_write_input_tokens"] == expected
+    assert view["uncached_input_tokens"] == 10

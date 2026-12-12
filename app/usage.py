@@ -56,6 +56,9 @@ def turn_delta(total: dict, previous_total: Optional[dict]) -> tuple[dict, bool]
                     delta.pop(key)  # optional fields can express unknown
             else:
                 delta[key] = value
+    # Cache writes and hits occupy disjoint subsets of this turn's input.
+    if delta.get("cache_write_input_tokens", 0) > delta.get("input_tokens", 0) - delta.get("cached_input_tokens", 0):
+        delta.pop("cache_write_input_tokens", None)
     return delta, reset
 
 

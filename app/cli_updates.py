@@ -77,6 +77,18 @@ class CheckResult(BaseModel):
         return self
 
 
+def depends_on_cwd(command: str) -> bool:
+    if os.path.dirname(command):
+        return not os.path.isabs(command)
+    # An empty entry also searches the current working directory. Later relative
+    # entries are harmless if an absolute entry already resolves the executable.
+    entries = os.get_exec_path()
+    for index, directory in enumerate(entries):
+        if not os.path.isabs(directory):
+            return not index or not shutil.which(command, path=os.pathsep.join(entries[:index]))
+    return False
+
+
 def locate(command: str) -> tuple[str, str, str] | None:
     """Keep the launcher path for execution, follow symlinks for distribution detection."""
     found = shutil.which(command)
@@ -99,6 +111,7 @@ async def _version_output(proc: asyncio.subprocess.Process, reader: asyncio.Stre
         output.extend(chunk)
         if len(output) > VERSION_BYTES:
             raise ValueError("Unexpected CLI version size")
+    proc.stdin.close()  # EOF releases the group leader after all writers closed.
     await proc.wait()
     return output
 
@@ -115,7 +128,11 @@ async def installed_version(path: str) -> Version:
             transport, _ = await asyncio.get_running_loop().connect_read_pipe(
                 lambda: asyncio.StreamReaderProtocol(reader), pipe)
             proc = await asyncio.create_subprocess_exec(
-                path, "--version", start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
+                # Keep a session leader until EOF so a wrapper exiting before
+                # its helpers cannot leave an unowned process group on timeout.
+                # Pass the path as data, never interpolate it into shell source.
+                "/bin/sh", "-c", '"$1" --version </dev/null; rc=$?; exec 1>&-; read -r done; exit "$rc"',
+                "codex-version", path, start_new_session=True, stdin=asyncio.subprocess.PIPE,
                 stdout=writer, stderr=asyncio.subprocess.DEVNULL,
                 env={k: os.environ[k] for k in ("HOME", "PATH", "LANG", "CODEX_HOME") if k in os.environ})
         try:
@@ -182,7 +199,8 @@ class CLIUpdates:
         except ValidationError:
             self.result = CheckResult()
         # exec resolves ./codex relative to each task's cwd, which can differ from the GUI's.
-        if backend == "exec" and os.path.dirname(command) and not os.path.isabs(command):
+        self.per_task = backend == "exec"
+        if self.per_task and depends_on_cwd(command):
             self.result = CheckResult(status="relative_path", path=command)
         self._validating_cache = self.result.checked_at is not None
         self.wake = asyncio.Event()
@@ -269,6 +287,9 @@ class CLIUpdates:
 
     async def _refresh(self):
         if self.result.status == "relative_path":
+            return
+        if self.per_task and await asyncio.to_thread(depends_on_cwd, self.command):
+            self.result = CheckResult(status="relative_path", path=self.command)
             return
         result = CheckResult()
         try:

@@ -195,3 +195,15 @@ def test_slow_network_cleanup_cannot_block_shutdown_or_publish_late(db, monkeypa
         assert cli.CACHE_KEY not in db.get_settings("cli_updates.")
 
     asyncio.run(scenario())
+
+
+def test_timeout_stops_same_group_pipe_holder_after_wrapper_exits(tmp_path, monkeypatch):
+    path = tmp_path / "wrapper"
+    marker = tmp_path / "survived"
+    path.write_text(f"#!/bin/sh\n(sleep 1 && touch '{marker}') &\nexit 0\n")
+    path.chmod(0o755)
+    monkeypatch.setattr(cli, "CLI_TIMEOUT", .35)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(cli.installed_version(str(path)))
+    time.sleep(1)
+    assert not marker.exists()
