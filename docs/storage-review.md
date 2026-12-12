@@ -177,6 +177,21 @@ python -m pytest -q tests/test_storage.py tests/test_scheduled_instructions.py \
   -k 'scheduled_dependency_revoked or claimed_scheduled_instruction or waiting_for_checkout_lock or completed_deferred_checkout'
 ```
 
+## Independent review of 4b30608
+
+Six cases in `9ecd341` reproduced two P1 and two P2 issues. Recovery rejects
+an initializing Git registration or missing index. A retired owner record
+cannot authorize collection or launch against a replacement directory.
+A terminal prerequisite failure releases an unstarted scheduled reservation.
+Manual retry of a failed launch reclaims the instruction before execution.
+The retry test sets up the prerequisite before recording launches so the
+recorder sees only the scheduled target.
+
+```sh
+python -m pytest -q tests/test_storage.py tests/test_scheduled_instructions.py \
+  -k 'retired_scratch or claimed_scheduled_terminal or scheduled_manual_retry or completed_deferred_checkout'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

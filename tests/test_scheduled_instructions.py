@@ -245,11 +245,11 @@ def test_scheduled_manual_retry_reclaims_failed_launch(db, make_manager, tmp_pat
     db.set_status("x", "failed", status_detail="authentication failed")
     m.tick()
     assert st(db, sid) == "failed"
+    settle(db, "a", "running")  # Advance this fixture before installing the launch recorder.
     starts = []
     m._launch = lambda tid, turn: starts.append((turn.prompt, turn.resume_thread))
 
     async def scenario():
-        settle(db, "a", "running")
         await m.retry_task("x")
         assert st(db, sid) == "running" and not starts
         settle(db, "a", "completed")

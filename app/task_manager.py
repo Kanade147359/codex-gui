@@ -91,6 +91,7 @@ class _Turn:
     attachment_ids: list[str] = field(default_factory=list)
     first_launch: bool = False  # still waiting for first execution, including checkout retries
     scheduled_launch: bool = False
+    scheduled_id: Optional[int] = None
 
     def requires_dependencies(self):
         return (self.trigger == "initial" or self.first_launch) and not self.ignore_dependencies
@@ -104,7 +105,7 @@ class _Turn:
                            "kind": self.kind, "trigger": self.trigger, "service_tier": self.service_tier,
                            "started": self.started, "fresh_ok": self.fresh_ok, "ignore_dependencies": self.ignore_dependencies,
                            "attachment_ids": self.attachment_ids, "first_launch": self.first_launch,
-                           "scheduled_launch": self.scheduled_launch})
+                           "scheduled_launch": self.scheduled_launch, "scheduled_id": self.scheduled_id})
 
     @classmethod
     def from_json(cls, raw: Optional[str]) -> Optional["_Turn"]:
@@ -118,7 +119,8 @@ class _Turn:
                    d.get("trigger") or "instruction", d.get("service_tier"), bool(d.get("started")), bool(d.get("fresh_ok")),
                    ignore_dependencies=bool(d.get("ignore_dependencies")), attachment_ids=d.get("attachment_ids") or [],
                    first_launch=bool(d.get("first_launch")),
-                   scheduled_launch=bool(d.get("scheduled_launch") or d.get("trigger") == "scheduled_instruction"))
+                   scheduled_launch=bool(d.get("scheduled_launch") or d.get("trigger") == "scheduled_instruction"),
+                   scheduled_id=d.get("scheduled_id"))
 
 
 class TaskError(Exception):
@@ -1028,7 +1030,7 @@ class TaskManager:
         return _Turn(turn.prompt, resume_thread=thread, trigger=trigger, service_tier=turn.service_tier,
                      fresh_ok=bool(thread) and (turn.fresh_ok or turn.resume_thread is None),
                      attachment_ids=list(turn.attachment_ids),
-                     scheduled_launch=turn.scheduled_launch,
+                     scheduled_launch=turn.scheduled_launch, scheduled_id=turn.scheduled_id,
                      first_launch=turn.first_launch or turn.trigger == "initial", ignore_dependencies=turn.ignore_dependencies)
 
     def _mark_started(self, task_id: str, turn: _Turn) -> None:
@@ -1863,9 +1865,13 @@ class TaskManager:
                             "retrying again needs confirmation", 409, "over_limit")
         turn = self._turn_of(task, trigger)
         try:
-            self.db.set_status(task["id"], "queued", pid=None, proc_identity=None, exit_code=None, finished_at=None,
-                               status_detail="", pending_turn=turn.to_json(), claimed_by=None, claimed_at=None,
-                               next_retry_at=None, last_retry_at=timestamp())
+            fields = dict(pid=None, proc_identity=None, exit_code=None, finished_at=None,
+                          status_detail="", pending_turn=turn.to_json(), claimed_by=None, claimed_at=None,
+                          next_retry_at=None, last_retry_at=timestamp())
+            if turn.scheduled_launch:
+                self.db.retry_scheduled(task, turn.scheduled_id, turn.prompt, fields)
+            else:
+                self.db.set_status(task["id"], "queued", **fields)
         except InvalidTransition as e:
             raise TaskError(f"task changed meanwhile: {e}", 409) from e
         self._dispatch(task["id"])
@@ -2066,7 +2072,7 @@ class TaskManager:
         if not self._storage_check(task["worktree"])["can_start"]:
             return False
         turn = _Turn(row["prompt"], resume_thread=thread, trigger="scheduled_instruction", service_tier=row["service_tier"],
-                     attachment_ids=json.loads(row["attachment_ids"]))
+                     attachment_ids=json.loads(row["attachment_ids"]), scheduled_launch=True, scheduled_id=row["id"])
         try:
             if not self.db.claim_scheduled(row["id"], self._queue_fields(turn), thread,
                     on_claim=lambda connection:self.autopilot.queue_owner_turn(task,turn,{},_connection=connection,_scheduled=True)):
@@ -2091,6 +2097,10 @@ class TaskManager:
             return  # The turn finished; its managed validation/independent acceptance is still pending.
         if task is None:
             self.db.finish_scheduled(row["id"], "failed", "the target task no longer exists")
+        elif task["status"] == "queued" and not task["claimed_by"]:
+            turn = self._pending_turn(task)
+            if turn.scheduled_launch and turn.scheduled_id in (None, row["id"]):
+                self.db.block_unstarted_scheduled(row["id"], task)
         elif task["status"] == "completed":
             self.db.finish_scheduled(row["id"], "completed" if task["task_outcome"] == "success" else "failed",
                                     "" if task["task_outcome"] == "success" else task["outcome_reason"])

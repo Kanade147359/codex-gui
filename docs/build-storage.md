@@ -82,6 +82,10 @@ resetting any files. Continuations preserve their thread and source changes.
 Scheduled instructions wait for storage before claiming the thread. If admission
 changes after the claim, the instruction retains its thread reservation and its
 own prerequisites are checked again before execution.
+A terminal prerequisite failure blocks an unstarted instruction and releases
+the reservation. Manual retry after a pre-launch failure reclaims the same
+instruction on the original thread. Interrupted Git registrations that still
+carry a lock, lack an index or have missing tracked files require manual review.
 The GUI and Storage page remain available while tasks wait. A separate 32 MiB
 startup check provides a useful diagnostic before SQLite initializes WAL/SHM.
 
@@ -115,6 +119,11 @@ retains its scratch. Open the excluded items in Storage, match the task ID,
 path, device and inode to the record under `tmp/owners`, and verify there are
 no remaining consumers before deciding separately how to archive the files.
 Do not recreate a missing worktree or change owner records to force collection.
+Before purging scratch, GC marks the verified owner record as retired and
+flushes it to disk. Reusing the directory inode cannot reactivate a retired
+record. A later launch can create a fresh record only if the path is absent.
+If retirement or deletion was interrupted, preserve any remaining files and
+review them manually before making that name available again.
 Bare Git metadata is retained as well. Existing `/tmp` and `/run/shm` directories
 are never adopted or deleted by this feature.
 

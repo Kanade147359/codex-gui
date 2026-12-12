@@ -118,7 +118,8 @@ class BuildEnvironment:
             raise ValueError("task temporary directory is a symlink")
         if path.exists():
             info = path.stat()
-            if not path.is_dir() or record is None or record.get("device") != info.st_dev or record.get("inode") != info.st_ino:
+            if (not path.is_dir() or record is None or "retired" in record
+                    or record.get("device") != info.st_dev or record.get("inode") != info.st_ino):
                 raise ValueError("existing temporary directory has no matching ownership record")
             return path
         path.mkdir(mode=0o700)

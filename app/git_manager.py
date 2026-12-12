@@ -69,7 +69,16 @@ async def matches_checkout(repo, path: Path, branch: str, sha: str) -> bool:
         return False
     _, listing, _ = await run_git(repo, "worktree", "list", "--porcelain", "-z")
     expected = [f"worktree {path}", f"HEAD {sha}", f"branch refs/heads/{branch}"]
-    if not any(entry.split("\0")[:3] == expected for entry in listing.split("\0\0")):
+    # A locked/initializing or prunable registration is not a finished checkout.
+    if not any(entry.rstrip("\0").split("\0") == expected for entry in listing.split("\0\0")):
+        return False
+    _, directory, _ = await run_git(path, "rev-parse", "--absolute-git-dir")
+    index = Path(directory.strip()) / "index"
+    if index.is_symlink() or not index.is_file() or (index.parent / "index.lock").exists():
+        return False
+    # Refuse missing tracked files. Never repair or reset the user's files.
+    _, missing, _ = await run_git(path, "ls-files", "--deleted", "-z")
+    if missing:
         return False
     _, common, _ = await run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     _, actual, _ = await run_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")

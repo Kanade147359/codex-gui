@@ -142,7 +142,7 @@ class TemporaryCollector:
             finally:
                 os.close(fd)
             identity = path.stat()
-            if (not isinstance(owner, dict) or owner.get("version") != 1 or not task
+            if (not isinstance(owner, dict) or owner.get("version") != 1 or "retired" in owner or not task
                     or owner.get("task_id") != task["id"] or owner.get("task_id") != path.name
                     or owner.get("worktree") != task["worktree"] or owner.get("path") != str(path)
                     or owner.get("device") != identity.st_dev or owner.get("inode") != identity.st_ino):

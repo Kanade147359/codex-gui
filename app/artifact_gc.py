@@ -789,6 +789,31 @@ class RemovalPlan:
             if not plain_path(marker) or self.owner_signature(marker.lstat()) != signature:
                 raise ValueError("invalid_temp_owner")
 
+    def retire_owner(self):
+        """Invalidate scratch authority durably before its directory inode can be freed."""
+        if self.owner is None:
+            return
+        marker, signature = self.owner
+        self.check_protection()
+        # Update the verified descriptor only. Replacing a pathname here
+        # could overwrite a different record created during the claim.
+        fd = os.open(marker, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if self.owner_signature(info) != signature or info.st_nlink != 1:
+                raise ValueError("invalid_temp_owner")
+            raw = os.read(fd, 16385).rstrip()
+            suffix = b', "retired": true}'
+            if not raw.endswith(b"}") or len(raw) + len(suffix) > 16384:
+                raise ValueError("invalid_temp_owner")
+            if os.pwrite(fd, suffix, len(raw) - 1) != len(suffix):
+                raise ValueError("incomplete_temp_retirement")
+            os.fsync(fd)
+            self.owner = marker, self.owner_signature(os.fstat(fd))
+            self.check_protection()
+        finally:
+            os.close(fd)
+
     @staticmethod
     def owner_signature(info):
         # Reading the marker can itself update its access time.
@@ -1023,6 +1048,7 @@ def collect_verified(db, tasks, days, plan, root, identity, claim):
                     raise ValueError("changed_during_claim")
                 plan.check_protection()
                 plan.verify(path, os.stat("tree", dir_fd=staging, follow_symlinks=False))
+            plan.retire_owner()
             _walk_plan(staging, path, plan, staging, location / "entry", entry="tree")
             return True
         except BaseException:

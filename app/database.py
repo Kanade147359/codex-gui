@@ -1113,12 +1113,64 @@ class Database:
         self._notify(row["task_id"], SCHEDULED_IDLE_TASK_STATUS, "queued")
         return True
 
+    def retry_scheduled(self, task, sid, prompt, fields):
+        """A manual retry before turn start reuses the exact instruction and thread."""
+        if set(fields) - set(TASK_COLUMNS) or task["status"] not in ("failed", "stopped"):
+            raise InvalidTransition("invalid scheduled retry")
+        task_id = task["id"]
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if sid is None:  # A pending turn saved before instruction IDs were recorded.
+                last = self._conn.execute("""SELECT id, prompt FROM scheduled_instructions
+                    WHERE task_id = ? AND started_at IS NOT NULL ORDER BY started_at DESC, id DESC LIMIT 1""",
+                    (task_id,)).fetchone()
+                if not last or last["prompt"] != prompt:
+                    raise InvalidTransition("scheduled instruction not found")
+                sid = last["id"]
+            reservation = self._conn.execute("""UPDATE scheduled_instructions
+                SET status = 'running', finished_at = NULL, blocked_reason = ''
+                WHERE id = ? AND task_id = ? AND prompt = ? AND status IN ('failed','running')
+                AND NOT EXISTS (SELECT 1 FROM scheduled_instructions
+                    WHERE task_id = ? AND status = 'running' AND id != ?)""",
+                (sid, task_id, prompt, task_id, sid))
+            if reservation.rowcount != 1:
+                raise InvalidTransition("scheduled reservation changed")
+            assignments = ", ".join(f"{key} = ?" for key in fields)
+            changed = self._conn.execute(f"""UPDATE tasks SET status = 'queued', {assignments}
+                WHERE id = ? AND status = ? AND codex_thread_id = ? AND pending_turn = ?""",
+                [*fields.values(), task_id, task["status"], task["codex_thread_id"], task["pending_turn"]])
+            if changed.rowcount != 1:
+                raise InvalidTransition("task changed during scheduled retry")
+        self._notify(task_id, task["status"], "queued")
+
+    def block_unstarted_scheduled(self, sid, task):
+        """A final dependency failure releases the thread without reporting success."""
+        reason = "Scheduled instruction blocked before launch by a failed prerequisite."
+        try:
+            with self._lock, self._conn:
+                blocked = self._conn.execute(f"""UPDATE scheduled_instructions SET status = 'blocked',
+                    finished_at = ?, blocked_reason = ? WHERE id = ? AND task_id = ? AND status = 'running'
+                    AND {_si_deps_failed('scheduled_instructions')}""", (now_iso(), reason, sid, task["id"]))
+                if not blocked.rowcount:
+                    return
+                idle = self._conn.execute("""UPDATE tasks SET status = 'completed', finished_at = ?,
+                    task_outcome = 'blocked', outcome_reason = ?, status_detail = ?, pending_turn = NULL
+                    WHERE id = ? AND status = 'queued' AND claimed_by IS NULL AND pending_turn = ?""",
+                    (now_iso(), reason, reason, task["id"], task["pending_turn"]))
+                if not idle.rowcount:
+                    raise _Rollback()
+        except _Rollback:
+            return
+        self._notify(task["id"], "queued", "completed")
+
     def finish_scheduled(self, sid: int, status: str, reason: str = "") -> bool:
         """running -> completed | failed (the outcome of the turn the instruction started). True if this call did it."""
         if status not in ("completed", "failed"):
             raise ValueError(f"bad final status: {status}")
-        cur = self._execute("UPDATE scheduled_instructions SET status = ?, finished_at = ?, blocked_reason = ? "
-                            "WHERE id = ? AND status = 'running'", (status, now_iso(), reason, sid))
+        cur = self._execute("""UPDATE scheduled_instructions SET status = ?, finished_at = ?, blocked_reason = ?
+            WHERE id = ? AND status = 'running' AND NOT EXISTS (SELECT 1 FROM tasks t
+                WHERE t.id = scheduled_instructions.task_id AND t.status NOT IN ('completed','failed','stopped'))""",
+            (status, now_iso(), reason, sid))
         return cur.rowcount == 1
 
     def cancel_scheduled(self, sid: int) -> bool:
