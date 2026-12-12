@@ -30,21 +30,33 @@ def turn_delta(total: dict, previous_total: Optional[dict]) -> tuple[dict, bool]
     """(usage of this turn, total_was_not_cumulative).
 
     `previous_total` is the last reported total of the same thread (None for its first turn).
-    A drop in input or output indicates a reset. Subset counters can disappear or reset
-    independently, especially across model changes. They must never reset the whole thread.
+    Input and output reset independently. Subset counters can disappear or reset across
+    model changes. A recovered cumulative subset must fit within its per-turn parent.
     """
-    if not previous_total:
-        return dict(total), False
-    delta = {k: v - previous_total.get(k, 0) for k, v in total.items()}
-    if delta.get("input_tokens", 0) < 0 or delta.get("output_tokens", 0) < 0:
-        return dict(total), True
-    for key in OPTIONAL_KEYS:
-        if key not in previous_total or delta.get(key, 0) < 0:
-            delta.pop(key, None)  # unknown for this turn, retain the new baseline in total_json
-    if delta.get("cached_input_tokens", 0) < 0:
-        # The required cache-read column cannot be NULL. Do not credit unverifiable hits.
-        delta["cached_input_tokens"] = 0
-    return delta, False
+    previous = previous_total or {}
+    delta = dict(total)
+    reset = False
+    for parent, subsets in (("input_tokens", ("cached_input_tokens", "cache_write_input_tokens")),
+                            ("output_tokens", ("reasoning_output_tokens",))):
+        if parent not in total:
+            continue
+        baseline = previous
+        if total[parent] < previous.get(parent, 0):
+            baseline = {}
+            reset = True
+        delta[parent] -= baseline.get(parent, 0)
+        for key in subsets:
+            if key not in total:
+                continue
+            value = total[key] - baseline.get(key, 0)
+            if (baseline and key not in baseline) or not 0 <= value <= delta[parent]:
+                if key == "cached_input_tokens":
+                    delta[key] = 0  # required DB field, never credit unverifiable hits
+                else:
+                    delta.pop(key)  # optional fields can express unknown
+            else:
+                delta[key] = value
+    return delta, reset
 
 
 def cache_hit_rate(input_tokens: Optional[int], cached_input_tokens: Optional[int]) -> Optional[float]:
