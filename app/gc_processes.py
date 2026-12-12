@@ -189,9 +189,14 @@ def _process_paths(proc, environment):
             continue
         # A path can now be covered by another mount. The open description
         # still belongs to the mount recorded by the kernel in fdinfo.
-        mount = _fd_mount_id(proc / "fdinfo" / fd.name)
-        if os.readlink(fd) != target:
-            raise ValueError("unmapped_process_reference")
+        try:
+            mount = _fd_mount_id(proc / "fdinfo" / fd.name)
+            if os.readlink(fd) != target:
+                mount = None
+        except FileNotFoundError:
+            # Flag the snapshot as incomplete without losing evidence from
+            # cwd or another descriptor when this FD closes mid-read.
+            mount = None
         descriptors.add((target.removesuffix(" (deleted)"), mount))
     mappings = {}
     for line in _read(proc / "maps").splitlines():

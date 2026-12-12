@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app import storage
 from app.artifact_gc import launch_guard
+from app.build_environment import BuildEnvironment
 from app.config import Settings
 from app.main import create_app
 from app.storage import GIB, StorageGuard, TemporaryCollector, WAIT_PREFIX
@@ -233,17 +234,11 @@ class TemporaryDB:
 def scratch(tmp_path, monkeypatch):
     now = time.time() + 10 * storage.DAY
     monkeypatch.setattr(storage.time, "time", lambda: now)
-    payload = tmp_path / "tmp" / "tasks" / "task-1"
-    payload.mkdir(parents=True)
-    owners = tmp_path / "tmp" / "owners"
-    owners.mkdir()
     wt = tmp_path / "worktrees" / "repo" / "task-1"
     wt.mkdir(parents=True)
-    info = payload.stat()
-    owner = dict(version=1, task_id="task-1", worktree=str(wt), path=str(payload),
-                 device=info.st_dev, inode=info.st_ino)
-    marker = owners / "task-1.json"
-    marker.write_text(json.dumps(owner))
+    build = BuildEnvironment(Settings(home=tmp_path))
+    payload = build._task_tmp(dict(id="task-1", worktree=str(wt)))
+    marker = build.owner_root / "task-1.json"
     (payload / "temporary.bin").write_bytes(b"x" * 8192)
     task = dict(id="task-1", worktree=str(wt), status="completed", task_outcome="success",
                 finished_at=storage.iso(now - 6 * storage.DAY), completion_contract="{}")
@@ -263,9 +258,24 @@ def test_owned_temp_dry_run_and_collection_preserve_source_and_record(scratch):
     assert not payload.exists() and marker.exists() and source.read_text() == "keep"
 
 
+def test_generationless_scratch_requires_manual_review(scratch):
+    collector, db, payload, marker = scratch
+    record = json.loads(marker.read_text())
+    (payload / (".codex-gui-owner-" + record.pop("generation"))).unlink()
+    marker.write_text(json.dumps(dict(record, version=1)))
+    assert collector.collect(False, 5)["candidate_count"] == 0
+    build = BuildEnvironment(Settings(home=collector.home))
+    with pytest.raises(ValueError, match="ownership"):
+        build._task_tmp(db.task)
+    archive = payload.parent.parent / "saved"
+    payload.rename(archive)
+    assert build._task_tmp(db.task) == payload
+    assert json.loads(marker.read_text())["version"] == 2
+    assert (archive / "temporary.bin").read_bytes() == b"x" * 8192
+
+
 @pytest.mark.parametrize("consumer", ["gc", "launch"])
 def test_external_replacement_cannot_reuse_scratch_authority(scratch, consumer):
-    from app.build_environment import BuildEnvironment
     collector, db, payload, marker = scratch
     payload.rename(payload.parent.parent / "archived")
     payload.mkdir()
@@ -284,7 +294,6 @@ def test_external_replacement_cannot_reuse_scratch_authority(scratch, consumer):
 
 @pytest.mark.parametrize("consumer", ["gc", "launch"])
 def test_retired_scratch_cannot_authorize_reused_inode(scratch, consumer):
-    from app.build_environment import BuildEnvironment
     collector, db, payload, marker = scratch
     assert collector.collect(False, 5)["items"][0]["deleted"]
     payload.mkdir()
@@ -670,18 +679,15 @@ def test_pressure_gc_accepts_saved_utc_suffix_on_python310(make_manager, monkeyp
 
 def test_scratch_preview_shares_a_single_reverse_inventory(scratch, monkeypatch):
     from app import artifact_gc
-    collector, db, payload, owner = scratch
+    collector, db, payload, _ = scratch
+    build = BuildEnvironment(Settings(home=collector.home))
     tasks = [db.task]
     for name in ("two", "three"):
-        other = payload.parent / name
-        other.mkdir()
-        (other / "payload").write_bytes(b"abc")
         wt = Path(db.task["worktree"]).parent / name
         wt.mkdir()
         tasks.append(dict(db.task, worktree=str(wt), id=name))
-        record = dict(json.loads(owner.read_text()), worktree=str(wt), id=name,
-                      task_id=name, path=str(other), inode=other.stat().st_ino)
-        (owner.parent / f"{name}.json").write_text(json.dumps(record))
+        other = build._task_tmp(tasks[-1])
+        (other / "payload").write_bytes(b"abc")
     (Path(tasks[0]["worktree"]) / "consumer").symlink_to(other / "payload")
     monkeypatch.setattr(db, "gc_tasks", lambda: tasks)
     calls = []

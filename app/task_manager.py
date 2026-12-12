@@ -159,6 +159,7 @@ class TaskManager:
         self._active_turns: dict[str, dict] = {}   # task id -> {"thread", "turn"} of the turn being run (app-server)
         self._completion_locks: dict[str, asyncio.Lock] = {}
         self._stop_requested: set[str] = set()
+        self._shutdown_checkouts: set[str] = set()
         self._stop_deadline: dict[str, float] = {}
         self._repo_locks: dict[str, asyncio.Lock] = {}
         self._shutting_down = False
@@ -787,6 +788,7 @@ class TaskManager:
                 self._procs.pop(task_id, None)
                 self._active_turns.pop(task_id, None)
                 self._stop_requested.discard(task_id)
+                self._shutdown_checkouts.discard(task_id)
                 self._guard_stops.pop(task_id, None)
                 self._stop_deadline.pop(task_id, None)
                 self._attempts.pop(task_id, None)
@@ -800,16 +802,22 @@ class TaskManager:
         if not turn.requires_dependencies() or self.db.dependencies_ready(task_id):
             return False
         task = self.get(task_id)
+        if turn.thread_id and not turn.resume_thread:
+            turn.resume_thread = turn.thread_id
+            turn.fresh_ok = True  # thread/start succeeded but no instruction was submitted
         if self.db.transition(task_id, task["status"], "waiting_dependencies", claimed_by=None, claimed_at=None,
+                              pending_turn=turn.to_json(),
                               status_detail="Waiting for dependencies to succeed."):
             log.add_system("dependency success was revoked before execution; waiting again")
             self._end_attempt(task_id, "dependency_wait", turn)
         return True
 
     def _requeue_start(self, task_id, turn, log, result, detail):
-        if task_id in self._stop_requested:
-            self._settle(task_id, log, turn, "interrupted" if self._shutting_down else "stopped")
+        if task_id in self._stop_requested and task_id not in self._shutdown_checkouts:
+            self._settle(task_id, log, turn, "stopped")
             return
+        if task_id in self._shutdown_checkouts:
+            detail = "Waiting to resume checkout after shutdown."
         self._end_attempt(task_id, result, turn)
         if self.get(task_id)["status"] == "queued":
             self.db.release_claim(task_id)
@@ -1177,7 +1185,7 @@ class TaskManager:
 
         queue = client.subscribe(thread_id)
         observer = await self.ctx.observer(task, model)
-        if turn.scheduled_launch and self._pause_for_dependencies(task_id, turn, log):
+        if self._pause_for_dependencies(task_id, turn, log):
             client.unsubscribe(thread_id)
             return
         turn_tier = turn.service_tier or task["service_tier"]
@@ -1724,6 +1732,12 @@ class TaskManager:
         for task_id in list(self._jobs):
             task = self.db.get_task(task_id)
             if task and task["status"] in ACTIVE_STATUSES:
+                if task["worktree_pending"] and task_id not in self._stop_requested:
+                    if task["status"] == "queued":
+                        self._jobs[task_id].cancel()
+                        self.db.release_claim(task_id)
+                        continue
+                    self._shutdown_checkouts.add(task_id)
                 try:
                     await self.stop(task_id)
                 except TaskError:

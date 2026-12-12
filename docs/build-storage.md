@@ -119,6 +119,16 @@ retains its scratch. Open the excluded items in Storage, match the task ID,
 path, device and inode to the record under `tmp/owners`, and verify there are
 no remaining consumers before deciding separately how to archive the files.
 Do not recreate a missing worktree or change owner records to force collection.
+New scratch directories contain an empty private `.codex-gui-owner-<nonce>`
+file matching the version 2 sidecar. Both launch and GC require that proof
+alongside device, inode, path, worktree and task identity. This prevents
+accidental reuse after external deletion and inode recycling. A same-UID
+writer that deliberately copies the proof or edits both sides is outside
+this guarantee. Preserve the proof when clearing temporary contents.
+An existing version 1 directory or missing proof requires manual review.
+After stopping all consumers, inspect and archive the entire directory
+outside the managed roots. A subsequent launch can create a new generation
+at the vacant path without adopting old contents.
 Before purging scratch, GC marks the verified owner record as retired and
 flushes it to disk. Reusing the directory inode cannot reactivate a retired
 record. A later launch can create a fresh record only if the path is absent.

@@ -192,6 +192,25 @@ python -m pytest -q tests/test_storage.py tests/test_scheduled_instructions.py \
   -k 'retired_scratch or claimed_scheduled_terminal or scheduled_manual_retry or completed_deferred_checkout'
 ```
 
+## Independent review of 4c55d4b
+
+Test-only commit `49eedd9` reproduced two P1 issues and a P2 shutdown
+issue. Both GC and launch now require proof of the scratch generation
+inside the directory. The app-server checks first-launch dependencies
+after thread preparation and saves the thread for resumption if it must
+wait. Shutdown releases an unstarted checkout for the next GUI instance.
+An explicit Stop remains terminal.
+
+The same commit reproduced a descriptor closing during observation.
+The snapshot stays incomplete while other evidence of use remains visible.
+With a child starting in the observed directory, 9 of 160 probes missed
+that evidence before the change and zero of 160 missed it afterwards.
+
+```sh
+python -m pytest -q tests/test_storage.py tests/test_dependencies.py tests/test_gc_processes.py \
+  -k 'inherited_unmapped or external_replacement_cannot or generationless_scratch or shutdown_preserves_unstarted or dependency_revoked_after_thread or stop_waiting_for_checkout'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

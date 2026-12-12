@@ -77,15 +77,21 @@ def test_owned_tmp_is_stable_and_can_be_recreated_after_gc(build_setup):
     path = Path(first["build_env"]["TMPDIR"])
     marker = build.owner_root / "task-a.json"
     record = json.loads(marker.read_text())
-    assert record == dict(version=1, task_id="task-a", worktree=original["worktree"], path=str(path),
+    proof, = path.iterdir()
+    token = proof.name.removeprefix(".codex-gui-owner-")
+    assert proof.name == ".codex-gui-owner-" + token and len(bytes.fromhex(token)) == 16
+    assert proof.read_bytes() == b""
+    assert record == dict(version=2, generation=token, task_id="task-a", worktree=original["worktree"], path=str(path),
                           device=path.stat().st_dev, inode=path.stat().st_ino)
     (path / "keep").write_text("running task output")
     assert build.prepare(original)["build_env"] == first["build_env"]
     assert (path / "keep").read_text() == "running task output"
     (path / "keep").unlink()
+    proof.unlink()
     path.rmdir()  # The collector may delete the payload while retaining the ownership record.
     build.prepare(original)
     assert json.loads(marker.read_text())["inode"] == path.stat().st_ino
+    assert json.loads(marker.read_text())["generation"] != token
     assert str(build.owner_root) not in first["build_writable_roots"]
 
 

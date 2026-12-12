@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -37,6 +38,19 @@ SCCACHE_CONFIG = b"# Codex GUI managed local cache; no distributed compiler conf
 MANAGED_VARIABLES = frozenset({"TMPDIR", "TMP", "TEMP", "CARGO_INCREMENTAL", "RUSTC_WRAPPER",
                               "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_SERVER_UDS",
                               "SCCACHE_CLIENT_SIDE", "SCCACHE_CONF", "CCACHE_DIR", "CCACHE_MAXSIZE", "PATH"})
+
+
+def matches_scratch_generation(path, record):
+    """A stale sidecar can match a recycled inode. Require the original payload's nonce too."""
+    token = record.get("generation")
+    if record.get("version") != 2 or not isinstance(token, str) or not re.fullmatch("[a-f0-9]{32}", token):
+        return False
+    try:
+        proof = (path / (".codex-gui-owner-" + token)).lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(proof.st_mode) and proof.st_nlink == 1 and proof.st_size == 0
+            and proof.st_uid == os.getuid() and stat.S_IMODE(proof.st_mode) == 0o600)
 
 
 class BuildEnvironment:
@@ -111,20 +125,32 @@ class BuildEnvironment:
         path = self.tmp_root / task_id
         owner = self.owner_root / f"{task_id}.json"
         record = self._read_record(owner)
-        expected = {"version": 1, "task_id": task_id, "worktree": str(worktree), "path": str(path)}
-        if record is not None and any(record.get(key) != value for key, value in expected.items()):
+        expected = {"task_id": task_id, "worktree": str(worktree), "path": str(path)}
+        if record is not None and (record.get("version") not in (1, 2)
+                                   or any(record.get(key) != value for key, value in expected.items())):
             raise ValueError("temporary directory ownership does not match the task")
         if path.is_symlink():
             raise ValueError("task temporary directory is a symlink")
         if path.exists():
             info = path.stat()
             if (not path.is_dir() or record is None or "retired" in record
-                    or record.get("device") != info.st_dev or record.get("inode") != info.st_ino):
+                    or record.get("device") != info.st_dev or record.get("inode") != info.st_ino
+                    or not matches_scratch_generation(path, record)):
                 raise ValueError("existing temporary directory has no matching ownership record")
             return path
         path.mkdir(mode=0o700)
-        info = path.stat()
-        expected.update(device=info.st_dev, inode=info.st_ino)
+        directory = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(directory)
+            token = secrets.token_hex(16)
+            proof = os.open(".codex-gui-owner-" + token, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                            0o600, dir_fd=directory)
+            os.close(proof)
+            expected.update(version=2, device=info.st_dev, inode=info.st_ino, generation=token)
+            if not os.path.samestat(info, path.lstat()) or not matches_scratch_generation(path, expected):
+                raise ValueError("temporary directory ownership changed during creation")
+        finally:
+            os.close(directory)
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", dir=self.owner_root, prefix=f".{task_id}.",
@@ -136,9 +162,8 @@ class BuildEnvironment:
         except Exception:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-            # Only our just-created, still-empty directory may be removed on failure.
-            if not path.is_symlink() and path.stat().st_ino == info.st_ino:
-                path.rmdir()
+            # An unpublished generation stays ineligible. Never clean up
+            # through a name that may already denote another directory.
             raise
         return path
 

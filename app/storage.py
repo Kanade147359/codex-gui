@@ -15,6 +15,7 @@ from pathlib import Path
 from .artifact_gc import (DATABASE_SUFFIXES, DAY, SOURCE_SUFFIXES, TERMINAL, check_mounts, check_removal_path,
                           RemovalPlan, Scanner, collect_verified, has_keep, iso, overlaps, plain_path, process_usage,
                           remove_verified, sqlite_header, task_times)
+from .build_environment import matches_scratch_generation
 
 GIB = 1024 ** 3
 WAIT_PREFIX = "Waiting for storage: "
@@ -142,10 +143,11 @@ class TemporaryCollector:
             finally:
                 os.close(fd)
             identity = path.stat()
-            if (not isinstance(owner, dict) or owner.get("version") != 1 or "retired" in owner or not task
+            if (not isinstance(owner, dict) or "retired" in owner or not task
                     or owner.get("task_id") != task["id"] or owner.get("task_id") != path.name
                     or owner.get("worktree") != task["worktree"] or owner.get("path") != str(path)
-                    or owner.get("device") != identity.st_dev or owner.get("inode") != identity.st_ino):
+                    or owner.get("device") != identity.st_dev or owner.get("inode") != identity.st_ino
+                    or not matches_scratch_generation(path, owner)):
                 raise ValueError("invalid_temp_owner")
             row["identity"] = [identity.st_dev, identity.st_ino]
             if identity.st_uid != os.getuid():
