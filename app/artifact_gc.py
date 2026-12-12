@@ -121,6 +121,24 @@ def git(root, *args):
     return result.stdout.decode(errors="surrogateescape").strip()
 
 
+def git_inputs(root):
+    """Collect both per-worktree and shared inputs to Git's ignore decisions."""
+    config_home = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    default = Path(config_home) / "git/ignore"
+    try:
+        index, exclude, common = map(Path, git(root, "rev-parse", "--path-format=absolute",
+                                               "--git-path", "index", "--git-path", "info/exclude",
+                                               "--git-common-dir").splitlines())
+        configured = git(root, "config", "--path", "--default", str(default), "--get", "core.excludesFile")
+    except subprocess.SubprocessError as error:
+        raise ValueError("git_check_failed") from error
+    paths = (index, exclude, common / "config", index.parent / "config.worktree",
+             index.parent / "gitdir", index.parent / "commondir", Path(configured))
+    if not index.is_file() or not all(p.is_absolute() and plain_path(p) for p in paths):
+        raise ValueError("unverified_git_inputs")
+    return paths
+
+
 def sqlite_header(path, info):
     """Recognize SQLite independently of the filename. Read only the magic bytes."""
     magic = b"SQLite format 3\0"
@@ -289,6 +307,7 @@ class ReferenceInventory:
         self.links = {}
         self.custom_configs = set()
         self.outputs = {}
+        self.git_sources = {}
         self.mounts = None
         self.mapped = {}
 
@@ -355,6 +374,9 @@ class ReferenceInventory:
     def validate(self, *, claimed=None, changed_parents=()):
         if self.mounts is not None and self.mounts != _mounts(Path("/proc/self")):
             raise ValueError("reference_mounts_changed")
+        for root, expected in self.git_sources.items():
+            if git_inputs(root) != expected:
+                raise ValueError("git_inputs_changed")
         for path, expected in self.sources.items():
             if claimed is not None and path.is_relative_to(claimed):
                 continue
@@ -595,8 +617,10 @@ class Scanner:
                 plan.probe = self.probe
                 plan.roots = {Path(w["path"]) for w in row["worktrees"]}
                 for repository in plan.roots:
-                    index = Path(git(repository, "rev-parse", "--absolute-git-dir")) / "index"
-                    plan.inventory.watch(index)
+                    inputs = git_inputs(repository)
+                    plan.inventory.git_sources[repository] = inputs
+                    for source in inputs:
+                        plan.inventory.watch(source)  # absence is evidence too
             repository = Path(row["worktrees"][-1]["path"])
             # Ignore rules are necessary, never sufficient, evidence. Never delete tracked/modified source.
             relative = str(path.relative_to(repository))
@@ -771,6 +795,7 @@ class RemovalPlan:
                 and self.protected == other.protected and self.roots == other.roots
                 and self.inventory is not None and other.inventory is not None
                 and self.inventory.sources == other.inventory.sources
+                and self.inventory.git_sources == other.inventory.git_sources
                 and self.inventory.links == other.inventory.links
                 and self.inventory.mounts == other.inventory.mounts
                 and self.inventory.outputs == other.inventory.outputs

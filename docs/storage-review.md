@@ -211,6 +211,21 @@ python -m pytest -q tests/test_storage.py tests/test_dependencies.py tests/test_
   -k 'inherited_unmapped or external_replacement_cannot or generationless_scratch or shutdown_preserves_unstarted or dependency_revoked_after_thread or stop_waiting_for_checkout'
 ```
 
+## Independent review of 3987409
+
+Test-only commits `e1bc9ff` and `f0b3c79` reproduced eight cases covering
+two P1 and one P2 finding. Build GC watches shared Git exclusion rules,
+including initially absent files and changes to the configured global path.
+A stable rule still permits collection. Checkout recovery and launch check
+the actual working directory even after a queued restart. Shutdown during
+Git creation preserves the completed checkout and queues its first turn.
+An explicit Stop wins over a subsequent shutdown.
+
+```sh
+python -m pytest -q tests/test_storage.py tests/test_artifact_gc.py \
+  -k 'git_exclusion_inputs or stop_during_git_add or completed_deferred_checkout'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

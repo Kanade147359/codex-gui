@@ -43,7 +43,7 @@ from .procinfo import process_identity, same_process
 from .recovery import NO_THREAD_NOTE, RECOVERY_PROMPT, Failure
 from .scheduler import Scheduler
 from . import ctx_config, ctx_guard, efficiency, recovery
-from .ctx_manager import ContextFeatures, check_subdir_in_ref, task_cwd
+from .ctx_manager import ContextFeatures, check_subdir, check_subdir_in_ref, task_cwd
 from .usage import (
     REQUIRED_KEYS, cache_hit_rate, context_status, dumps, extract_usage, is_quota_error, parse_rate_limits,
     parse_token_usage, quota_exhausted, turn_delta,
@@ -95,6 +95,11 @@ class _Turn:
 
     def requires_dependencies(self):
         return (self.trigger == "initial" or self.first_launch) and not self.ignore_dependencies
+
+    def preserve_prepared_thread(self):
+        if self.thread_id and not self.resume_thread:
+            self.resume_thread = self.thread_id
+            self.fresh_ok = True  # thread/start succeeded but no instruction was submitted
 
     def message(self) -> dict:
         return dict(prompt=self.prompt, attachment_ids=self.attachment_ids, kind=self.trigger)
@@ -802,9 +807,7 @@ class TaskManager:
         if not turn.requires_dependencies() or self.db.dependencies_ready(task_id):
             return False
         task = self.get(task_id)
-        if turn.thread_id and not turn.resume_thread:
-            turn.resume_thread = turn.thread_id
-            turn.fresh_ok = True  # thread/start succeeded but no instruction was submitted
+        turn.preserve_prepared_thread()
         if self.db.transition(task_id, task["status"], "waiting_dependencies", claimed_by=None, claimed_at=None,
                               pending_turn=turn.to_json(),
                               status_detail="Waiting for dependencies to succeed."):
@@ -817,12 +820,27 @@ class TaskManager:
             self._settle(task_id, log, turn, "stopped")
             return
         if task_id in self._shutdown_checkouts:
-            detail = "Waiting to resume checkout after shutdown."
+            detail = "Waiting to resume first launch after shutdown."
         self._end_attempt(task_id, result, turn)
         if self.get(task_id)["status"] == "queued":
             self.db.release_claim(task_id)
         else:
-            self.db.transition(task_id, "starting", "queued", claimed_by=None, claimed_at=None, status_detail=detail)
+            fields = {}
+            if turn.thread_id:
+                turn.preserve_prepared_thread()
+                fields["pending_turn"] = turn.to_json()
+            self.db.transition(task_id, "starting", "queued", claimed_by=None, claimed_at=None,
+                               status_detail=detail, **fields)
+
+    def _cancel_before_launch(self, task_id, turn, log):
+        if task_id not in self._stop_requested:
+            return False
+        if task_id in self._shutdown_checkouts:
+            self._requeue_start(task_id, turn, log, "shutdown", "")
+        else:
+            interrupted = self._shutting_down and not turn.first_launch
+            self._settle(task_id, log, turn, "interrupted" if interrupted else "stopped")
+        return True
 
     async def _prepare(self, task_id: str, log: TaskLog, turn: _Turn) -> bool:
         """Before Codex is started: the worktree must exist (a waiting task gets it now), and before a retry its state is
@@ -847,6 +865,8 @@ class TaskManager:
         if failure:
             log.add_system(f"cannot start: {failure.message}")
             self._settle(task_id, log, turn, "failed", failure=failure)
+            return False
+        if self._cancel_before_launch(task_id, turn, log):
             return False
         from .autopilot.providers import ProviderFailure
         try:
@@ -912,6 +932,19 @@ class TaskManager:
                             await git.create_worktree(repo, wt, task["branch"], sha)
                 except git.GitError as e:
                     return recovery.classify_git_error(str(e))
+        if task["worktree_removed"] or not os.path.isdir(task["worktree"]):
+            return Failure("worktree_missing", recovery.NON_RETRYABLE,
+                           "the worktree no longer exists; it is not recreated automatically")
+        # A recovered or requeued checkout may contain staged changes since
+        # Git finished. Validate its actual cwd before accepting it.
+        try:
+            root = Path(task["worktree"])
+            if root.resolve(strict=True) != root:
+                raise ValueError("the worktree path has been redirected")
+            check_subdir(task["worktree"], task["cwd_subdir"])
+        except (ValueError, OSError, RuntimeError) as error:
+            return Failure("git_invalid", recovery.NON_RETRYABLE, str(error))
+        if task["worktree_pending"]:
             # Persist the inferred state even for a legacy retry. A restart
             # after checkout can no longer infer it from worktree_pending.
             pending = self._pending_turn(task)
@@ -919,10 +952,6 @@ class TaskManager:
             self.db.update_task(task["id"], worktree_pending=0, base_sha=sha, git_summary="clean",
                                 pending_turn=pending.to_json())
             log.add_system(f"worktree created: {wt} (branch {task['branch']}, base {task['base_ref']} {sha[:10]})")
-            return None
-        if task["worktree_removed"] or not os.path.isdir(task["worktree"]):
-            return Failure("worktree_missing", recovery.NON_RETRYABLE,
-                           "the worktree no longer exists; it is not recreated automatically")
         return None
 
     async def _record_git_state(self, task: dict, log: TaskLog) -> None:
@@ -1074,8 +1103,7 @@ class TaskManager:
             self._settle(task["id"], log, turn, "failed", failure=Failure(
                 "build_environment", recovery.NON_RETRYABLE, str(error)[:500]))
             return None
-        if task["id"] in self._stop_requested:
-            self._settle(task["id"], log, turn, "interrupted" if self._shutting_down else "stopped")
+        if self._cancel_before_launch(task["id"], turn, log):
             return None
         if self._pause_for_dependencies(task["id"], turn, log):
             return None
@@ -1185,7 +1213,7 @@ class TaskManager:
 
         queue = client.subscribe(thread_id)
         observer = await self.ctx.observer(task, model)
-        if self._pause_for_dependencies(task_id, turn, log):
+        if self._cancel_before_launch(task_id, turn, log) or self._pause_for_dependencies(task_id, turn, log):
             client.unsubscribe(thread_id)
             return
         turn_tier = turn.service_tier or task["service_tier"]
@@ -1732,7 +1760,8 @@ class TaskManager:
         for task_id in list(self._jobs):
             task = self.db.get_task(task_id)
             if task and task["status"] in ACTIVE_STATUSES:
-                if task["worktree_pending"] and task_id not in self._stop_requested:
+                if (task_id not in self._stop_requested and task["status"] in ("queued", "starting")
+                        and (task["worktree_pending"] or self._pending_turn(task).first_launch)):
                     if task["status"] == "queued":
                         self._jobs[task_id].cancel()
                         self.db.release_claim(task_id)

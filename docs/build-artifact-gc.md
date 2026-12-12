@@ -133,8 +133,11 @@ below referenced directories. A change to the mapping during verification
 invalidates the plan.
 
 The collector binds the file list, device and inode, ownership, times, keep
-locations, Git index and reference sources to an in-memory plan. It requires
-two matching plans. Two short SQLite write reservations protect the rename
+locations, Git index and reference sources to an in-memory plan. Git inputs
+include worktree and shared configuration, `.gitignore`, the common
+`info/exclude` and the effective `core.excludesFile` or default ignore
+file. Creating a previously absent exclusion file invalidates the plan.
+The collector requires two matching plans. Two short SQLite write reservations protect the rename
 and the decision to purge. Recursive walks, process observation and physical
 deletion run outside the database lock. The launch gate stays held.
 Both collectors check the 16-byte SQLite signature even on files with no
