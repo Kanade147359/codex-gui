@@ -129,8 +129,8 @@ Cargo metadata reads require no-atime support so a preview cannot extend
 retention. On Linux, reverse links and configured paths are compared by
 device and filesystem-relative path as well as by resolved name. This covers
 external bind aliases in the observer's mount namespace, including mounts
-below referenced directories. A change to the
-mapping during verification invalidates the plan.
+below referenced directories. A change to the mapping during verification
+invalidates the plan.
 
 The collector binds the file list, device and inode, ownership, times, keep
 locations, Git index and reference sources to an in-memory plan. It requires
@@ -150,13 +150,17 @@ deletion run outside the database lock. The launch gate stays held.
    observer compares PID membership, start times, UIDs, thread membership,
    mount namespaces and mount tables across the observation. A clean exit can
    trigger one fresh scan. Churn, missing evidence and busy roots stop removal.
-   File descriptors use the kernel's `fdinfo` mount ID. An inherited descriptor
-   on an unlisted mount blocks deletion. For cwd, executable and mapped files
-   the probe includes paths on covered mounts under a newer mount.
+   File descriptors, working directories and executables use the kernel's
+   `fdinfo` mount ID. An inherited descriptor or working directory on an
+   unlisted mount blocks deletion. The local observer verifies device and
+   inode for mappings on relevant filesystems. A privileged observer uses
+   kernel `map_files` links and never resolves caller-provided map paths.
+   The probe also considers underlying mounts covered by newer mounts.
    The 4,096-root transport limit applies only to the optional helper. Larger
    local scans still require complete visibility.
 4. Check the staged inventory, original parent, remaining siblings, keep
-   markers, owner record and reverse-reference evidence. A task, pending input
+   markers, Kbuild marker access times, owner record and reverse-reference
+   evidence. A task, pending input
    or settings change committed during verification vetoes the purge. Once
    the second reservation ends, the original name is absent and later requests
    cannot recover the retired data. Only the detached tree can be purged.

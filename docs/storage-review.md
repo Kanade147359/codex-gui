@@ -120,6 +120,21 @@ python -m pytest -q tests/test_gc_processes.py tests/test_artifact_gc.py tests/t
   -k 'obscured_by_overmount or inherited_unmapped or external_bind_reverse or retries_checkout_before'
 ```
 
+## Independent review of b828a5d
+
+Nine cases in `4e40c4e` reproduced one P1 and two P2 issues. Detached
+mounts backing a cwd, executable or memory mapping can outlive their visible
+mountpoint. The observer requires evidence of the backing object. Kbuild
+marker reads that change access time during the claim veto the purge.
+Persistent directory layout and permission errors fail a turn without
+consuming retries on either backend. Other I/O failures retain the existing
+recovery policy.
+
+```sh
+python -m pytest -q tests/test_gc_processes.py tests/test_artifact_gc.py tests/test_storage.py \
+  -k 'marker_read_after or detached_backing_mount or invalid_build_directory'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

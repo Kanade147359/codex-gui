@@ -579,7 +579,10 @@ class Scanner:
                 if kbuild_source(kbuild_root, owner) != self._kbuild_sources[kbuild_root]:
                     reasons.append("unconfirmed_kbuild_artifact")
                 for name in KBUILD_MARKERS:
-                    info = (kbuild_root / name).stat()
+                    marker = kbuild_root / name
+                    info = marker.lstat()
+                    if plan is not None:
+                        plan.markers[marker] = plan.signature(info)
                     last.extend((info.st_atime, info.st_mtime, info.st_ctime))
             elif path in self._kbuild_sources:
                 reasons.append("protected_kbuild_output")
@@ -721,12 +724,13 @@ class RemovalPlan:
         self.inventory = None
         self.probe = None
         self.protected = set()
+        self.markers = {}
         self.roots = set()
         self.claimed = False
         self.staging = None
 
     def matches(self, other):
-        return (self.entries == other.entries and self.owner == other.owner
+        return (self.entries == other.entries and self.owner == other.owner and self.markers == other.markers
                 and self.protected == other.protected and self.roots == other.roots
                 and self.inventory is not None and other.inventory is not None
                 and self.inventory.sources == other.inventory.sources
@@ -740,6 +744,9 @@ class RemovalPlan:
             raise ValueError("artifact_path_reused")
         if not self.protected or any(has_keep(directory) for directory in self.protected):
             raise ValueError("explicit_keep")
+        for marker, signature in self.markers.items():
+            if self.signature(marker.lstat()) != signature:
+                raise ValueError("kbuild_marker_changed")
         if self.owner is not None:
             marker, signature = self.owner
             if not plain_path(marker) or self.owner_signature(marker.lstat()) != signature:

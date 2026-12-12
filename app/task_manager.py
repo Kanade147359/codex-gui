@@ -11,6 +11,7 @@ started exactly once however often the scheduler looks at it. An unexpected stop
 instruction in the same worktree and the same Codex thread (see recovery.py); the user's Stop never is.
 """
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -1000,7 +1001,11 @@ class TaskManager:
     async def _prepare_build_task(self, task: dict, log: TaskLog, turn: _Turn) -> Optional[dict]:
         try:
             prepared = await asyncio.to_thread(self.build_environment.prepare, task)
-        except ValueError as error:
+        except (ValueError, OSError) as error:
+            if isinstance(error, OSError) and error.errno not in {
+                    errno.EACCES, errno.EPERM, errno.EEXIST, errno.EISDIR, errno.ENOTDIR,
+                    errno.EROFS, errno.ELOOP, errno.ENAMETOOLONG}:
+                raise
             self._settle(task["id"], log, turn, "failed", failure=Failure(
                 "build_environment", recovery.NON_RETRYABLE, str(error)[:500]))
             return None

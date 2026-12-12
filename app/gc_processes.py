@@ -144,6 +144,22 @@ def _host_mount_roots(roots, mounts):
 
 
 
+def _fd_mount_id(path):
+    ids = re.findall(rb"^mnt_id:\s*([0-9]+)$", _read(path), re.MULTILINE)
+    if len(ids) != 1:
+        raise ValueError("unmapped_process_reference")
+    return ids[0]
+
+
+def _magic_mount_id(link):
+    """Pin the kernel object behind a procfs magic link, without opening it for I/O."""
+    fd = os.open(link, os.O_PATH | os.O_CLOEXEC)
+    try:
+        return _fd_mount_id(Path("/proc/self/fdinfo") / str(fd))
+    finally:
+        os.close(fd)
+
+
 def _process_paths(proc, environment):
     """Snapshot only path references for one thread; no content is returned.
 
@@ -151,9 +167,19 @@ def _process_paths(proc, environment):
     mappings, and compiler output environment paths. The target process's
     mountpoint names are not interchangeable with the host's path strings.
     """
-    cwd = os.readlink(proc / "cwd").removesuffix(" (deleted)")
-    refs = {cwd, os.readlink(proc / "exe").removesuffix(" (deleted)")}
     descriptors = set()
+    refs = set()
+    for name in ("cwd", "exe"):
+        link = proc / name
+        target = os.readlink(link)
+        mount = _magic_mount_id(link)
+        if os.readlink(link) != target:
+            raise ValueError("unmapped_process_reference")
+        path = target.removesuffix(" (deleted)")
+        if name == "cwd":
+            cwd = path
+        refs.add(path)
+        descriptors.add((path, mount))
     for fd in (proc / "fd").iterdir():
         try:
             target = os.readlink(fd)
@@ -163,15 +189,20 @@ def _process_paths(proc, environment):
             continue
         # A path can now be covered by another mount. The open description
         # still belongs to the mount recorded by the kernel in fdinfo.
-        info = _read(proc / "fdinfo" / fd.name)
-        ids = re.findall(rb"^mnt_id:\s*([0-9]+)$", info, re.MULTILINE)
-        if len(ids) != 1 or os.readlink(fd) != target:
+        mount = _fd_mount_id(proc / "fdinfo" / fd.name)
+        if os.readlink(fd) != target:
             raise ValueError("unmapped_process_reference")
-        descriptors.add((target.removesuffix(" (deleted)"), ids[0]))
+        descriptors.add((target.removesuffix(" (deleted)"), mount))
+    mappings = {}
     for line in _read(proc / "maps").splitlines():
         fields = line.split(None, 5)
         if len(fields) == 6 and fields[5].startswith(b"/"):
-            refs.add(os.fsdecode(fields[5]).removesuffix(" (deleted)"))
+            path = os.fsdecode(fields[5]).removesuffix(" (deleted)")
+            refs.add(path)
+            major, minor = fields[3].split(b":")
+            if not re.fullmatch(rb"[0-9a-f]+-[0-9a-f]+", fields[0]):
+                raise ValueError("unmapped_process_reference")
+            mappings[(path, (int(major, 16), int(minor, 16)), int(fields[4]))] = fields[0].decode()
     for value in _read(proc / "environ").split(b"\0"):
         if value.startswith(ENV_PATHS):
             ref = os.fsdecode(value.split(b"=", 1)[1])
@@ -179,7 +210,7 @@ def _process_paths(proc, environment):
                 absolute = os.path.join(cwd, ref)
                 environment.add(absolute)
                 refs.add(os.path.normpath(absolute))
-    return {path for path in refs if path.startswith("/")}, descriptors
+    return {path for path in refs if path.startswith("/")}, descriptors, mappings
 
 
 def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
@@ -214,7 +245,21 @@ def _observe_threads(proc, identity, mapped, busy, local_namespace, root_count):
         observed[thread] = namespace, fingerprints[namespace]
         mounts, by_id = mounts_by_namespace[namespace]
         environment = set()
-        references, descriptors = _process_paths(thread, environment)
+        references, descriptors, mappings = _process_paths(thread, environment)
+        for (path, device, inode), region in mappings.items():
+            if device not in mapped:
+                continue
+            # A lazy unmount can make maps report a path relative to the
+            # detached mount. Confirm the kernel identity in the process view.
+            # A privileged observer never resolves caller-controlled paths.
+            if os.geteuid() == 0:
+                descriptors.add((path, _magic_mount_id(thread / "map_files" / region)))
+            else:
+                if ".." in Path(path).parts:
+                    raise ValueError("unmapped_process_reference")
+                info = (thread / "root" / path.lstrip("/")).stat()
+                if ((os.major(info.st_dev), os.minor(info.st_dev)) != device or info.st_ino != inode):
+                    raise ValueError("unmapped_process_reference")
         unresolved = False
         for raw in environment:
             # Only the unprivileged local observer may resolve environment

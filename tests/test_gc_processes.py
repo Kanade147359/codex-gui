@@ -16,7 +16,7 @@ from app import gc_processes as processes
 
 
 @pytest.fixture
-def proc_tree(tmp_path):
+def proc_tree(tmp_path, monkeypatch):
     proc = tmp_path / "proc"
     (proc / "1").mkdir(parents=True)
     (proc / "1" / "comm").write_text("systemd\n")
@@ -33,6 +33,16 @@ def proc_tree(tmp_path):
     uid = os.getuid() + 12345
     root = tmp_path / "worktree"
     root.mkdir()
+
+    def fixture_mount_id(link):
+        # Synthetic cwd/exe links have no kernel magic-link backing. Use
+        # the fixture mount unless the test supplies a detached mount ID.
+        table = {}
+        mounts = processes._mounts(link.parent, by_id=table)
+        entry = processes._covering_mount(os.readlink(link), mounts, "unmapped_process_reference")
+        return next(key for key, value in table.items() if value == entry)
+
+    monkeypatch.setattr(processes, "_magic_mount_id", fixture_mount_id)
 
     def add(pid=42, *, uids=None, cwd=None, state="S", start=100, threads=1):
         directory = proc / str(pid)
@@ -1017,8 +1027,7 @@ def test_detached_backing_mount_cannot_clear_usage(proc_tree, monkeypatch, sourc
         (process / source).unlink()
         (process / source).symlink_to("/")
         # Kernel mount ID of a lazy-unmounted bind is absent from mountinfo.
-        monkeypatch.setattr(processes, "_magic_mount_id", lambda link: b"570" if link.name == source else b"90",
-                            raising=False)
+        monkeypatch.setattr(processes, "_magic_mount_id", lambda link: b"570" if link.name == source else b"90")
     result = processes.observe([root], uid, proc)
     assert result["unknown"] and not result["permission_only"]
 
