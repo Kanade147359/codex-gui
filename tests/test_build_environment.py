@@ -324,6 +324,7 @@ def test_managed_ancestors_must_not_be_symlinks(build_setup):
     (".cargo/config.toml", "[build]\nincremental=true"),
     (".cargo/config", "build = { incremental = false }"),
     (".cargo/config.toml", '[env]\nCARGO_BUILD_INCREMENTAL="1"'),
+    (".cargo/config.toml", '[env]\nCARGO_PROFILE_DEV_INCREMENTAL="true"'),
     ("Cargo.toml", "[profile.dev]\nincremental=true"),
 ])
 @pytest.mark.parametrize("has_sccache", [False, True])

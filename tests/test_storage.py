@@ -767,6 +767,45 @@ def test_deferred_checkout_retry_survives_restart(git_repo, make_manager, monkey
     asyncio.run(scenario())
 
 
+def test_legacy_retry_crash_after_checkout_keeps_dependency_gate(git_repo, make_manager, monkeypatch):
+    first = make_manager(default_auto_retry=True, default_max_retries=3, retry_backoff_seconds=(3600,))
+
+    async def scenario():
+        parent = await first.create_task(repository=str(git_repo), prompt="ok")
+        await wait_for(lambda: first.get(parent["id"])["task_outcome"] == "success")
+        with launch_guard(first.settings.home, exclusive=True):
+            child = await first.create_task(repository=str(git_repo), prompt="ok", depends_on=[parent["id"]])
+            tid = child["id"]
+            pending = json.loads(child["pending_turn"])
+            pending.pop("first_launch", None)
+            pending["trigger"] = "auto_retry"
+            first.db.update_task(tid, pending_turn=json.dumps(pending))
+
+        async def crash(task):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(first.autopilot, "preflight_execution", crash)
+        first._tick_queue()
+        await wait_for(lambda: tid not in first._jobs and not first.get(tid)["worktree_pending"])
+        assert first.get(tid)["status"] == "starting"
+        first.override_completion(parent["id"], "blocked", "requires work", False)
+        await first.shutdown()
+        second = make_manager()
+        try:
+            second.recover()
+            assert second._start_retry(tid)
+            assert second.get(tid)["status"] == "waiting_dependencies"
+            assert not second.get(tid)["codex_thread_id"]
+            second.override_completion(parent["id"], "success", "reviewed", True)
+            second._evaluate_one(tid)
+            second._tick_queue()
+            await wait_for(lambda: second.get(tid)["status"] == "completed")
+        finally:
+            await second.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_concurrent_checkout_policy_migration(tmp_path, monkeypatch):
     import sqlite3
     import threading

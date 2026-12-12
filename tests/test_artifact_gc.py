@@ -1247,6 +1247,22 @@ def test_external_bind_reverse_reference(environment, tmp_path, monkeypatch, kin
     assert service.run(False)["released_bytes"] > 0 and not path.exists()
 
 
+@pytest.mark.parametrize("kind", ["target", "scratch"])
+def test_extensionless_database_is_protected(environment, kind):
+    import sqlite3
+    settings, db, root, now, _ = environment
+    directory = cache(root, now) if kind == "target" else _scratch(settings, root)
+    state = directory / "state"
+    connection = sqlite3.connect(state)
+    connection.execute("CREATE TABLE important (name TEXT)")
+    connection.close()
+    os.utime(state, (now - 20 * gc.DAY,) * 2)
+    before = state.stat().st_atime_ns
+    report = _collection(environment).run(False)
+    assert state.is_file() and report["released_bytes"] == 0 and report["candidate_count"] == 0
+    assert state.stat().st_atime_ns == before
+
+
 def test_scratch_config_read_preserves_atime(environment):
     settings, db, root, now, _ = environment
     config = _scratch(settings, root) / ".cargo/config.toml"

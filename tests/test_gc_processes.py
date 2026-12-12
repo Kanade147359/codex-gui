@@ -424,6 +424,7 @@ def test_multiple_threads_all_checked_even_with_local_leader(proc_tree, leader_n
             "90 0 100:999 / / rw - overlay overlay rw\n"
         )
         (thread / "cwd").symlink_to(os.readlink(process / "cwd"))
+        (thread / "root").symlink_to("/")
         (thread / "exe").symlink_to("/usr/bin/compiler")
         (thread / "fd").mkdir()
         (thread / "maps").write_text("")
@@ -1030,6 +1031,29 @@ def test_detached_backing_mount_cannot_clear_usage(proc_tree, monkeypatch, sourc
         monkeypatch.setattr(processes, "_magic_mount_id", lambda link: b"570" if link.name == source else b"90")
     result = processes.observe([root], uid, proc)
     assert result["unknown"] and not result["permission_only"]
+
+
+@pytest.mark.parametrize("when", ["initial", "during"])
+def test_process_root_mismatch_is_unknown(proc_tree, monkeypatch, when):
+    proc, uid, root, add = proc_tree
+    process = add()
+    _open_fd(process, "3", "/jail/worktree/file", 90)
+    original = processes._process_paths
+
+    def chroot():
+        (process / "root").unlink()
+        (process / "root").symlink_to(root.parent)
+
+    def change(*args):
+        refs = original(*args)
+        chroot()
+        return refs
+
+    if when == "initial":
+        chroot()
+    else:
+        monkeypatch.setattr(processes, "_process_paths", change)
+    assert processes.observe([root], uid, proc)["unknown"]
 
 
 def test_same_namespace_bind_alias_requires_an_actual_reference(proc_tree):
