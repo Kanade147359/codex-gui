@@ -349,6 +349,10 @@ def _si_deps_failed(a: str) -> str:
             f"WHERE d.scheduled_instruction_id = {a}.id AND p.status IN ({_FAILED_LIST}))")
 
 
+_SCHEDULE_READY = ("EXISTS (SELECT 1 FROM scheduled_instructions s WHERE s.task_id = tasks.id "
+                   f"AND s.status = 'running' AND {_si_deps_done('s')})")
+
+
 def _si_target_idle(a: str) -> str:
     """The target thread can take a turn now: its task is completed, has a recorded thread and a worktree."""
     return (f"EXISTS (SELECT 1 FROM tasks t WHERE t.id = {a}.task_id AND t.status = '{SCHEDULED_IDLE_TASK_STATUS}' "
@@ -779,12 +783,17 @@ class Database:
         with self._lock:
             return self._conn.execute(f"SELECT 1 FROM tasks WHERE id = ? AND {_ALL_COMPLETED}", (task_id,)).fetchone() is not None
 
-    def claim_queued(self, task_id: str, owner: str, check_dependencies: bool = False) -> bool:
+    def scheduled_dependencies_ready(self, task_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(f"SELECT 1 FROM tasks WHERE id = ? AND {_SCHEDULE_READY}", (task_id,)).fetchone() is not None
+
+    def claim_queued(self, task_id: str, owner: str, check_dependencies: bool = False, check_scheduled: bool = False) -> bool:
         """Claim a queued task for one runner. Of any number of concurrent callers exactly one gets True."""
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE tasks SET claimed_by = ?, claimed_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NULL"
-                + (f" AND {_ALL_COMPLETED}" if check_dependencies else ""),
+                + (f" AND {_ALL_COMPLETED}" if check_dependencies else "")
+                + (f" AND {_SCHEDULE_READY}" if check_scheduled else ""),
                 (owner, now_iso(), task_id))
             return cur.rowcount == 1
 

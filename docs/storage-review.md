@@ -164,6 +164,19 @@ python -m pytest -q tests/test_gc_processes.py tests/test_artifact_gc.py tests/t
 python3.10 -m pytest -q tests/test_build_environment.py -k cargo_incremental_config_preserved
 ```
 
+## Independent review of 1d6e413
+
+Five cases in `4be4899` reproduced one P1 and two P2 issues. Storage
+admission now precedes scheduled claims, with another prerequisite check
+at task dispatch. Deferred checkouts recheck the budget after the repository
+lock. Recovery verifies registration and the pinned checkout identity before
+reusing work, preserving uncommitted changes even on a mismatch.
+
+```sh
+python -m pytest -q tests/test_storage.py tests/test_scheduled_instructions.py \
+  -k 'scheduled_dependency_revoked or claimed_scheduled_instruction or waiting_for_checkout_lock or completed_deferred_checkout'
+```
+
 ## Previous verification
 
 The six P1 reproductions were committed first in `faccb27`. All six failed

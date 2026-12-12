@@ -199,6 +199,26 @@ def test_claimed_scheduled_instruction_rechecks_before_dispatch(db, make_manager
     go(scenario())
 
 
+def test_scheduled_dependency_revoked_between_claim_and_job_start(db, make_manager):
+    m = make_manager()
+    row(db, "x", thread=THREAD)
+    row(db, "a")
+    sid = sched(db, deps=["a"])
+    m.tick()
+
+    async def scenario():
+        m._tick_queue()
+        assert db.get_task("x")["claimed_by"]
+        settle(db, "a", "running")
+        await wait_for(lambda: "x" not in m._jobs)
+        assert not db.get_task("x")["claimed_by"] and db.get_task("x")["status"] == "queued"
+        assert st(db, sid) == "running" and db.get_task("x")["codex_thread_id"] == THREAD
+        assert db.list_attempts("x")[0]["result"] == "dependency_wait"
+        await m.shutdown()
+
+    go(scenario())
+
+
 def test_a_completed_dependency_that_runs_again_sends_nothing(db, make_manager):
     """ready is not a promise: the conditions are checked again inside the claim."""
     m = make_manager()

@@ -63,6 +63,22 @@ async def create_worktree(repo, path, branch: str, base_sha: str) -> None:
     await run_git(repo, "worktree", "add", "-b", branch, str(path), base_sha)
 
 
+async def matches_checkout(repo, path: Path, branch: str, sha: str) -> bool:
+    """Confirm registration in both directions before recovering an interrupted add."""
+    if not path.is_dir() or path.resolve() != path or (path / ".git").is_symlink():
+        return False
+    _, listing, _ = await run_git(repo, "worktree", "list", "--porcelain", "-z")
+    expected = [f"worktree {path}", f"HEAD {sha}", f"branch refs/heads/{branch}"]
+    if not any(entry.split("\0")[:3] == expected for entry in listing.split("\0\0")):
+        return False
+    _, common, _ = await run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    _, actual, _ = await run_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    _, ref, _ = await run_git(path, "symbolic-ref", "-q", "HEAD", check=False)
+    return (Path(common.strip()).resolve() == Path(actual.strip()).resolve()
+            and await repo_toplevel(path) == str(path) and ref.strip() == f"refs/heads/{branch}"
+            and await resolve_commit(path, "HEAD") == sha)
+
+
 async def remove_worktree(repo, path, force: bool = False) -> None:
     args = ["worktree", "remove", *(["--force"] if force else []), str(path)]
     await run_git(repo, *args)

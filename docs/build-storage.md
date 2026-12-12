@@ -68,14 +68,20 @@ budget on each filesystem is:
 minimum free space + reserve per task × (active/claimed tasks + the new task)
 ```
 
-The GUI measures capacity after acquiring the repository lock for an immediate
-checkout. An exclusive interprocess lock serializes that checkout with GC and
+The GUI measures capacity after acquiring the repository lock for both immediate
+and deferred checkouts. An exclusive interprocess lock serializes checkout with GC and
 dispatch. If the lock is busy, checkout waits for dispatch. Dispatch checks the
 current budget and atomically claims the task under the same lock. A queued task reports `Waiting for storage`, keeps its instruction and retry
 count, and starts after space returns. A new task waiting for storage does not
 create its worktree yet. An ordinary deferred task keeps its validated commit.
 Tasks with dependencies re-resolve the ref and revalidate the selected working
-directory before checkout. Continuations preserve their thread and source changes.
+directory before checkout. The resolved commit is saved before Git starts.
+After an interruption, an existing checkout is reused only if the registration,
+repository, path, branch and commit agree. A mismatch stops execution without
+resetting any files. Continuations preserve their thread and source changes.
+Scheduled instructions wait for storage before claiming the thread. If admission
+changes after the claim, the instruction retains its thread reservation and its
+own prerequisites are checked again before execution.
 The GUI and Storage page remain available while tasks wait. A separate 32 MiB
 startup check provides a useful diagnostic before SQLite initializes WAL/SHM.
 

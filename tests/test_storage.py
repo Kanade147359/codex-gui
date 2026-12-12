@@ -806,6 +806,26 @@ def test_legacy_retry_crash_after_checkout_keeps_dependency_gate(git_repo, make_
     asyncio.run(scenario())
 
 
+def test_stop_waiting_for_checkout_lock_is_terminal(git_repo, make_manager):
+    m = make_manager(default_auto_retry=True)
+
+    async def scenario():
+        try:
+            with launch_guard(m.settings.home, exclusive=True):
+                task = await m.create_task(repository=str(git_repo), prompt="ok")
+            tid = task["id"]
+            async with m._repo_locks[task["repository"]]:
+                m._tick_queue()
+                await wait_for(lambda: m.get(tid)["status"] == "starting")
+                await m.stop(tid)
+            await wait_for(lambda: tid not in m._jobs)
+            assert m.get(tid)["status"] == "stopped" and not Path(task["worktree"]).exists()
+            assert m.get(tid)["retry_count"] == 0
+        finally:
+            await m.shutdown()
+    asyncio.run(scenario())
+
+
 def test_capacity_lost_while_waiting_for_checkout_lock(git_repo, make_manager, monkeypatch):
     from app.task_manager import git
     m = make_manager(max_concurrent=2)
