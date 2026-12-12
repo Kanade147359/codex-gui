@@ -1725,6 +1725,28 @@ def test_unconfirmed_checkout_cannot_authorize_gc(environment, kind):
     assert service.run(False)["released_bytes"] >= 8192 and not victim.exists() and output.exists()
 
 
+@pytest.mark.parametrize("change", ["repository", "branch", "during_claim"])
+def test_registered_checkout_must_still_match_task(environment, tmp_path, monkeypatch, change):
+    _, db, root, now, _ = environment
+    output = cache(root, now)
+    if change == "repository":
+        elsewhere = tmp_path / "elsewhere"
+        command("git", "init", "-q", str(elsewhere), cwd=tmp_path)
+        db.update_task("owner", repository=str(elsewhere))
+    elif change == "branch":
+        command("git", "branch", "-m", "unrelated", cwd=root)
+
+    def probe(roots):
+        if change == "during_claim" and not output.exists():
+            command("git", "branch", "-m", "unrelated", cwd=root)
+        return set(), False
+
+    monkeypatch.setattr(gc, "process_usage", probe)
+    report = _collection(environment).run(False)
+    assert not report["released_bytes"] and (output / "debug/deps/libdemo.rlib").exists()
+    assert not scan(environment)["candidate_count"]
+
+
 def test_unverified_git_inputs_do_not_consume_batch(environment, tmp_path):
     _, db, root, now, _ = environment
     # Worktree-specific configuration keeps the second checkout eligible.
