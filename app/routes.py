@@ -16,6 +16,7 @@ from .attachments import AttachmentError, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSA
 from . import agents_audit, agents_md, completion, ctx_config, recommendations
 from . import git_manager as git
 from .codex_login import LoginError
+from .cli_updates import UpdateSettings, UpdatesStopped
 from .dependency_graph import graph_view
 from .fs_browser import BrowseError, list_dir
 from .task_manager import RETRY_TRIGGERS, TaskError, TaskManager
@@ -331,6 +332,29 @@ async def get_completion_settings(request: Request):
 @router.put("/api/completion/settings")
 async def put_completion_settings(request: Request, body: CompletionApprovalSettings):
     return manager(request).set_completion_approval(body.auto_approve_verified_success)
+
+
+@router.get("/api/cli-updates")
+async def cli_updates(request: Request):
+    return request.app.state.cli_updates.snapshot()
+
+
+@router.put("/api/cli-updates/settings")
+async def configure_cli_updates(request: Request, body: UpdateSettings):
+    updates = request.app.state.cli_updates
+    updates.configure(body)
+    return updates.snapshot()
+
+
+@router.post("/api/cli-updates/check", status_code=202)
+async def check_cli_updates(request: Request):
+    # Uvicorn drains HTTP requests before lifespan shutdown. Do not hold one open on CLI/network IO.
+    updates = request.app.state.cli_updates
+    try:
+        updates.request_check()
+    except UpdatesStopped:
+        raise HTTPException(503, "CLI checks are stopping") from None
+    return updates.snapshot()
 
 
 @router.get("/api/fs")

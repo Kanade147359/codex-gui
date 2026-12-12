@@ -60,6 +60,19 @@ def test_aggregate_sums_and_cache_hit():
     assert a["fast_tasks"] == 1 and a["allowance_multiplier_fast"] == 2.5 and a["estimated"]["turns"] == 0
 
 
+def test_all_recorded_attempts_and_models_count_once_in_usage():
+    # One task fails, retries on an unpriced model, is interrupted, then finishes.
+    attempts = [turn(100, 80, 20, "failed"), turn(90, 60, 12, "interrupted", "new-model"),
+                turn(30, 10, 8)]
+    for row in attempts:
+        row.update(reasoning_output_tokens=4, total_json='{"input_tokens": 9999}')
+    usage = aggregate([(row, SOL, "default", False) for row in attempts])
+    assert usage["turns"] == 3 and usage["unpriced_turns"] == 1
+    assert usage["input_tokens"] == 220 and usage["output_tokens"] == 40
+    assert usage["cached_input_tokens"] == 150 and usage["total_tokens"] == 260
+    assert usage["estimated"]["turns"] == 1 and usage["exact"]["turns"] == 1
+
+
 def test_zero_input():
     e = turn_efficiency(turn(0, 0, 0), None, "default")
     assert e["cache_hit_rate"] is None and e["saved_percent"] is None and e["credits"]["actual"] == 0
