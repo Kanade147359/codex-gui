@@ -1,54 +1,231 @@
+diff --git a/README.ja.md b/README.ja.md
+index 8c7b972..885ab25 100644
+--- a/README.ja.md
++++ b/README.ja.md
+@@ -175,9 +175,9 @@ CODEX_GUI_BROWSER=1 .venv/bin/python -m pytest tests/test_ui_attachments_browser
+
+ Dashboard には直近90日で比較対象が最も多いグループを表示します。New Task では冒頭512文字の英日キーワードと文字数（200字以下、1,000字以下、それ以上）を種類と規模の目安にします。下書きの判定はブラウザ内で完結します。モデル・推論強度・速度の選択は変更しません。
+
+-- 初期推奨は [Codex 公式モデルガイド](https://developers.openai.com/codex/models/) と CLI の表示優先順位に基づきます。先頭モデルの既定の推論強度を使い、入力後は対応していれば規模順に Low、Medium、High を提案します。カタログは10分経過後の取得時に更新し、新モデルも再評価します。
++- CLI のカタログを更新すると新しい候補も評価します。同等の履歴がなければ推奨を保留し、手動選択を維持します。
+ - 各5件以上で全試行の使用量がそろった構成を2つ以上比較します。Completion Gate 通過率が90%以上かつ最高値から5ポイント以内の構成を対象に、再試行や未通過分を含む入力と出力の合計を通過件数で割り、最小の構成を提案します。キャッシュ入力と推論出力は内数です。サブスクリプション利用枠は計算に使いません。
+-- Compare measurements で総消費量、成功タスクの消費量、再試行数、実行時間を確認できます。Gate 評価済みの完了タスクで、利用可能なモデルと推論強度を一組に特定できるものを対象とし、手動上書きや旧形式の結果は除外します。使用量が欠けた場合も通過率には反映し、その構成の順位付けは行いません。信頼度は件数による目安で、公式情報へのフォールバックは低、実績比較は中、比較する全構成が20件以上なら高です。
++- 依頼文、リポジトリとリビジョン、作業ディレクトリ、速度、サンドボックス、検索、ツール設定、完了条件が一致する履歴を比較します。正規化後の重複、欠測、失敗や中断、構成の混在があれば判定を保留します。信頼度は比較件数に基づく目安です。履歴の依頼文やパスは比較結果に含めません。
+
+ ### 既定値
+
+diff --git a/README.md b/README.md
+index 873897e..956cd5d 100644
+--- a/README.md
++++ b/README.md
+@@ -178,9 +178,9 @@ There is no usage-limit evasion, automatic fallback to an API key, multi-account
+
+ Dashboard shows the most common comparable group over the last 90 days. New Task matches the draft locally by English or Japanese keywords in the first 512 characters and by prompt length (up to 200, up to 1,000, or longer). These are proxies for task type and size. No draft is sent for analysis. Recommendations never change the selected model, effort or speed.
+
+-- The [Codex model guide](https://developers.openai.com/codex/models/) informs the starting effort. The first visible model by CLI priority uses its default effort without a task, or Low, Medium or High by size when supported. The CLI catalog refreshes after ten minutes. New entries participate immediately on refresh.
++- The CLI catalog supplies supported choices. New models are reevaluated on refresh. Without matched history the UI defers the recommendation and preserves the manual selection.
+ - Compare at least two configurations with five or more tasks each and complete usage records. Require a Completion Gate pass rate of at least 90% and within five percentage points of the best. Minimize total input plus output across all measured attempts divided by gate passes. Cached input and reasoning output are already included. Plan limits never enter the calculation.
+-- Compare measurements shows full-task totals, successful-task tokens, retries and active runtime. Only completed, gate-checked tasks with one known, available model and effort count. Manual overrides and legacy outcomes are excluded. Missing usage counts toward gate results but prevents ranking. Confidence reflects sample coverage (low for catalog fallback, medium for comparisons, high from 20 tasks per compared configuration). It does not guarantee future quality.
++- Require the same set of prompts, repository revisions, working directories, speed, sandbox, search, tool profiles and completion criteria. Normalized repeats, incomplete measurements, failed or interrupted runs and mixed configurations prevent ranking. Confidence reflects matched sample count only. The UI shows comparisons without sending prompts or paths to the browser.
+
+ ### Defaults
+
+diff --git a/app/database.py b/app/database.py
+index 40c3758..2c2c226 100644
+--- a/app/database.py
++++ b/app/database.py
+@@ -1102,12 +1102,16 @@ class Database:
+             rows = self._conn.execute(f"""
+                 WITH recent AS (
+                     SELECT id, model, reasoning_effort, task_outcome, evidence_result,
+-                           substr(trim(prompt), 1, 512) AS beginning, length(trim(prompt)) AS size
++                           prompt, repository, base_sha, completion_contract, service_tier, status,
++                           cwd_subdir, tool_profile, sandbox, web_search_mode
+                     FROM tasks
+-                    WHERE status = 'completed' AND completion_pending = 0 AND manual_override = 0
+-                      AND outcome_source != 'legacy' AND completion_checked_at BETWEEN ? AND ?
++                    WHERE status IN ('completed','failed','stopped','interrupted')
++                      AND completion_pending = 0 AND manual_override = 0 AND outcome_source != 'legacy'
++                      AND coalesce(nullif(completion_checked_at,''), finished_at, created_at) BETWEEN ? AND ?
+                 ), usage AS (
+                     SELECT t.task_id, count(*) AS turns,
++                           count(DISTINCT coalesce(t.service_tier, r.service_tier)) AS tiers,
++                           min(coalesce(t.service_tier, r.service_tier)) AS tier,
+                            min(t.model) AS model, min(t.reasoning_effort) AS effort,
+                            count(DISTINCT coalesce(t.model, '')) AS models,
+                            count(DISTINCT coalesce(t.reasoning_effort, '')) AS efforts,
+@@ -1127,15 +1131,18 @@ class Database:
+                                 THEN round(sum(julianday(finished_at) - julianday(started_at)) * 86400) END AS seconds
+                     FROM recent r JOIN task_attempts a ON a.task_id = r.id GROUP BY a.task_id
+                 )
+-                SELECT r.beginning, r.size, coalesce(u.model, r.model) AS model,
++                SELECT r.prompt, r.repository, r.base_sha, r.completion_contract, r.service_tier, r.status,
++                       r.cwd_subdir, r.tool_profile, r.sandbox, r.web_search_mode,
++                       coalesce(u.model, r.model) AS model,
+                        coalesce(u.effort, r.reasoning_effort) AS effort,
+                        r.task_outcome = 'success' AND evidence_result = 'PASS' AS passed,
+-                       a.retries, a.seconds, u.turns = a.attempts AND u.valid AS measured,
+-                       u.input_tokens, u.cached_input_tokens, u.output_tokens, u.reasoning_output_tokens
+-                FROM recent r LEFT JOIN usage u ON u.task_id = r.id LEFT JOIN runs a ON a.task_id = r.id
+-                WHERE (u.turns IS NULL OR (u.models = 1 AND u.efforts = 1))
++                       a.retries, a.seconds, u.turns = a.attempts AND u.valid AND u.tiers = 1
++                           AND u.tier = r.service_tier AS measured,
++                       u.input_tokens, u.cached_input_tokens, u.output_tokens, u.reasoning_output_tokens,
++                (u.turns IS NULL OR (u.models = 1 AND u.efforts = 1))
+                   AND (a.min_effort IS NULL OR (a.min_effort = a.max_effort
+-                       AND a.min_effort = coalesce(u.effort, r.reasoning_effort)))
++                       AND a.min_effort = coalesce(u.effort, r.reasoning_effort))) AS consistent
++                FROM recent r LEFT JOIN usage u ON u.task_id = r.id LEFT JOIN runs a ON a.task_id = r.id
+                 """, (since, until, *retry_triggers)).fetchall()
+         return [dict(row) for row in rows]
+
 diff --git a/app/recommendations.py b/app/recommendations.py
-index c9ec684..33ad3bd 100644
+index c9ec684..78f092d 100644
 --- a/app/recommendations.py
 +++ b/app/recommendations.py
-@@ -44,15 +44,18 @@ def aggregate(rows):
+@@ -44,32 +44,37 @@ def aggregate(rows):
                  seconds=sum(r["seconds"] for r in rows) if all(r["seconds"] is not None for r in rows) else None)
 
 
 -def recommend(models, stats, scale=""):
 -    comparable = [s for s in stats if s["samples"] >= MIN_SAMPLES and s["measured"] == s["samples"]]
-+def recommend(models, stats, scale="", diversity=None):
-+    def distinct(stat):
-+        return (diversity or {}).get((stat["model"], stat["effort"]), 0)
+-    best_rate = max((s["gate_pass_rate"] for s in comparable), default=0)
+-    eligible = [s for s in comparable if s["gate_pass_rate"] >= max(MIN_PASS_RATE, best_rate - 0.05)]
+-    if len(comparable) >= 2 and eligible:
++def deferred(reason):
++    return dict(source="deferred", model="", effort="", samples=0, confidence="unavailable", reason=reason)
 +
-+    comparable = [s for s in stats if distinct(s) >= MIN_SAMPLES and s["measured"] == s["samples"]]
-     best_rate = max((s["gate_pass_rate"] for s in comparable), default=0)
-     eligible = [s for s in comparable if s["gate_pass_rate"] >= max(MIN_PASS_RATE, best_rate - 0.05)]
-     if len(comparable) >= 2 and eligible:
++
++def recommend(pairs, stats, excluded):
++    if excluded:
++        return deferred(f"{excluded} failed, stopped, interrupted or mixed tasks prevent a fair comparison.")
++    if len(pairs) < 2 or any(s["measured"] != s["samples"] for s in stats):
++        return deferred("Need complete measurements for two or more choices.")
++    reference = None
++    for rows in pairs.values():
++        prompts = {row["normalized"] for row in rows}
++        if len(prompts) < MIN_SAMPLES or len(prompts) != len(rows):
++            return deferred(f"Need at least {MIN_SAMPLES} distinct prompts per choice without repeats.")
++        conditions = {(r["prompt"], r["repository"], r["base_sha"], r["service_tier"],
++                       r["completion_contract"], r["cwd_subdir"], r["tool_profile"], r["sandbox"],
++                       r["web_search_mode"]) for r in rows}
++        if reference is not None and reference != conditions:
++            return deferred("The tasks, execution settings or completion criteria differ.")
++        reference = conditions
++    best_rate = max((s["gate_pass_rate"] for s in stats), default=0)
++    eligible = [s for s in stats if s["gate_pass_rate"] >= max(MIN_PASS_RATE, best_rate - 0.05)]
++    if eligible:
          best = min(eligible, key=lambda s: (s["tokens_per_pass"], -s["gate_pass_rate"], -s["samples"],
                                              s["model"], s["effort"]))
          return dict(source="history", model=best["model"], effort=best["effort"], samples=best["samples"],
 -                    confidence="high" if min(s["samples"] for s in comparable) >= 20 else "medium",
-+                    confidence="high" if min(distinct(s) for s in comparable) >= 20 else "medium",
++                    confidence="high" if min(s["samples"] for s in stats) >= 20 else "medium",
                      reason=f'Lowest tokens per gate pass among qualifying choices ({best["tokens_per_pass"]:,.0f}). '
-                            f'Completion Gate {best["passed"]}/{best["samples"]} · {len(comparable)} compared.')
+-                           f'Completion Gate {best["passed"]}/{best["samples"]} · {len(comparable)} compared.')
++                           f'Completion Gate {best["passed"]}/{best["samples"]} · {len(stats)} compared.')
 
-@@ -64,7 +67,7 @@ def recommend(models, stats, scale=""):
-         if not effort or effort not in m["efforts"]:
-             continue
-         count = next((s["samples"] for s in stats if (s["model"], s["effort"]) == (m["slug"], effort)), 0)
+-    # The CLI orders the visible catalog by priority and reports each model's default effort.
+-    # https://developers.openai.com/codex/models/ — use lighter effort for scoped work, higher for complex work.
+-    for m in models:
+-        wanted = {"small": "low", "large": "high"}.get(scale, "medium" if scale else "")
+-        effort = wanted if wanted and wanted in m["efforts"] else m["default_effort"]
+-        if not effort or effort not in m["efforts"]:
+-            continue
+-        count = next((s["samples"] for s in stats if (s["model"], s["effort"]) == (m["slug"], effort)), 0)
 -        reason = (f"Need {MIN_SAMPLES} fully measured tasks each for two choices." if len(comparable) < 2
-+        reason = (f"Need {MIN_SAMPLES} distinct measured prompts each for two choices." if len(comparable) < 2
-                   else "No choice meets the 90% Completion Gate minimum.")
-         return dict(source="catalog", model=m["slug"], effort=effort, samples=count, confidence="low",
-                     reason=reason + " Using Codex priority and " + ("task size." if effort == wanted else "default effort."))
-@@ -86,7 +89,9 @@ def report(db, catalog, retry_triggers, now=None):
+-                  else "No choice meets the 90% Completion Gate minimum.")
+-        return dict(source="catalog", model=m["slug"], effort=effort, samples=count, confidence="low",
+-                    reason=reason + " Using Codex priority and " + ("task size." if effort == wanted else "default effort."))
+-    return dict(source="unavailable", model="", effort="", samples=0, confidence="unavailable",
+-                reason="Codex did not list a supported model and effort.")
++    return deferred("No choice meets the Completion Gate threshold.")
+
+
+ def report(db, catalog, retry_triggers, now=None):
+@@ -78,17 +83,25 @@ def report(db, catalog, retry_triggers, now=None):
+     models = catalog["models"]
+     supported = {(m["slug"], e) for m in models for e in m["efforts"]}
+     groups = defaultdict(lambda: defaultdict(list))
++    excluded = defaultdict(int)
+     for row in db.recommendation_samples(since, until, retry_triggers):
+         pair = row["model"], row["effort"]
+-        if pair in supported:
+-            groups[profile(row["beginning"], row["size"])][pair].append(row)
++        # Match full prompts locally. Never return prompts or repository paths to the browser.
++        text = " ".join(row["prompt"].split())
++        key = profile(text[:512], len(text))
++        row["normalized"] = text.casefold()
++        if row["status"] != "completed" or not row["consistent"]:
++            excluded[key] += 1
++        elif pair in supported:
++            groups[key][pair].append(row)
+
      profiles = {}
      for key, pairs in groups.items():
          stats = [aggregate(rows) for rows in pairs.values()]
 -        profiles[key] = dict(recommend(models, stats, key.split()[-1]), stats=stats,
-+        diversity = {pair: len({(" ".join(row["beginning"].casefold().split()), row["size"])
-+                                for row in rows}) for pair, rows in pairs.items()}
-+        profiles[key] = dict(recommend(models, stats, key.split()[-1], diversity), stats=stats,
++        profiles[key] = dict(recommend(pairs, stats, excluded[key]), stats=stats,
                               tasks=sum(s["samples"] for s in stats))
      most_common = max(profiles, key=lambda k: (profiles[k]["tasks"], k), default="")
      return dict(since=since, until=until, days=DAYS, profiles=profiles, dashboard=most_common,
+-                fallback={s: recommend(models, [], s) for s in ("", *SIZES, "large")},
++                fallback={s: deferred("No matched history. See the Codex catalog for available choices.")
++                          for s in ("", *SIZES, "large")},
+                 kinds=KINDS, sizes=SIZES, new_models=catalog.get("new_models", []))
+diff --git a/static/app.js b/static/app.js
+index ca32111..cb9bc6c 100644
+--- a/static/app.js
++++ b/static/app.js
+@@ -423,7 +423,7 @@ function initDashboard() {
+   function recommendationHtml(key) {
+     const rec = report.profiles[key] || report.fallback[key.split(" / ")[1] || ""];
+     const name = options.models.find((m) => m.slug === rec.model)?.name || rec.model;
+-    const choice = name ? esc(name) + " · " + esc(effortLabel(rec.effort)) : "Unavailable";
++    const choice = name ? esc(name) + " · " + esc(effortLabel(rec.effort)) : "Recommendation deferred";
+     const added = report.new_models.length ? " · New in Codex: " + esc(report.new_models.join(", ")) : "";
+     const rows = (rec.stats || []).map((s) =>
+       `<li><b>${esc(s.model)} · ${esc(effortLabel(s.effort))}</b> — Gate ${s.passed}/${s.samples} (${(100*s.gate_pass_rate).toFixed(1)}%)` +
+@@ -431,7 +431,7 @@ function initDashboard() {
+       `Input ${num(s.input_tokens)} (cached ${num(s.cached_input_tokens)}) · Output ${num(s.output_tokens)} (reasoning ${num(s.reasoning_output_tokens)})` +
+       ` · Total ${num(s.total_tokens)} · Successful tasks ${num(s.completion_tokens)} · Per gate pass ${num(s.tokens_per_pass)}</li>`
+     ).join("");
+-    return `<strong>Recommended</strong> &nbsp;<b>${choice}</b> · ${esc(key || "Codex catalog")}` +
++    return `<strong>${name ? "Recommended" : "Model comparison"}</strong> &nbsp;<b>${choice}</b> · ${esc(key || "Codex catalog")}` +
+       `<div class="small">${esc(rec.reason)}</div>` +
+       `<div class="small muted">${rec.samples} samples · Last ${report.days} days · Confidence ${esc(rec.confidence)}${added}</div>` +
+       (rows ? `<details class="small"><summary>Compare measurements · ${report.since.slice(0,10)} – ${report.until.slice(0,10)} UTC</summary>` +
+@@ -440,7 +440,7 @@ function initDashboard() {
+
+   function showTaskRecommendation() {
+     if (!report) return;
+-    const prompt = Array.from(f.prompt.value.trim());
++    const prompt = Array.from(f.prompt.value.trim().replace(/\s+/gu, " "));
+     const beginning = prompt.slice(0, 512).join("").toLowerCase();
+     const kind = Object.keys(report.kinds).find(k => report.kinds[k].some(w => beginning.includes(w))) || "other";
+     const size = Object.keys(report.sizes).find(k => prompt.length <= report.sizes[k]) || "large";
+@@ -456,7 +456,7 @@ function initDashboard() {
+   function markRecommendation(rec) {
+     // Only relabel existing options. A recommendation never selects a model or effort.
+     for (const opt of modelSel.options) {
+-      if (opt.dataset.label) opt.textContent = opt.dataset.label + (opt.value === rec?.model ? " — Recommended · " + effortLabel(rec.effort) : "");
++      if (opt.dataset.label) opt.textContent = opt.dataset.label + (rec?.model && opt.value === rec.model ? " — Recommended · " + effortLabel(rec.effort) : "");
+     }
+   }
+   f.prompt.addEventListener("input", showTaskRecommendation);
 diff --git a/tests/test_recommendations.py b/tests/test_recommendations.py
-index db134df..e1da8c8 100644
+index db134df..c4b5c76 100644
 --- a/tests/test_recommendations.py
 +++ b/tests/test_recommendations.py
-@@ -19,10 +19,10 @@ def model(slug):
+@@ -1,6 +1,8 @@
+ import asyncio
+ from datetime import datetime, timezone
+
++import pytest
++
+ from app.catalog import ModelCatalog
+ from app.recommendations import report
+ from app.task_manager import RETRY_TRIGGERS
+@@ -19,10 +21,11 @@ def model(slug):
  CATALOG = dict(models=[model("alpha"), model("beta")])
 
 
@@ -57,19 +234,106 @@ index db134df..e1da8c8 100644
             costs=(100,), reasoning=3, at=END, **fields):
      new_task(db, key, status="completed", task_outcome=outcome, model=slug, reasoning_effort=effort,
 -             evidence_result="PASS", prompt=prompt, completion_checked_at=at, **fields)
-+             evidence_result="PASS", prompt=prompt or f"Fix dialog {key}", completion_checked_at=at, **fields)
++             evidence_result="PASS", prompt=prompt or f"Fix dialog {key[1:]}",
++             completion_checked_at=at, **fields)
      for n, cost in enumerate(costs, 1):
          db.start_attempt(task_id=key, trigger_kind="initial" if n == 1 else "auto_retry",
                           started_at=AT, finished_at=END, reasoning_effort=effort, result="completed")
-@@ -183,3 +183,11 @@ def test_concurrent_refresh_shares_one_new_model_snapshot(monkeypatch):
+@@ -72,7 +75,7 @@ def test_match_type_and_size_then_protect_quality(db):
+     pick = results["fix / small"]
+     assert (pick["source"], pick["model"], pick["effort"], pick["confidence"]) == ("history", "beta", "medium", "medium")
+     assert pick["samples"] == 5 and "260" in pick["reason"]
+-    assert results["fix / large"]["source"] == "catalog" and results["fix / large"]["effort"] == "high"
++    assert results["fix / large"]["source"] == "deferred" and not results["fix / large"]["effort"]
+
+
+ def test_missing_usage_is_unknown_and_cannot_win(db):
+@@ -83,17 +86,17 @@ def test_missing_usage_is_unknown_and_cannot_win(db):
+     other = next(s for s in pick["stats"] if s["model"] == "beta")
+     assert other["samples"] == other["retries"] == 5 and other["measured"] == 0
+     assert other["tokens_per_pass"] is other["total_tokens"] is other["input_tokens"] is None
+-    assert pick["source"] == "catalog" and pick["confidence"] == "low"
++    assert pick["source"] == "deferred" and not pick["model"]
+
+
+-def test_empty_and_sparse_catalog_fallback(db):
++def test_empty_and_sparse_history_defers(db):
+     result = compare(db)
+-    assert result["profiles"] == {} and result["fallback"][""]["effort"] == "medium"
+-    assert result["fallback"]["small"]["model"] == "alpha"
+-    assert report(db, {"models": []}, RETRY_TRIGGERS, NOW)["fallback"][""]["source"] == "unavailable"
++    assert result["profiles"] == {} and not result["fallback"][""]["effort"]
++    assert not result["fallback"]["small"]["model"]
++    assert report(db, {"models": []}, RETRY_TRIGGERS, NOW)["fallback"][""]["source"] == "deferred"
+     sample(db, "a")
+     sample(db, "b", "beta", costs=(1,))
+-    assert compare(db)["profiles"]["fix / small"]["source"] == "catalog"
++    assert compare(db)["profiles"]["fix / small"]["source"] == "deferred"
+
+
+ def test_catalog_refresh_detects_new_candidate_and_reranks(db, monkeypatch):
+@@ -111,13 +114,13 @@ def test_catalog_refresh_detects_new_candidate_and_reranks(db, monkeypatch):
+     async def check():
+         first = await catalog.get()
+         assert not first["new_models"] and await catalog.get() is first
+-        assert report(db, first, RETRY_TRIGGERS, NOW)["profiles"]["fix / small"]["source"] == "catalog"
++        assert report(db, first, RETRY_TRIGGERS, NOW)["profiles"]["fix / small"]["source"] == "deferred"
+         catalog._fetched_at -= 601
+         updated = report(db, await catalog.get(), RETRY_TRIGGERS, NOW)
+         assert updated["new_models"] == ["beta"]
+         assert updated["profiles"]["fix / small"]["model"] == "beta"
+         catalog._fetched_at -= 601
+-        assert report(db, await catalog.get(), RETRY_TRIGGERS, NOW)["profiles"]["fix / small"]["model"] == "alpha"
++        assert report(db, await catalog.get(), RETRY_TRIGGERS, NOW)["profiles"]["fix / small"]["source"] == "deferred"
+
+     asyncio.run(check())
+
+@@ -183,3 +186,32 @@ def test_concurrent_refresh_shares_one_new_model_snapshot(monkeypatch):
          assert all(s["new_models"] == ["beta"] for s in snapshots)
 
      asyncio.run(scenario())
 +
-+def test_repeated_prompts_alone_do_not_justify_a_history_recommendation(db):
++@pytest.mark.parametrize("difference", [
++    "same", "spaces", "unbalanced", "different", "repository", "revision", "tier", "contract",
++    "failed", "interrupted", "stopped", "no_pass", "tools", "subdir",
++])
++def test_unmatched_history_defers_without_exposing_prompt(db, difference):
 +    for i in range(20):
-+        sample(db, f"a{i}", prompt="Fix the dialog", costs=(700,))
-+        sample(db, f"b{i}", slug="beta", prompt="Fix the dialog", costs=(1,))
-+    pick = compare(db)["profiles"]["fix / small"]
-+    assert pick["source"] == "catalog" and pick["confidence"] == "low"
-+    assert pick["tasks"] == 40
++        text = f"Fix private dialog {i}"
++        if difference == "same":
++            text = "Fix private dialog"
++        elif difference == "spaces":
++            text = "Fix" + " " * (i + 1) + "private dialog"
++        outcome = "blocked" if difference == "no_pass" else "success"
++        sample(db, f"a{i}", prompt=text, outcome=outcome)
++        other = f"Fix private panel {i}" if difference == "different" else text
++        sample(db, f"b{i}", "beta", prompt=other, costs=(1,), outcome=outcome)
++    if difference == "unbalanced":
++        sample(db, "extra", prompt="Fix private dialog 1")
++    if difference in ("failed", "interrupted", "stopped"):
++        sample(db, "extra", "beta", prompt="Fix private dialog 1")
++        db._execute("UPDATE tasks SET status=? WHERE id='extra'", (difference,))
++    for field, key in (("repository", "repository"), ("revision", "base_sha"), ("tier", "service_tier"),
++                       ("contract", "completion_contract"), ("tools", "tool_profile"), ("subdir", "cwd_subdir")):
++        if difference == field:
++            db._execute(f"UPDATE tasks SET {key}=? WHERE id='a0'", ("priority" if field == "tier" else "other",))
++    result = compare(db)
++    pick = result["profiles"]["fix / small"]
++    assert pick["source"] == "deferred" and not pick["model"] and not pick["effort"]
++    assert "private" not in str(result)
+diff --git a/tests/test_ui_recommendations_browser.py b/tests/test_ui_recommendations_browser.py
+index 5294b0d..e1042d0 100644
+--- a/tests/test_ui_recommendations_browser.py
++++ b/tests/test_ui_recommendations_browser.py
+@@ -42,8 +42,9 @@ def test_dashboard_and_new_task_recommendations(browser, gui_url, width, git_rep
+     effort.select_option("high")
+     prompt = page.locator('[name="prompt"]')
+     prompt.fill("ドキュメントを作成")
+-    expect(rec).to_contain_text("ALPHA · Low")
+-    expect(rec).to_contain_text("Confidence low")
++    expect(rec).to_contain_text("Recommendation deferred")
++    expect(rec).to_contain_text("Confidence unavailable")
++    expect(choice.locator("option").filter(has_text="Recommended")).to_have_count(0)
+     expect(choice).to_have_value("beta")
+     expect(effort).to_have_value("high")
+     choice.select_option("__custom__")
