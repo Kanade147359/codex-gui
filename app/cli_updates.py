@@ -200,7 +200,8 @@ class CLIUpdates:
             self.result = CheckResult()
         # exec resolves ./codex relative to each task's cwd, which can differ from the GUI's.
         self.per_task = backend == "exec"
-        if self.per_task and depends_on_cwd(command):
+        self.fixed_relative = self.per_task and bool(os.path.dirname(command)) and not os.path.isabs(command)
+        if self.fixed_relative:
             self.result = CheckResult(status="relative_path", path=command)
         self._validating_cache = self.result.checked_at is not None
         self.wake = asyncio.Event()
@@ -219,7 +220,7 @@ class CLIUpdates:
                 "checking": self._validating_cache or (self._inflight is not None and not self._inflight.done())}
 
     def delay(self) -> float | None:
-        if not self.settings.enabled or self.result.status == "relative_path":
+        if not self.settings.enabled or self.fixed_relative:
             return None
         result = self.result
         now = time.time()
@@ -240,7 +241,10 @@ class CLIUpdates:
         self._periodic = asyncio.current_task()
         # A replacement, changed PATH or new CODEX_BIN invalidates even a fresh cache.
         cached = self.result
-        if cached.checked_at is not None:
+        if cached.checked_at is not None and self.per_task and await asyncio.to_thread(depends_on_cwd, self.command):
+            self.result = CheckResult(status="relative_path", path=self.command)
+            self._validating_cache = False
+        elif cached.checked_at is not None:
             try:
                 identity = await asyncio.to_thread(locate, self.command)
             except (OSError, RuntimeError):
@@ -286,10 +290,12 @@ class CLIUpdates:
         return self.snapshot()
 
     async def _refresh(self):
-        if self.result.status == "relative_path":
+        if self.fixed_relative:
             return
         if self.per_task and await asyncio.to_thread(depends_on_cwd, self.command):
-            self.result = CheckResult(status="relative_path", path=self.command)
+            self.result = CheckResult(status="relative_path", path=self.command, checked_at=time.time(), failures=1)
+            self._validating_cache = False
+            self.wake.set()
             return
         result = CheckResult()
         try:

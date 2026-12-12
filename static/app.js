@@ -164,7 +164,7 @@ function initCliUpdates() {
     if (!check) return;
     enabled.checked = data.enabled;
     interval.value = String(data.interval_hours);
-    check.disabled = data.checking || data.status === "relative_path";
+    check.disabled = data.checking || (data.status === "relative_path" && data.path?.includes("/"));
     const status = $("#cli-status");
     status.dataset.status = data.status;
     status.textContent = data.checking ? "確認中…" : messages[data.status];

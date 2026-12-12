@@ -1,5 +1,6 @@
 """The CLI probe must never own a task's process group or wait on an inherited pipe."""
 import asyncio
+import fcntl
 import os
 import sys
 import time
@@ -20,10 +21,13 @@ def launcher(tmp_path, monkeypatch):
     marker = tmp_path / "ready"
     path.write_text(
         f"#!{sys.executable}\n"
-        "import os, subprocess, time\n"
+        "import fcntl, os, subprocess, time\n"
         # This separately managed process outlives the probe and inherits stdout.
         "subprocess.Popen(['/bin/sleep', '2'], start_new_session=True)\n"
-        f"with open({str(marker)!r}, 'w') as f: f.write(str(os.getpid()))\n"
+        f"marker = open({str(marker)!r}, 'w')\n"
+        "fcntl.flock(marker, fcntl.LOCK_EX)\n"
+        "marker.write(str(os.getpgrp()))\n"
+        "marker.flush()\n"
         "time.sleep(20)\n")
     path.chmod(0o755)
     return str(path), marker
@@ -32,6 +36,17 @@ def launcher(tmp_path, monkeypatch):
 def assert_reaped(marker):
     with pytest.raises(ChildProcessError):
         os.waitpid(int(marker.read_text()), os.WNOHANG)
+    # The shell is the direct child. Its launcher must also have exited.
+    with marker.open("r+") as lock:
+        deadline = time.monotonic() + .5
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    pytest.fail("version launcher still holds the lock")
+                time.sleep(.01)
 
 
 def test_timeout_reaps_launcher_without_waiting_for_detached_stdout(launcher, monkeypatch):

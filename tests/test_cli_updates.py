@@ -309,3 +309,14 @@ def test_exec_search_depends_on_relative_path_before_match(db, executable, monke
     monkeypatch.setenv("PATH", str(parent) + ":./bin")
     service = CLIUpdates(db, "my-codex", "exec")
     assert asyncio.run(service.check())["status"] == "available"
+
+
+def test_exec_search_recovers_after_install_before_relative_entry(db, executable, monkeypatch):
+    parent = Path(executable).parent
+    monkeypatch.setenv("PATH", str(parent) + ":.")
+    service = CLIUpdates(db, "installed-later", "exec")
+    assert asyncio.run(service.check())["status"] == "relative_path"
+    assert 0 < service.delay() <= 300
+    cli.fetch_latest.assert_not_awaited()
+    (parent / "installed-later").symlink_to(executable)
+    assert asyncio.run(service.check())["status"] == "available"
