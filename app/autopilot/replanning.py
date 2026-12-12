@@ -10,7 +10,7 @@ from app.models import now_iso
 from . import goals, git
 from .policy import canonical, digest
 from .ledger import unpack
-from .providers import ProviderFailure
+from .providers import ProviderFailure, reader_slot
 from app.providers import session_id
 from .roles import reader_policy
 from .runner import redact
@@ -183,7 +183,7 @@ async def run(ap, node):
         if slots:
             await slots.acquire()
         try:
-            async with ap.manager.providers.slot(planner_provider):
+            async with reader_slot(ap.manager.providers, planner_provider):
                 result = await ap.providers[planner_provider].start_replan(dict(candidate, replan_input=fixed),
                             planner_policy, root, attempt, on_identity)
         finally:

@@ -16,7 +16,7 @@ def test_heterogeneous_implementations_reviews_and_same_session_fix(git_repo, ma
     raw = plan(git_repo, ('A', 'C'))
     raw['nodes'][0].update(provider='claude', provider_options={'trusted_repository':True}, review_provider='codex')
     raw['nodes'][1].update(provider='codex', review_provider='claude')
-    raw['policy'].update(allow_provider_fallback=False)
+    raw['policy'].update(allow_provider_fallback=False, roles={'reviewer': {'provider':'claude'}})
     async def scenario():
         identity = await register(ap, raw)
         await drive(m, lambda: ap.ledger.view(identity)['state'] == 'completed')
@@ -216,4 +216,103 @@ def test_claude_workflow_needs_its_own_billing_confirmation(git_repo, make_manag
                 assert node['task_id'] is None and not m.db.list_tasks()
         finally:
             await m.shutdown()
+    asyncio.run(scenario())
+
+
+def test_claude_workflow_continuation_does_not_resume_other_tasks(git_repo, make_manager, controlled_install):
+    from app.autopilot.workflow_controls import add_instruction, control_target
+    from app.task_manager import TaskError, _Turn
+
+    m = configure(make_manager())
+    ap = controlled_install(m)
+    raw = plan(git_repo, ("C",))
+    raw["nodes"][0].update(provider="claude", provider_options={"trusted_repository": True}, review_provider="codex")
+
+    async def scenario():
+        try:
+            identity = await register(ap, raw)
+            await drive(m, lambda: ap.ledger.view(identity)["state"] == "completed")
+            m.settings.autopilot_new_starts = False
+            m.providers.pause("claude")
+            node = ap.ledger.view(identity)["nodes"][0]
+            tid = node["task_id"]
+            thread = session_id(m.get(tid))
+            for action in (m.send_instruction, m.start_new_session):
+                with pytest.raises(TaskError, match="cannot restart"):
+                    await action(tid, "continue")
+                assert m.providers.paused("claude")
+            assert thread and node["task"]["session_id"] == thread
+            body = dict(owner_action=True, node_id="C", prompt="continue", request_key="claude-owner-turn",
+                        expected_target=control_target(ap.ledger.get("workflows", identity)))
+            with pytest.raises(TaskError, match="cannot restart"):
+                await add_instruction(ap, identity, body)
+            m.settings.autopilot_new_starts = True
+            await add_instruction(ap, identity, body)
+            assert m.providers.paused("claude")
+            assert _Turn.from_json(m.get(tid)["pending_turn"]).resume_thread == thread
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_reader_rejects_overage_before_success_and_persists_pause(make_manager):
+    import json
+    from app.autopilot.providers import ClaudeProvider, ProviderFailure, reader_slot
+
+    m = make_manager()
+    output = "\n".join(json.dumps(event) for event in (
+        dict(type="rate_limit_event", rate_limit_info={"isUsingOverage": True}),
+        dict(type="result", subtype="success", is_error=False, session_id="fixture", structured_output={}),
+    ))
+
+    async def scenario():
+        try:
+            with pytest.raises(ProviderFailure) as failure:
+                async with reader_slot(m.providers, "claude"):
+                    ClaudeProvider().consume_replan(output, "fixture")
+            assert failure.value.kind == "billing_violation"
+            assert m.providers.paused("claude") and not m.providers.paused("codex")
+            with pytest.raises(ProviderFailure, match="paused"):
+                async with reader_slot(m.providers, "claude"):
+                    pytest.fail("paused provider must not run")
+            with pytest.raises(ProviderFailure) as review:
+                ClaudeProvider().consume_events(output, "fixture", {"payload": {}})
+            assert review.value.kind == "billing_violation"
+        finally:
+            await m.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_explicit_review_override_keeps_mentor_and_model_independent():
+    from app.autopilot.roles import review_provider
+
+    roles = dict(reviewer=dict(provider="claude", model="claude-fixture"),
+                 mentor=dict(provider="claude", model="mentor-fixture"))
+    policy = dict(roles=roles, codex_model="codex-fixture")
+    node = dict(review_provider="codex")
+    assert review_provider(node, policy, "reviewer") == "codex"
+    assert review_provider(node, policy, "mentor") == "claude"
+    assert reader_policy(policy, "reviewer", "codex")["codex_model"] == "codex-fixture"
+
+
+def test_paused_reader_waits_without_switching_provider(git_repo, make_manager, controlled_install):
+    m = make_manager()
+    ap = controlled_install(m)
+    raw = plan(git_repo)
+    raw["policy"]["allow_provider_fallback"] = True
+
+    async def scenario():
+        try:
+            m.providers.pause("claude")
+            identity = await register(ap, raw)
+            await drive(m, lambda: ap.ledger.view(identity)["nodes"][0]["state"] == "waiting_provider")
+            assert not ap.ledger.rows("reviews")
+            m.providers.pause("claude", False)
+            await drive(m, lambda: ap.ledger.view(identity)["state"] == "completed")
+            assert [r["provider"] for r in ap.ledger.rows("reviews")] == ["claude"]
+        finally:
+            await m.shutdown()
+
     asyncio.run(scenario())

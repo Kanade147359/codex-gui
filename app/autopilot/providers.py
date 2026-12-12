@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -204,12 +205,34 @@ class ProviderFailure(RuntimeError):
         self.kind, self.reset_at, self.findings = kind, reset_at, list(findings)
 
 
+@asynccontextmanager
+async def reader_slot(registry, provider):
+    """Use the same persistent billing stop as ordinary execution."""
+    def require_active():
+        if registry.paused(provider):
+            raise ProviderFailure("provider_paused", "Provider queue is paused; explicit resume required")
+
+    async with registry.slot(provider):
+        require_active()
+        try:
+            yield require_active
+        except ProviderFailure as error:
+            if error.kind == "billing_violation":
+                registry.pause(provider)
+            raise
+
+
 def claude_error(events, version):
     """Only terminal CLI-origin envelopes are signals. Assistant/tool/README text is ignored.
 
     2.1.185 compatibility fixtures are synthetic, not measured quota exhaustion.
     Unknown versions and a bare 429/rate_limit remain UNKNOWN/transient.
     """
+    # A successful final result cannot override a reported overage.
+    for event in events:
+        info = event.get("rate_limit_info")
+        if event.get("type") == "rate_limit_event" and isinstance(info, dict) and info.get("isUsingOverage") is True:
+            return ProviderFailure("billing_violation", "Claude reported overage; provider paused")
     for event in events:
         if event.get("type") == "rate_limit_event" and version == "2.1.185":
             info = event.get("rate_limit_info", {})

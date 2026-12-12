@@ -9,7 +9,7 @@ import time
 import uuid
 
 from app.providers import ProviderError, session_id
-from .roles import reader_policy
+from .roles import reader_policy, review_provider
 from app import completion
 from app.models import now_iso, make_task_id, ACTIVE_STATUSES, WAITING_STATUSES
 from app.procinfo import process_identity, same_process, owned_process_alive
@@ -18,7 +18,7 @@ from . import git, inputs as fixed_inputs, decisions, planning, goals, replannin
 from .ledger import Ledger, unpack
 from .policy import canonical, digest, manifest, input_digest
 from .execution import resolve_execution, task_fields
-from .providers import ClaudeProvider, CodexProvider, ProviderFailure, require_billing_confirmation, validate_result, validate_codex_route
+from .providers import ClaudeProvider, CodexProvider, ProviderFailure, reader_slot, require_billing_confirmation, validate_result, validate_codex_route
 from .runner import Validator, InfrastructureUnavailable, redact
 
 log = logging.getLogger(__name__)
@@ -1007,13 +1007,18 @@ class Autopilot:
             return None
         # Only a quota event or the persisted confirmed quota cache switches providers.
         role = "mentor" if mentoring.pending(self, n) else "reviewer"
-        selected = w["plan"]["policy"].get("roles", {}).get(role, {}).get("provider", n["spec"].get("review_provider", "claude"))
+        selected = review_provider(n["spec"], w["plan"]["policy"], role)
         fallback = any(r["provider"] == selected and r["payload"].get("error_kind") == "included_quota" for r in previous)
         choices = [selected]
         if w["plan"]["policy"].get("allow_provider_fallback"):
             other = "codex" if selected == "claude" else "claude"
             choices = [other] if fallback else [selected, other]
         for provider in choices:
+            if self.manager.providers.paused(provider):
+                if n["state"] != "waiting_provider":
+                    self.ledger.transition(n["id"], n["state"], "waiting_provider",
+                                           reason="Provider paused; explicit queue resume required")
+                return None
             key = self._availability_key(provider, w)
             rows = self.ledger.rows("provider_availability", "key=?", (key,))
             if not rows or rows[0]["state"] != "included_quota":
@@ -1041,7 +1046,7 @@ class Autopilot:
         attempts = self.ledger.rows("reviews", "candidate_id=?", (candidate["id"],))
         mentor_source = mentoring.pending(self, n)
         role = "mentor" if mentor_source else "reviewer"
-        selected = w["plan"]["policy"].get("roles", {}).get(role, {}).get("provider", n["spec"].get("review_provider", "claude"))
+        selected = review_provider(n["spec"], w["plan"]["policy"], role)
         fallback_reason = (f"confirmed {'Claude' if selected == 'claude' else 'Codex'} included quota" if provider != selected else "")
         record = self.ledger.record(
             "reviews",
@@ -1099,7 +1104,7 @@ class Autopilot:
             try:
                 from .review_context import review_all
 
-                async with self.manager.providers.slot(provider):
+                async with reader_slot(self.manager.providers, provider) as require_active:
                     result = await review_all(
                         self.providers[provider],
                         review_candidate,
@@ -1107,6 +1112,7 @@ class Autopilot:
                         root,
                         record,
                         lambda identity: self._process_record("reviews", record, identity),
+                        before_call=require_active,
                     )
             finally:
                 if slots:
@@ -1219,6 +1225,8 @@ class Autopilot:
                     (key, record["provider"], payload["recheck_at"], canonical(payload)),
                 )
             state = "review_queued"
+        elif kind == "provider_paused":
+            state = "waiting_provider"
         elif kind in REVIEW_RETRY_ERRORS:
             attempts = self.ledger.rows("reviews", "candidate_id=?", (record["candidate_id"],))
             failures = sum(r["payload"].get("error_kind") in REVIEW_RETRY_ERRORS for r in attempts)

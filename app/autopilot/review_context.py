@@ -144,7 +144,7 @@ async def prompt(candidate, root):
     return encoded
 
 
-async def review_all(provider, candidate, policy, root, attempt, on_identity):
+async def review_all(provider, candidate, policy, root, attempt, on_identity, *, before_call=None):
     """All partitions and a final whole-scope review are mandatory for large diffs."""
     from .providers import validate_result, ProviderFailure
 
@@ -156,6 +156,8 @@ async def review_all(provider, candidate, policy, root, attempt, on_identity):
             part["payload"]["read_protocol"] = True
             part["payload"]["review_context"]["requested_code"] = reads
             await prompt(part, root)  # Enforce complete bounded inputs even for injected adapters.
+            if before_call is not None:
+                before_call()
             result = await provider.start_review(part, policy, root, child, on_identity)
             if not result.get("requested_reads"):
                 return result

@@ -1025,7 +1025,7 @@ class Database:
     def update_task(self, task_id: str, **fields) -> dict:
         if "status" in fields:
             raise ValueError("use set_status() to change status")
-        if "codex_thread_id" in fields and self.get_task(task_id)["provider"] == "codex":
+        if "codex_thread_id" in fields and (fields.get("provider") or self.get_task(task_id)["provider"]) == "codex":
             fields["provider_session_id"] = fields["codex_thread_id"]
         return self._update(task_id, fields)
 
@@ -1228,7 +1228,8 @@ class Database:
 
     def legacy_scheduled_retry(self, task, prompt, thread):
         """Prefer a live reservation. Neither creation order nor second-resolution times identify a claim."""
-        if not thread or thread != task["codex_thread_id"]:
+        from .providers import session_id
+        if not thread or thread != session_id(task):
             return None
         with self._lock:
             active = self._conn.execute("""SELECT id, status, prompt FROM scheduled_instructions
@@ -1249,13 +1250,14 @@ class Database:
 
     def retry_scheduled(self, task, sid, prompt, fields):
         """A manual retry before turn start reuses the exact instruction and thread."""
+        from .providers import session_id
         if set(fields) - set(TASK_COLUMNS) or task["status"] not in ("failed", "stopped"):
             raise InvalidTransition("invalid scheduled retry")
         task_id = task["id"]
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             if sid is None:  # A pending turn saved before instruction IDs were recorded.
-                last = self.legacy_scheduled_retry(task, prompt, task["codex_thread_id"])
+                last = self.legacy_scheduled_retry(task, prompt, session_id(task))
                 if not last or last["id"] is None:
                     raise InvalidTransition("cannot identify scheduled instruction")
                 sid = last["id"]
@@ -1270,8 +1272,11 @@ class Database:
                 raise InvalidTransition("scheduled reservation changed")
             assignments = ", ".join(f"{key} = ?" for key in fields)
             changed = self._conn.execute(f"""UPDATE tasks SET status = 'queued', {assignments}
-                WHERE id = ? AND status = ? AND codex_thread_id = ? AND pending_turn = ?""",
-                [*fields.values(), task_id, task["status"], task["codex_thread_id"], task["pending_turn"]])
+                WHERE id = ? AND status = ? AND provider = ?
+                  AND COALESCE(provider_session_id, CASE WHEN provider='codex' THEN codex_thread_id END) = ?
+                  AND pending_turn = ?""",
+                [*fields.values(), task_id, task["status"], task["provider"],
+                 session_id(task), task["pending_turn"]])
             if changed.rowcount != 1:
                 raise InvalidTransition("task changed during scheduled retry")
         self._notify(task_id, task["status"], "queued")

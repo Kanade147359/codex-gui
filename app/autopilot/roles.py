@@ -35,9 +35,17 @@ def validate_roles(value):
     return result
 
 
+def review_provider(spec, policy, role):
+    if role == "reviewer" and spec.get("review_provider"):
+        return spec["review_provider"]
+    return policy.get("roles", {}).get(role, {}).get("provider", "claude")
+
+
 def reader_policy(policy, role, provider):
     config = policy.get("roles", {}).get(role, {})
     result = dict(policy)
+    if config.get("provider", provider) != provider:
+        return result  # Do not apply another provider's model to a node override or fallback.
     if config.get("model") is not None:
         result[provider + "_model"] = config["model"]
     if config.get("reasoning_effort"):

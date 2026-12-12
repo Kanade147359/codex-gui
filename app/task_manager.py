@@ -614,7 +614,6 @@ class TaskManager(CodexExecution):
             TaskLog.note(self.log_path(task_id),
                          f"reasoning effort changed {task['reasoning_effort']} -> {reasoning_effort} (requested by the user)")
             fields["reasoning_effort"] = reasoning_effort
-        self.providers.pause(task["provider"], False)
         return self._begin_turn(task, _Turn(prompt, resume_thread=thread, service_tier=tier, attachment_ids=list(attachment_ids)), **fields)
 
     @staticmethod
@@ -714,7 +713,6 @@ class TaskManager(CodexExecution):
             }
             prompt += "\n\nProvider handoff: this is a NEW independent session, not a resumed conversation. "
             prompt += "Inspect the existing worktree before changing it; do not repeat completed work.\n" + redact(json.dumps(handoff, ensure_ascii=False))
-        self.providers.pause(target, False)
         return self._begin_turn(task, _Turn(prompt, trigger="new_session", attachment_ids=list(attachment_ids)),
                                 stop_reason="", long_context_ack="", **fields)
 
@@ -1936,8 +1934,6 @@ class TaskManager(CodexExecution):
             raise TaskError(f"the automatic retry limit was reached ({task['retry_count']}/{task['max_retries']}); "
                             "retrying again needs confirmation", 409, "over_limit")
         turn = self._turn_of(task, trigger)
-        if trigger == "manual_retry":
-            self.providers.pause(task["provider"], False)
         try:
             fields = dict(pid=None, proc_identity=None, exit_code=None, finished_at=None,
                           status_detail="", pending_turn=turn.to_json(), claimed_by=None, claimed_at=None,
