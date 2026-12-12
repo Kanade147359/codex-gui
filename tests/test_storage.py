@@ -1127,7 +1127,34 @@ def test_immediate_checkout_loses_admission(git_repo, make_manager, monkeypatch,
     asyncio.run(scenario())
 
 
-def test_capacity_lost_while_waiting_for_checkout_lock(git_repo, make_manager, monkeypatch):
+@pytest.mark.parametrize("change", ["branch", "commit"])
+def test_deferred_checkout_hook_cannot_change_first_launch(git_repo, make_manager, fake_codex_state, change):
+    hook = git_repo / ".git/hooks/post-checkout"
+    hook.write_text("#!/bin/sh\n" + ("git branch -m unrelated\n" if change == "branch"
+                                   else "git commit --allow-empty -qm unrelated\n"))
+    hook.chmod(0o755)
+    m = make_manager()
+
+    async def scenario():
+        try:
+            with launch_guard(m.settings.home, exclusive=True):
+                task = await m.create_task(repository=str(git_repo), prompt="ok")
+            assert task["worktree_pending"]
+            m._tick_queue()
+            await wait_for(lambda: not m._jobs)
+            wt = task["worktree"]
+            args = ["branch", "--show-current"] if change == "branch" else ["log", "-1", "--format=%s"]
+            assert subprocess.check_output(["git", "-C", wt, *args], text=True).strip() == "unrelated"
+            rejected = m.get(task["id"])
+            assert rejected["status"] == "failed" and rejected["last_failure_kind"] == "git_invalid"
+            assert rejected["worktree_pending"] and rejected["retry_count"] == 0
+            assert not (fake_codex_state / "invocations.jsonl").exists()
+        finally:
+            await m.shutdown()
+    asyncio.run(scenario())
+
+
+def test_capacity_lost_while_waiting_for_checkout_lock(git_repo, make_manager, monkeypatch, fake_codex_state):
     from app.task_manager import git
     m = make_manager(max_concurrent=2)
     original = git.create_worktree
@@ -1153,10 +1180,22 @@ def test_capacity_lost_while_waiting_for_checkout_lock(git_repo, make_manager, m
             other, = [m.get(t["id"]) for t in tasks if t["worktree"] not in checkouts]
             assert other["status"] == "queued" and not other["claimed_by"]
             assert other["worktree_pending"] and other["retry_count"] == 0
+            created, = [m.get(t["id"]) for t in tasks if t["worktree"] in checkouts]
+            assert created["status"] == "queued" and not created["claimed_by"]
+            assert not created["worktree_pending"] and created["retry_count"] == 0
+            assert created["status_detail"].startswith(WAIT_PREFIX)
+            assert not (fake_codex_state / "invocations.jsonl").exists()
+            free[0] = True
+            m._tick_queue()
+            await wait_for(lambda: not m._jobs)
+            assert not free[0] and len(checkouts) == 2
+            assert m.get(other["id"])["status"] == "queued"
+            assert not m.get(other["id"])["worktree_pending"]
             free[0] = True
             m._tick_queue()
             await wait_for(lambda: all(m.get(t["id"])["status"] == "completed" for t in tasks))
             assert sorted(checkouts) == sorted(t["worktree"] for t in tasks)
+            assert len((fake_codex_state / "invocations.jsonl").read_text().splitlines()) == 2
         finally:
             await m.shutdown()
     asyncio.run(scenario())
