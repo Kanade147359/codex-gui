@@ -9,9 +9,6 @@ from typing import Optional
 
 CACHE_SECONDS = 600
 CONFIG_PATH = Path("~/.codex/config.toml")
-# The GUI's recommended model. It is used only if this codex lists it (`codex debug models`); otherwise the New Task
-# form falls back to "Codex default". CODEX_GUI_PREFERRED_MODEL overrides it, an empty value turns the preference off.
-PREFERRED_MODEL = "gpt-6.1-sol"
 
 
 def tool_output_cap(model: dict) -> Optional[int]:
@@ -68,11 +65,19 @@ class ModelCatalog:
         self.codex_bin = codex_bin
         self._cached: Optional[dict] = None
         self._fetched_at = 0.0
+        self._known = None
+        self._lock = asyncio.Lock()
 
     async def get(self) -> dict:
-        if self._cached is None or time.monotonic() - self._fetched_at > CACHE_SECONDS:
-            self._cached = await self._load()
-            self._fetched_at = time.monotonic()
+        async with self._lock:
+            if self._cached is None or time.monotonic() - self._fetched_at > CACHE_SECONDS:
+                catalog = await self._load()
+                current = {m["slug"] for m in catalog["models"]}
+                catalog["new_models"] = sorted(current - self._known) if self._known else []
+                if current:
+                    self._known = current
+                self._cached = catalog
+                self._fetched_at = time.monotonic()
         return self._cached
 
     async def _load(self) -> dict:
@@ -85,8 +90,8 @@ class ModelCatalog:
             models = parse_catalog(json.loads(out))
         except (OSError, ValueError, asyncio.TimeoutError) as e:
             error = f"could not read model list from codex: {e}"
-        preferred = os.environ.get("CODEX_GUI_PREFERRED_MODEL", PREFERRED_MODEL)
+        preferred = os.environ.get("CODEX_GUI_PREFERRED_MODEL", "")
         return {"models": models, "default_model": config_value("model") or "",
                 "default_effort": config_value("model_reasoning_effort") or "",
-                "recommended_model": preferred if any(m["slug"] == preferred for m in models) else "",
+                "preferred_model": preferred if any(m["slug"] == preferred for m in models) else "",
                 "error": error}

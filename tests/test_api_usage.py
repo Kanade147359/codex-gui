@@ -111,7 +111,7 @@ def test_catalog_keeps_what_the_form_needs():
     assert sol["supports_verbosity"] and sol["context_window"] == 272000
 
 
-def test_recommended_model_only_when_codex_lists_it(monkeypatch):
+def test_only_explicit_listed_preference_can_preselect_a_model(monkeypatch):
     import asyncio
     from app import catalog
 
@@ -125,7 +125,10 @@ def test_recommended_model_only_when_codex_lists_it(monkeypatch):
         monkeypatch.setattr(catalog.asyncio, "create_subprocess_exec", fake_exec)
         return await catalog.ModelCatalog("codex")._load()
 
-    assert asyncio.run(load([SOL]))["recommended_model"] == "gpt-6.1-sol"
-    assert asyncio.run(load([{**SOL, "slug": "other"}]))["recommended_model"] == ""  # not installed: Codex default
+    monkeypatch.delenv("CODEX_GUI_PREFERRED_MODEL", raising=False)
+    assert asyncio.run(load([SOL]))["preferred_model"] == ""
+    monkeypatch.setenv("CODEX_GUI_PREFERRED_MODEL", SOL["slug"])
+    assert asyncio.run(load([SOL]))["preferred_model"] == SOL["slug"]
+    assert asyncio.run(load([{**SOL, "slug": "other"}]))["preferred_model"] == ""  # not installed: Codex default
     monkeypatch.setenv("CODEX_GUI_PREFERRED_MODEL", "other")
-    assert asyncio.run(load([{**SOL, "slug": "other"}]))["recommended_model"] == "other"
+    assert asyncio.run(load([{**SOL, "slug": "other"}]))["preferred_model"] == "other"
