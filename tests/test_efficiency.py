@@ -77,7 +77,7 @@ def test_all_recorded_attempts_and_models_count_once_in_usage():
 
 @pytest.mark.parametrize("reasoning", [None, -1, 21])
 def test_missing_or_invalid_reasoning_keeps_output_and_coverage(reasoning):
-    rows = [turn(100, 80, 20, reasoning_output_tokens=r) for r in (reasoning, 0)]
+    rows = [dict(turn(100, 80, 20), reasoning_output_tokens=r) for r in (reasoning, 0)]
     usage = aggregate([(r, SOL, "default", False) for r in rows])
     assert usage["output_tokens"] == 40 and usage["total_tokens"] == 240
     assert usage["reasoning_output_tokens"] is None and usage["reasoning_turns"] == 1
