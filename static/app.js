@@ -42,6 +42,19 @@ async function api(method, url, body) {
 const statusBadge = (s) => `<span class="status ${esc(s)}">${esc(statusText(s))}</span>`;
 const num = (n) => (n == null ? "-" : Number(n).toLocaleString("en-US"));
 const pct = (r) => (r == null ? "-" : r.toFixed(r >= 99.95 || r === 0 ? 0 : 1) + "%");
+const compactTokens = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
+const tokenCount = (n) => n == null ? "—" : compactTokens.format(n);
+function duration(seconds) {
+  if (seconds == null) return "—";
+  if (seconds < 60) return `${seconds} s`;
+  let remaining = Math.round(seconds);
+  const parts = [];
+  for (const [size, unit] of [[86400, "d"], [3600, "h"], [60, "min"], [1, "s"]]) {
+    if (remaining >= size) parts.push(`${Math.floor(remaining / size)} ${unit}`);
+    remaining %= size;
+  }
+  return parts.join(" ");
+}
 // ----- Efficiency (credit/API-equivalent estimates, never real subscription savings) -----
 const eqCredits = (v) => (v == null ? "-" : Number(v).toLocaleString("en-US", { maximumFractionDigits: 2 }) + " credits eq.");
 const eqUsd = (v) => (v == null ? "-" : "$" + Number(v).toFixed(v !== 0 && Math.abs(v) < 0.01 ? 4 : 2) + " eq.");
@@ -53,13 +66,16 @@ function efficiencyRows(a, mode) {
   const f = (fmt, path) => { const v = path(t); return v == null ? "-" : fmt(v) + (hasEst ? ` (exact only: ${fmt(path(a.exact))}; includes estimated)` : ""); };
   const rows = [];
   if (mode === "period") {
-    rows.push(["Total input", num(a.input_tokens)], ["Cached input", num(a.cached_input_tokens)],
-      ["Uncached input", `${num(a.uncached_input_tokens)} (${pct(a.uncached_input_rate)})`],
-      ["Cache write", `${num(a.cache_write_input_tokens)} tokens (part of the uncached input; priced separately where a rate is known)`],
+    rows.push(["Total tokens", tokenCount(a.total_tokens)], ["Total input", tokenCount(a.input_tokens)],
+      ["Cached input", tokenCount(a.cached_input_tokens)],
+      ["Uncached input", `${tokenCount(a.uncached_input_tokens)} (${pct(a.uncached_input_rate)})`],
+      ["Cache write (within uncached input)", tokenCount(a.cache_write_input_tokens)],
       ["Overall cache hit", pct(a.cache_hit_rate)]);
     if (!a.turns) { rows.push(["Savings", "no turns in this period"]); return rows; }
-  } else rows.push(["Cache read (cached input)", num(a.cached_input_tokens)], ["Cache write", num(a.cache_write_input_tokens)],
-    ["Uncached input", num(a.uncached_input_tokens)], ["Cache hit", pct(a.cache_hit_rate)]);
+  } else rows.push(["Cache read (cached input)", tokenCount(a.cached_input_tokens)], ["Cache write", tokenCount(a.cache_write_input_tokens)],
+    ["Uncached input", tokenCount(a.uncached_input_tokens)], ["Cache hit", pct(a.cache_hit_rate)]);
+  rows.push(["Output", tokenCount(a.output_tokens)], ["Reasoning (within output)", a.reasoning_output_tokens == null
+    ? `— (${a.reasoning_turns}/${a.turns} turns reported)` : tokenCount(a.reasoning_output_tokens)]);
   if (!t.turns) { rows.push(["Savings", "pricing unavailable"]); return rows; }
   if (mode === "period") {
     rows.push(["Cache write cost (API-equivalent)", f(eqUsd, (b) => b.usd.cache_write_cost)],
@@ -87,7 +103,8 @@ function efficiencyHtml(a, mode) {
 }
 const repoName = (p) => p.split("/").filter(Boolean).pop() || p;
 const kfmt = (n) => (n == null ? "-" : n >= 1000 ? Math.round(n / 1000) + "k" : String(n));
-const EFFORT_LABELS = { default: "Auto", low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max", ultra: "Ultra" };
+const EFFORT_LABELS = { default: "Auto", low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max",
+  ultra: "Ultra", persistent: "Persistent" };
 const effortLabel = (e) => EFFORT_LABELS[e] || (e ? e[0].toUpperCase() + e.slice(1) : "-");
 const STATUS_TEXT = { "waiting-for-quota": "Waiting for Codex quota", waiting_dependencies: "Waiting for dependencies", retry_wait: "Retrying", blocked: "Blocked" };
 const statusText = (s) => STATUS_TEXT[s] || s;
@@ -152,8 +169,11 @@ function initCliUpdates() {
   const messages = {
     unchecked: "未チェック", available: "更新あり", current: "更新なし",
     missing: "CLI 未導入またはパスが見つかりません", cli_error: "CLI を実行できません",
+    cli_timeout: "CLI の実行がタイムアウトしました",
     relative_path: "タスクごとに実行パスが異なるため確認できません。CODEX_BIN に絶対パスを指定してください。",
-    network_error: "配布元との通信に失敗しました", parse_error: "バージョンを解析できません",
+    network_error: "配布元との通信に失敗しました", network_timeout: "配布元への接続がタイムアウトしました",
+    parse_error: "インストール済み CLI のバージョンを解析できません",
+    release_parse_error: "配布元のバージョン情報を解析できません", github_api_error: "GitHub API からリリース情報を取得できません",
     check_error: "チェックに失敗しました",
   };
   let timer, sequence = 0, last;
@@ -167,7 +187,8 @@ function initCliUpdates() {
     check.disabled = data.checking || (data.status === "relative_path" && data.path?.includes("/"));
     const status = $("#cli-status");
     status.dataset.status = data.status;
-    status.textContent = data.checking ? "確認中…" : messages[data.status];
+    status.textContent = data.checking ? "確認中…" : (messages[data.status] || messages.check_error) +
+      (data.http_status ? ` (HTTP ${data.http_status})` : "");
     $("#cli-current").textContent = data.current || "—";
     $("#cli-latest").textContent = data.latest || "—";
     $("#cli-source").textContent = data.source ? `(${data.source})` : "";
@@ -487,22 +508,50 @@ function initDashboard() {
 
   let report = null, reportVersion = 0, lastProfile = null;
 
-  function recommendationHtml(key) {
+  const exclusionLabels = {
+    gate_unavailable: "Legacy, manual or pending Gate outcome",
+    mixed_execution: "Mixed execution settings or sessions",
+    unknown_settings: "Unknown model, effort or service tier",
+    model_not_in_catalog: "Model absent from the current catalog",
+    unfinished_execution: "Failed, stopped or interrupted execution",
+    incomplete_measurement: "Incomplete usage or timing",
+    incomparable_input: "Follow-ups, attachments, dependencies or missing input history",
+  };
+
+  function comparisonRow(s) {
+    const model = options.models.find((m) => m.slug === s.model)?.name || s.model;
+    const tier = { default: "Standard", priority: "Fast" }[s.service_tier] || s.service_tier;
+    const gate = s.gate_pass_ci95
+      ? `${s.passed}/${s.gate_samples} (${pct(s.gate_pass_rate * 100)}) · 95% CI ${s.gate_pass_ci95.map(p => pct(100 * p)).join("–")}`
+      : "—";
+    return `<li><b>${esc(model)} · ${esc(effortLabel(s.effort))} · ${esc(tier)}</b><br>
+      Gate ${gate} · Tokens per gate pass ${tokenCount(s.tokens_per_pass)}<br>
+      Median ${duration(s.median_seconds)} · P95 ${duration(s.p95_seconds)} (${s.timing_samples}/${s.samples} timed)<br>
+      Cached input ${tokenCount(s.cached_input_tokens)} · Uncached input ${tokenCount(s.uncached_input_tokens)} ·
+      Output ${tokenCount(s.output_tokens)} · Reasoning ${tokenCount(s.reasoning_output_tokens)} · Total ${tokenCount(s.total_tokens)}<br>
+      ${s.measured}/${s.samples} complete usage records · ${num(s.retries)} retries</li>`;
+  }
+
+  function recommendationHtml(key, dashboard = false) {
     const rec = report.profiles[key] || report.fallback[key.split(" / ")[1] || ""];
+    const summary = dashboard ? report.overview : rec;
     const name = options.models.find((m) => m.slug === rec.model)?.name || rec.model;
     const choice = name ? esc(name) + " · " + esc(effortLabel(rec.effort)) : "Recommendation deferred";
     const added = report.new_models.length ? " · New in Codex: " + esc(report.new_models.join(", ")) : "";
-    const rows = (rec.stats || []).map((s) =>
-      `<li><b>${esc(s.model)} · ${esc(effortLabel(s.effort))}</b> — Gate ${s.passed}/${s.samples} (${(100*s.gate_pass_rate).toFixed(1)}%)` +
-      ` · ${num(s.retries)} retries · ${num(s.seconds)} s · ${s.measured}/${s.samples} measured<br>` +
-      `Input ${num(s.input_tokens)} (cached ${num(s.cached_input_tokens)}) · Output ${num(s.output_tokens)} (reasoning ${num(s.reasoning_output_tokens)})` +
-      ` · Total ${num(s.total_tokens)} · Successful tasks ${num(s.completion_tokens)} · Per gate pass ${num(s.tokens_per_pass)}</li>`
-    ).join("");
+    const rows = (summary.stats || []).map(comparisonRow).join("");
+    const exclusions = Object.entries(exclusionLabels)
+      .filter(([code]) => summary.exclusions?.[code])
+      .map(([code, label]) => `<li>${label} (${summary.exclusions[code]})</li>`).join("");
     return `<strong>${name ? "Recommended" : "Model comparison"}</strong> &nbsp;<b>${choice}</b> · ${esc(key || "Codex catalog")}` +
       `<div class="small">${esc(rec.reason)}</div>` +
-      `<div class="small muted">${rec.samples} samples · Last ${report.days} days · Confidence ${esc(rec.confidence)}${added}</div>` +
-      (rows ? `<details class="small"><summary>Compare measurements · ${report.since.slice(0,10)} – ${report.until.slice(0,10)} UTC</summary>` +
-        `<ul>${rows}</ul>Totals include retries. A dash means unavailable. Token counts are separate from plan limits.</details>` : "");
+      `<div class="small muted">${rec.candidate_tasks || 0} recommendation candidates${name ? ` · ${rec.samples} for the recommended choice` : ""} ·
+        ${summary.recorded_tasks || 0} tasks with recorded usage${dashboard ? " across all profiles" : ""} ·
+        ${summary.complete_tasks || 0} with complete usage and timing · Last ${report.days} days · Confidence ${esc(rec.confidence)}${added}</div>` +
+      (rows || exclusions ? `<details class="small"><summary>Compare measurements · ${report.since.slice(0,10)} – ${report.until.slice(0,10)} UTC</summary>` +
+        (rows ? `<ul class="comparison-rows">${rows}</ul><p class="muted">Gate rates use completed tasks with eligible Gate outcomes.
+          Tokens per gate pass include all usage for those tasks, including retries, and require complete usage.
+          Reasoning is included in output. A dash means unavailable. Token counts are separate from plan limits.</p>` : "") +
+        (exclusions ? `<b>Excluded from recommendations</b><ul>${exclusions}</ul>` : "") + "</details>" : "");
   }
 
   function showTaskRecommendation() {
@@ -535,7 +584,9 @@ function initDashboard() {
       if (version !== reportVersion) return;
       report = next;
       const box = $("#dashboard-recommendation");
-      box.innerHTML = recommendationHtml(report.dashboard);
+      const detailsOpen = box.querySelector("details")?.open;
+      box.innerHTML = recommendationHtml(report.dashboard, true);
+      if (detailsOpen && box.querySelector("details")) box.querySelector("details").open = true;
       box.hidden = false;
       lastProfile = null;
       showTaskRecommendation();

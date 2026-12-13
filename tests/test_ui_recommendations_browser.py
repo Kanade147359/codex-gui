@@ -24,7 +24,8 @@ def test_dashboard_and_new_task_recommendations(browser, gui_url, width, git_rep
     page = browser.new_page(viewport={"width": width, "height": 850})
     page.goto(url)
     dashboard = page.locator("#dashboard-recommendation")
-    for label in ("Recommended", "BETA · Medium", "5 samples", "90 days", "Confidence medium",
+    for label in ("Recommended", "BETA · Medium", "10 recommendation candidates", "10 tasks with recorded usage",
+                  "5 for the recommended choice", "90 days", "Confidence medium",
                   "New in Codex: beta", "Completion Gate 5/5"):
         expect(dashboard).to_contain_text(label)
     dashboard.locator("summary").click()
@@ -66,4 +67,33 @@ def test_dashboard_and_new_task_recommendations(browser, gui_url, width, git_rep
     assert response.value.ok
     task = response.value.json()
     assert (task["model"], task["reasoning_effort"], task["service_tier"]) == ("manual", "high", "default")
+    page.close()
+
+
+def test_deferred_dashboard_shows_measurements_and_exclusions(browser, gui_url):
+    from playwright.sync_api import expect
+
+    url, app = gui_url
+    db = app.state.manager.db
+    astra = "gpt-6.3-astra"
+    app.state.catalog._cached.update(models=[{"slug": astra, "name": "GPT-6.3 Astra", "efforts": ["persistent"],
+                                              "default_effort": "persistent", "service_tiers": []}])
+    sample(db, "a", astra, "persistent", costs=(2_000_000,), at=now_iso())
+    db.update_attempt(db.list_attempts("a")[0]["id"], finished_at="2026-10-14T12:01:05Z")
+    sample(db, "b", astra, "persistent", costs=(100, None), at=now_iso())
+    sample(db, "c", astra, "persistent", costs=(100, 200), at=now_iso())
+    db._execute("UPDATE turns SET model='gpt-6.2-sol' WHERE task_id='c' AND turn=2")
+    sample(db, "d", astra, "default", prompt="Review logs", costs=(10,), at=now_iso())
+    page = browser.new_page(viewport={"width": 320, "height": 850})
+    page.goto(url)
+    dashboard = page.locator("#dashboard-recommendation")
+    expect(dashboard).to_contain_text("Recommendation deferred")
+    expect(dashboard).to_contain_text("4 tasks with recorded usage across all profiles")
+    dashboard.locator("summary").click()
+    for label in ("GPT-6.3 Astra · Persistent", "95% CI", "P95 1 min 5 s", "Cached input 1M",
+                  "Uncached input 1M", "Output 10", "Reasoning 3", "Total 2M", "Tokens per gate pass —",
+                  "Mixed execution settings or sessions (1)", "Unknown model, effort or service tier (1)",
+                  "Incomplete usage or timing (1)"):
+        expect(dashboard).to_contain_text(label)
+    no_overflow(page)
     page.close()

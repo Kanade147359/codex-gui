@@ -1,4 +1,5 @@
 """Dashboard update checks with a fake CLI and registry, including the mobile header."""
+import asyncio
 import os
 from unittest.mock import AsyncMock
 
@@ -64,6 +65,23 @@ def test_dashboard_and_header(fake_releases, gui_url):  # noqa: F811
             page.locator("#cli-check").click()
             page.get_by_text("配布元との通信に失敗しました", exact=True).wait_for()
             assert fake_releases.await_count == 3
+
+            for error, message in (
+                (asyncio.TimeoutError(), "CLI の実行がタイムアウトしました"),
+                (ValueError(), "インストール済み CLI のバージョンを解析できません"),
+                (OSError(), "CLI を実行できません"),
+            ):
+                cli.installed_version.side_effect = error
+                page.locator("#cli-check").click()
+                page.get_by_text(message, exact=True).wait_for()
+            cli.installed_version.side_effect = None
+            fake_releases.side_effect = httpx.HTTPStatusError(
+                "rate limited", request=httpx.Request("GET", cli.SOURCES["GitHub"]), response=httpx.Response(403))
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                monkeypatch.setattr(cli, "locate", lambda _: ("/opt/test/bin/codex", "GitHub", "id"))
+                page.locator("#cli-check").click()
+                page.get_by_text("GitHub API からリリース情報を取得できません (HTTP 403)", exact=True).wait_for()
+            assert page.locator("#cli-current").inner_text() == "0.9.9"
             assert not errors
         finally:
             browser.close()

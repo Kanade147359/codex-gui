@@ -98,12 +98,54 @@ def test_local_failures_do_not_contact_registry(db, executable, monkeypatch):
     path = Path(executable)
     path.write_text("#!/bin/sh\necho unknown\n")
     assert asyncio.run(service.check())["status"] == "parse_error"
+    path.write_text("#!/bin/sh\necho codex-cli 0.9.9\nexit 1\n")
+    assert asyncio.run(service.check())["status"] == "cli_error"
     monkeypatch.setattr(cli, "CLI_TIMEOUT", .05)
     path.write_text("#!/bin/sh\nsleep 5 &\nwait\n")
-    assert asyncio.run(asyncio.wait_for(service.check(), 2))["status"] == "cli_error"
+    assert asyncio.run(asyncio.wait_for(service.check(), 2))["status"] == "cli_timeout"
     path.unlink()
     assert asyncio.run(service.check())["status"] == "missing"
     cli.fetch_latest.assert_not_awaited()
+
+
+@pytest.mark.parametrize("version_output", [
+    "echo 'launcher warning'; printf 'codex-cli 0.9.9\\r\\n'",
+    "echo 'launcher warning'; echo 'codex-cli 0.9.9' >&2",
+    "echo v0.9.9",
+])
+def test_version_probe_accepts_launcher_output(db, executable, version_output):
+    Path(executable).write_text(f"#!/bin/sh\n{version_output}\n")
+    assert asyncio.run(CLIUpdates(db, executable).check())["current"] == "0.9.9"
+
+
+def test_version_probe_keeps_wsl_interop_environment_without_tokens(db, executable, monkeypatch):
+    for name, value in {"WSL_INTEROP": "/run/WSL/test_interop", "WSLENV": "PATH/l",
+                        "WSL_DISTRO_NAME": "test", "GITHUB_TOKEN": "private"}.items():
+        monkeypatch.setenv(name, value)
+    Path(executable).write_text("""#!/bin/sh
+[ "$WSL_INTEROP" = /run/WSL/test_interop ] &&
+[ "$WSLENV" = PATH/l ] &&
+[ "$WSL_DISTRO_NAME" = test ] &&
+[ -z "${GITHUB_TOKEN+x}" ] || exit 1
+echo codex-cli 0.9.9
+""")
+    assert asyncio.run(CLIUpdates(db, executable).check())["status"] == "available"
+
+
+def test_version_probe_rejects_ambiguous_output(db, executable):
+    Path(executable).write_text("#!/bin/sh\necho codex-cli 0.9.9\necho codex-cli 0.10.0\n")
+    assert asyncio.run(CLIUpdates(db, executable).check())["status"] == "parse_error"
+    cli.fetch_latest.assert_not_awaited()
+
+
+def test_github_api_error_keeps_installed_version_and_http_status(db, executable):
+    request = httpx.Request("GET", cli.SOURCES["GitHub"])
+    cli.fetch_latest.side_effect = httpx.HTTPStatusError(
+        "rate limited", request=request, response=httpx.Response(403, request=request))
+    first = CLIUpdates(db, executable)
+    result = asyncio.run(first.check())
+    assert (result["status"], result["current"], result["http_status"]) == ("github_api_error", "0.9.9", 403)
+    assert result["latest"] is None and CLIUpdates(db, executable).result.http_status == 403
 
 
 def test_version_probe_rejects_excessive_output(db, executable):
@@ -244,14 +286,14 @@ def test_backoff_timeout_and_recovery(db, executable, monkeypatch):
     service.configure(UpdateSettings(interval_hours=1))
     monkeypatch.setattr(cli, "NETWORK_TIMEOUT", .05)
     cli.fetch_latest.side_effect = hang
-    assert asyncio.run(service.check())["status"] == "network_error"
+    assert asyncio.run(service.check())["status"] == "network_timeout"
     assert 299 <= service.delay() <= 300
     cli.fetch_latest.side_effect = httpx.ConnectError("offline")
     for delay in (600, 1200, 2400, 3600, 3600):
-        assert asyncio.run(service.check())["status"] == "network_error"
+        assert asyncio.run(service.check())["status"] == "github_api_error"
         assert delay - 1 <= service.delay() <= delay
     cli.fetch_latest.side_effect = ValueError()
-    assert asyncio.run(service.check())["status"] == "parse_error"
+    assert asyncio.run(service.check())["status"] == "release_parse_error"
     cli.fetch_latest.side_effect = None
     assert asyncio.run(service.check())["status"] == "available"
     assert service.result.failures == 0 and 3599 <= service.delay() <= 3600
@@ -269,7 +311,7 @@ def test_api_offline_and_task_execution(settings, executable, git_repo):
             if not result["checking"]:
                 break
             time.sleep(.01)
-        assert result["status"] == "network_error"
+        assert result["status"] == "github_api_error"
         assert result["current"] == "0.9.9" and result["latest"] is None
         assert result["path"] == executable and result["checked_at"]
         assert client.get(url).json() == result
@@ -295,7 +337,7 @@ def test_api_offline_and_task_execution(settings, executable, git_repo):
                 break
             time.sleep(.01)
         assert not data["enabled"] and data["interval_hours"] == 24
-        assert data["status"] == "network_error"
+        assert data["status"] == "github_api_error"
         cli.fetch_latest.assert_not_awaited()
 
 

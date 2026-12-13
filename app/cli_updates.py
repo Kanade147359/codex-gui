@@ -37,6 +37,9 @@ NETWORK_TIMEOUT = 10
 VERSION_BYTES = 4096
 REAP_TIMEOUT = 0.5
 STOP_TIMEOUT = 1.0
+PROBE_ENV = ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "CODEX_HOME",
+             "WSL_INTEROP", "WSLENV", "WSL_DISTRO_NAME")
+VERSION_LINE = re.compile(r"codex(?:-cli)?[ \t]+(\S+)", re.IGNORECASE)
 
 
 class UpdatesStopped(RuntimeError):
@@ -57,7 +60,8 @@ class UpdateSettings(BaseModel):
 
 class CheckResult(BaseModel):
     status: Literal["unchecked", "available", "current", "missing", "cli_error", "relative_path",
-                    "network_error", "parse_error", "check_error"] = "unchecked"
+                    "cli_timeout", "network_error", "network_timeout", "parse_error", "release_parse_error",
+                    "github_api_error", "check_error"] = "unchecked"
     path: str | None = None
     source: str | None = None
     current: str | None = None
@@ -65,6 +69,7 @@ class CheckResult(BaseModel):
     checked_at: float | None = None
     failures: int = Field(default=0, ge=0, le=10)
     executable: str | None = None
+    http_status: int | None = None
 
     @model_validator(mode="after")
     def validate_cached_comparison(self):
@@ -116,6 +121,16 @@ async def _version_output(proc: asyncio.subprocess.Process, reader: asyncio.Stre
     return output
 
 
+def parse_installed_version(output: bytes) -> Version:
+    lines = [line.strip() for line in output.decode("utf-8-sig", errors="replace").splitlines() if line.strip()]
+    labeled = {match[1] for line in lines if (match := VERSION_LINE.fullmatch(line))}
+    if len(labeled) == 1:
+        return Version.parse(labeled.pop().removeprefix("v"))
+    if not labeled and len(lines) == 1:
+        return Version.parse(lines[0].removeprefix("v"))
+    raise ValueError("Expected one Codex version")
+
+
 async def installed_version(path: str) -> Version:
     # Own the read end separately. asyncio's subprocess PIPE can keep wait() blocked
     # after the direct child exits if a detached descendant inherited its stdout.
@@ -131,10 +146,10 @@ async def installed_version(path: str) -> Version:
                 # Keep a session leader until EOF so a wrapper exiting before
                 # its helpers cannot leave an unowned process group on timeout.
                 # Pass the path as data, never interpolate it into shell source.
-                "/bin/sh", "-c", '"$1" --version </dev/null; rc=$?; exec 1>&-; read -r done; exit "$rc"',
+                "/bin/sh", "-c", '"$1" --version </dev/null 2>&1; rc=$?; exec 1>&-; read -r done; exit "$rc"',
                 "codex-version", path, start_new_session=True, stdin=asyncio.subprocess.PIPE,
                 stdout=writer, stderr=asyncio.subprocess.DEVNULL,
-                env={k: os.environ[k] for k in ("HOME", "PATH", "LANG", "CODEX_HOME") if k in os.environ})
+                env={k: os.environ[k] for k in PROBE_ENV if k in os.environ})
         try:
             output = await asyncio.wait_for(_version_output(proc, reader), CLI_TIMEOUT)
         finally:
@@ -150,8 +165,7 @@ async def installed_version(path: str) -> Version:
             transport.close()
     if proc.returncode:
         raise OSError("Codex version probe failed")
-    version = output.decode().strip().removeprefix("codex-cli ").removeprefix("codex ")
-    return Version.parse(version.strip().removeprefix("v"))
+    return parse_installed_version(output)
 
 
 def stable_version(source: str, data: object) -> Version:
@@ -172,9 +186,10 @@ def stable_version(source: str, data: object) -> Version:
 
 async def fetch_latest(source: str) -> Version:
     # Fixed public URLs only. Never inherit proxy credentials, follow redirects or send local metadata.
+    accept = "application/vnd.github+json" if source == "GitHub" else "application/json"
     async with (
         httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=NETWORK_TIMEOUT) as client,
-        client.stream("GET", SOURCES[source], headers={"Accept": "application/json"}) as response,
+        client.stream("GET", SOURCES[source], headers={"Accept": accept}) as response,
     ):
         response.raise_for_status()
         body = bytearray()
@@ -289,6 +304,43 @@ class CLIUpdates:
         await asyncio.shield(self.request_check())
         return self.snapshot()
 
+    async def _compare(self, result):
+        try:
+            identity = await asyncio.to_thread(locate, self.command)
+            if self._stopping:
+                return
+            if identity is None:
+                result.status = "missing"
+                return
+            result.path, result.source, result.executable = identity
+            current = await installed_version(result.path)
+        except asyncio.TimeoutError:
+            result.status = "cli_timeout"
+            return
+        except (OSError, RuntimeError):
+            result.status = "cli_error"
+            return
+        except ValueError:
+            result.status = "parse_error"
+            return
+        if self._stopping:
+            return
+
+        result.current = str(current)
+        try:
+            latest = await asyncio.wait_for(fetch_latest(result.source), NETWORK_TIMEOUT)
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            result.status = "network_timeout"
+        except ValueError:
+            result.status = "release_parse_error"
+        except (OSError, httpx.HTTPError) as exc:
+            result.status = "github_api_error" if result.source == "GitHub" else "network_error"
+            if isinstance(exc, httpx.HTTPStatusError):
+                result.http_status = exc.response.status_code
+        else:
+            result.latest = str(latest)
+            result.status = "available" if current < latest else "current"
+
     async def _refresh(self):
         if self.fixed_relative:
             return
@@ -299,24 +351,7 @@ class CLIUpdates:
             return
         result = CheckResult()
         try:
-            identity = await asyncio.to_thread(locate, self.command)
-            if self._stopping:
-                return
-            if identity is None:
-                result.status = "missing"
-            else:
-                result.path, result.source, result.executable = identity
-                current = await installed_version(result.path)
-                if self._stopping:
-                    return
-                result.current = str(current)
-                latest = await asyncio.wait_for(fetch_latest(result.source), NETWORK_TIMEOUT)
-                result.latest = str(latest)
-                result.status = "available" if current < latest else "current"
-        except ValueError:
-            result.status = "parse_error"
-        except (OSError, asyncio.TimeoutError, httpx.HTTPError):
-            result.status = "network_error" if result.current else "cli_error"
+            await self._compare(result)
         except Exception:
             log.exception("Codex CLI update check failed")
             result.status = "check_error"
