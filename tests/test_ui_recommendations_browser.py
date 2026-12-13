@@ -84,14 +84,16 @@ def test_deferred_dashboard_shows_measurements_and_exclusions(browser, gui_url):
     sample(db, "c", astra, "persistent", costs=(100, 200), at=now_iso())
     db._execute("UPDATE turns SET model='gpt-6.2-sol' WHERE task_id='c' AND turn=2")
     sample(db, "d", astra, "default", prompt="Review logs", costs=(10,), at=now_iso())
+    sample(db, "e", "gpt-6.2-sol", "high", prompt="Add logs", costs=(2_000_000_000,), at=now_iso())
+    sample(db, "f", "gpt-6.1-sol", "high", prompt="Test logs", costs=(2_000,), at=now_iso())
     page = browser.new_page(viewport={"width": 320, "height": 850})
     page.goto(url)
     dashboard = page.locator("#dashboard-recommendation")
     expect(dashboard).to_contain_text("Recommendation deferred")
-    expect(dashboard).to_contain_text("4 tasks with recorded usage across all profiles")
+    expect(dashboard).to_contain_text("6 tasks with recorded usage across all profiles")
     dashboard.locator("summary").click()
     for label in ("GPT-6.3 Astra · Persistent", "95% CI", "P95 1 min 5 s", "Cached input 1M",
-                  "Uncached input 1M", "Output 10", "Reasoning 3", "Total 2M", "Tokens per gate pass —",
+                  "Uncached input 1M", "Output 10", "Reasoning 3", "Total 2M", "Total 2B", "Total 2.01K", "Tokens per gate pass —",
                   "Mixed execution settings or sessions (1)", "Unknown model, effort or service tier (1)",
                   "Incomplete usage or timing (1)"):
         expect(dashboard).to_contain_text(label)

@@ -111,6 +111,8 @@ def test_local_failures_do_not_contact_registry(db, executable, monkeypatch):
 @pytest.mark.parametrize("version_output", [
     "echo 'launcher warning'; printf 'codex-cli 0.9.9\\r\\n'",
     "echo 'launcher warning'; echo 'codex-cli 0.9.9' >&2",
+    "echo 'launcher warning' >&2; echo 0.9.9",
+    "echo 'codex-cli warning'; echo 'codex-cli 0.9.9'",
     "echo v0.9.9",
 ])
 def test_version_probe_accepts_launcher_output(db, executable, version_output):
@@ -290,7 +292,7 @@ def test_backoff_timeout_and_recovery(db, executable, monkeypatch):
     assert 299 <= service.delay() <= 300
     cli.fetch_latest.side_effect = httpx.ConnectError("offline")
     for delay in (600, 1200, 2400, 3600, 3600):
-        assert asyncio.run(service.check())["status"] == "github_api_error"
+        assert asyncio.run(service.check())["status"] == "network_error"
         assert delay - 1 <= service.delay() <= delay
     cli.fetch_latest.side_effect = ValueError()
     assert asyncio.run(service.check())["status"] == "release_parse_error"
@@ -311,7 +313,7 @@ def test_api_offline_and_task_execution(settings, executable, git_repo):
             if not result["checking"]:
                 break
             time.sleep(.01)
-        assert result["status"] == "github_api_error"
+        assert result["status"] == "network_error"
         assert result["current"] == "0.9.9" and result["latest"] is None
         assert result["path"] == executable and result["checked_at"]
         assert client.get(url).json() == result
@@ -337,7 +339,7 @@ def test_api_offline_and_task_execution(settings, executable, git_repo):
                 break
             time.sleep(.01)
         assert not data["enabled"] and data["interval_hours"] == 24
-        assert data["status"] == "github_api_error"
+        assert data["status"] == "network_error"
         cli.fetch_latest.assert_not_awaited()
 
 

@@ -125,6 +125,19 @@ def test_timings_and_tiers_are_separate(db):
     assert stats["priority"]["recorded"] == 1
 
 
+def test_compaction_usage_is_measured_but_excluded_from_recommendations(db):
+    sample(db, "a", costs=(100, 200))
+    attempt = db.list_attempts("a")[1]
+    db.update_attempt(attempt["id"], trigger_kind="compact")
+    db._execute("UPDATE turns SET kind='compact', reasoning_output_tokens=NULL WHERE task_id='a' AND turn=2")
+    summary = compare(db)["overview"]
+    assert summary["exclusions"] == {"incomparable_input": 1}
+    stats, = summary["stats"]
+    assert stats["total_tokens"] == stats["tokens_per_pass"] == 320
+    assert (stats["reported_reasoning_tokens"], stats["reasoning_turns"], stats["measured_turns"]) == (3, 1, 2)
+    assert stats["reasoning_output_tokens"] is None
+
+
 def test_nearest_rank_p95_uses_task_attempt_time_not_average(db):
     for i in range(20):
         task = f"a{i}"

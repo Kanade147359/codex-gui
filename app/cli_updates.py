@@ -121,13 +121,18 @@ async def _version_output(proc: asyncio.subprocess.Process, reader: asyncio.Stre
     return output
 
 
-def parse_installed_version(output: bytes) -> Version:
+def parse_installed_version(output: bytes | bytearray) -> Version:
     lines = [line.strip() for line in output.decode("utf-8-sig", errors="replace").splitlines() if line.strip()]
-    labeled = {match[1] for line in lines if (match := VERSION_LINE.fullmatch(line))}
-    if len(labeled) == 1:
-        return Version.parse(labeled.pop().removeprefix("v"))
-    if not labeled and len(lines) == 1:
-        return Version.parse(lines[0].removeprefix("v"))
+    labeled = set()
+    bare = set()
+    for line in lines:
+        match = VERSION_LINE.fullmatch(line)
+        with suppress(ValueError):
+            version = Version.parse((match[1] if match else line).removeprefix("v"))
+            (labeled if match else bare).add(str(version))
+    candidates = labeled or bare
+    if len(candidates) == 1:
+        return Version.parse(candidates.pop())
     raise ValueError("Expected one Codex version")
 
 
@@ -145,6 +150,8 @@ async def installed_version(path: str) -> Version:
             proc = await asyncio.create_subprocess_exec(
                 # Keep a session leader until EOF so a wrapper exiting before
                 # its helpers cannot leave an unowned process group on timeout.
+                # Route only the CLI's stderr to the pipe. The waiting shell
+                # must retain no write descriptor after closing its stdout.
                 # Pass the path as data, never interpolate it into shell source.
                 "/bin/sh", "-c", '"$1" --version </dev/null 2>&1; rc=$?; exec 1>&-; read -r done; exit "$rc"',
                 "codex-version", path, start_new_session=True, stdin=asyncio.subprocess.PIPE,
@@ -333,10 +340,11 @@ class CLIUpdates:
             result.status = "network_timeout"
         except ValueError:
             result.status = "release_parse_error"
-        except (OSError, httpx.HTTPError) as exc:
+        except httpx.HTTPStatusError as exc:
             result.status = "github_api_error" if result.source == "GitHub" else "network_error"
-            if isinstance(exc, httpx.HTTPStatusError):
-                result.http_status = exc.response.status_code
+            result.http_status = exc.response.status_code
+        except (OSError, httpx.HTTPError):
+            result.status = "network_error"
         else:
             result.latest = str(latest)
             result.status = "available" if current < latest else "current"

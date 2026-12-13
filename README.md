@@ -202,7 +202,7 @@ Dashboard shows the recommendation for the most common task profile and measurem
 | Setting | Default | Notes |
 | --- | --- | --- |
 | Model | Codex default or explicit `CODEX_GUI_PREFERRED_MODEL` | `Use Codex default` / `Other…` are also selectable |
-| Reasoning | Configured Codex effort for the default model, otherwise **Low** when supported | `Auto` = the Codex / model default. Only values supported by the model can be chosen (Low–Ultra) |
+| Reasoning | Configured Codex effort for the default model, otherwise **Low** when supported | `Auto` uses the Codex or model default. Available values come from the CLI catalog. |
 | Speed | **Standard** | Choosing Fast shows a small note: *Fast mode consumes included usage more quickly.* |
 | Output verbosity | **Low** (Advanced) | `model_verbosity` |
 | Auto approve | **ON** | Equivalent to `--approve-for-me` ([Auto Approval and Network Access](#auto-approval-and-network-access)) |

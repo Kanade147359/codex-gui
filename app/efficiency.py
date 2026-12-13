@@ -270,7 +270,7 @@ def aggregate(rows: Iterable[tuple[dict, Optional[str], Optional[str], bool]]) -
             "anomalies": anomalies, "input_tokens": tokens["input_tokens"],
             "output_tokens": tokens["output_tokens"],
             "reasoning_output_tokens": reasoning_tokens if reasoning_turns and reasoning_turns == turns else None,
-            "reasoning_turns": reasoning_turns,
+            "reported_reasoning_tokens": reasoning_tokens if reasoning_turns else None, "reasoning_turns": reasoning_turns,
             "total_tokens": tokens["input_tokens"] + tokens["output_tokens"],
             "cached_input_tokens": tokens["cached_input_tokens"],
             "cache_write_input_tokens": tokens["cache_write_input_tokens"], "long_context_requests": lc_requests,

@@ -44,9 +44,11 @@ def aggregate(rows):
     passed = sum(r["passed"] for r in gated)
     measured = [r for r in rows if r["measured"]]
     # Cached input and reasoning output are subsets. Never add them to input + output.
-    totals = {k: sum(r[k] for r in measured) if measured and all(r[k] is not None for r in measured) else None
-              for k in (*REQUIRED_KEYS, "reasoning_output_tokens")}
+    totals = {k: sum(r[k] for r in measured) if measured else None for k in REQUIRED_KEYS}
     cost = totals["input_tokens"] + totals["output_tokens"] if measured else None
+    measured_turns = sum(r["recorded_turns"] for r in measured)
+    reasoning_turns = sum(r["reasoning_turns"] for r in measured)
+    reported_reasoning = sum(r["reported_reasoning_tokens"] or 0 for r in measured) if reasoning_turns else None
     durations = sorted(r["seconds"] for r in rows if r["seconds"] is not None)
     gated_cost = sum(r["input_tokens"] + r["output_tokens"] for r in gated) if all(r["measured"] for r in gated) else None
     return dict(model=rows[0]["model"], effort=rows[0]["effort"], samples=len(rows),
@@ -54,6 +56,8 @@ def aggregate(rows):
                 passed=passed, gate_samples=len(gated), gate_pass_rate=passed / len(gated) if gated else None,
                 gate_pass_ci95=wilson_interval(passed, len(gated)), measured=len(measured), **totals,
                 uncached_input_tokens=totals["input_tokens"] - totals["cached_input_tokens"] if measured else None,
+                measured_turns=measured_turns, reasoning_turns=reasoning_turns, reported_reasoning_tokens=reported_reasoning,
+                reasoning_output_tokens=reported_reasoning if reasoning_turns == measured_turns else None,
                 total_tokens=cost,
                 completion_tokens=sum(r["input_tokens"] + r["output_tokens"] for r in measured if r["gated"] and r["passed"])
                 if any(r["gated"] and r["passed"] for r in measured) else None,
@@ -122,7 +126,7 @@ def report(db, catalog, retry_triggers, now=None):
     since, until = [(end - timedelta(days=d)).strftime("%Y-%m-%dT%H:%M:%SZ") for d in (DAYS, 0)]
     models = catalog["models"]
     supported = {(m["slug"], e, tier) for m in models for e in m["efforts"]
-                 for tier in ("default", *(t["id"] for t in m["service_tiers"]))}
+                 for tier in ("default", *(t["id"] for t in m.get("service_tiers", [])))}
     available = {m["slug"] for m in models}
     groups = defaultdict(list)
     history = []

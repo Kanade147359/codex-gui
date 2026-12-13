@@ -44,6 +44,10 @@ const num = (n) => (n == null ? "-" : Number(n).toLocaleString("en-US"));
 const pct = (r) => (r == null ? "-" : r.toFixed(r >= 99.95 || r === 0 ? 0 : 1) + "%");
 const compactTokens = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
 const tokenCount = (n) => n == null ? "—" : compactTokens.format(n);
+function reasoningCount(data, turns) {
+  const amount = tokenCount(data.reported_reasoning_tokens);
+  return data.reasoning_turns === turns || !turns ? amount : `${amount} (${data.reasoning_turns}/${turns} turns reported)`;
+}
 function duration(seconds) {
   if (seconds == null) return "—";
   if (seconds < 60) return `${seconds} s`;
@@ -74,8 +78,7 @@ function efficiencyRows(a, mode) {
     if (!a.turns) { rows.push(["Savings", "no turns in this period"]); return rows; }
   } else rows.push(["Cache read (cached input)", tokenCount(a.cached_input_tokens)], ["Cache write", tokenCount(a.cache_write_input_tokens)],
     ["Uncached input", tokenCount(a.uncached_input_tokens)], ["Cache hit", pct(a.cache_hit_rate)]);
-  rows.push(["Output", tokenCount(a.output_tokens)], ["Reasoning (within output)", a.reasoning_output_tokens == null
-    ? `— (${a.reasoning_turns}/${a.turns} turns reported)` : tokenCount(a.reasoning_output_tokens)]);
+  rows.push(["Output", tokenCount(a.output_tokens)], ["Reasoning (within output)", reasoningCount(a, a.turns)]);
   if (!t.turns) { rows.push(["Savings", "pricing unavailable"]); return rows; }
   if (mode === "period") {
     rows.push(["Cache write cost (API-equivalent)", f(eqUsd, (b) => b.usd.cache_write_cost)],
@@ -528,8 +531,8 @@ function initDashboard() {
       Gate ${gate} · Tokens per gate pass ${tokenCount(s.tokens_per_pass)}<br>
       Median ${duration(s.median_seconds)} · P95 ${duration(s.p95_seconds)} (${s.timing_samples}/${s.samples} timed)<br>
       Cached input ${tokenCount(s.cached_input_tokens)} · Uncached input ${tokenCount(s.uncached_input_tokens)} ·
-      Output ${tokenCount(s.output_tokens)} · Reasoning ${tokenCount(s.reasoning_output_tokens)} · Total ${tokenCount(s.total_tokens)}<br>
-      ${s.measured}/${s.samples} complete usage records · ${num(s.retries)} retries</li>`;
+      Output ${tokenCount(s.output_tokens)} · Reasoning ${reasoningCount(s, s.measured_turns)} · Total ${tokenCount(s.total_tokens)}<br>
+      ${s.recorded} tasks with recorded usage · ${s.measured}/${s.samples} complete usage records · ${num(s.retries)} retries</li>`;
   }
 
   function recommendationHtml(key, dashboard = false) {

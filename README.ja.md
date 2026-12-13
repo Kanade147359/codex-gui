@@ -199,7 +199,7 @@ Dashboard には直近90日で最も件数の多いタスク分類の推奨と�
 | 設定 | 既定 | 備考 |
 | --- | --- | --- |
 | Model | Codex default または明示した `CODEX_GUI_PREFERRED_MODEL` | `Use Codex default` / `Other…` も選べる |
-| Reasoning | 既定モデルでは Codex の設定を優先。未設定時は対応していれば **Low** | `Auto` = Codex / モデルの既定。選べるのはそのモデルが対応する値だけ（Low〜Ultra） |
+| Reasoning | 既定モデルでは Codex の設定を優先。未設定時は対応していれば **Low** | `Auto` は Codex またはモデルの既定値を使用します。選択肢は CLI カタログに従います。 |
 | Speed | **Standard** | Fast を選ぶと小さく *Fast mode consumes included usage more quickly.* |
 | Output verbosity | **Low**（Advanced） | `model_verbosity` |
 | Auto approve | **ON** | `--approve-for-me` 相当（[自動承認とネットワーク](#自動承認とネットワーク)） |

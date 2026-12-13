@@ -1273,9 +1273,10 @@ class Database:
                            count(DISTINCT coalesce(nullif(t.reasoning_effort, ''), '')) AS efforts,
                            sum(input_tokens) AS input_tokens, sum(cached_input_tokens) AS cached_input_tokens,
                            sum(output_tokens) AS output_tokens,
-                           CASE WHEN min(coalesce(reasoning_output_tokens BETWEEN 0 AND output_tokens, 0))
-                                THEN sum(reasoning_output_tokens) END AS reasoning_output_tokens,
-                           min(t.status = 'completed' AND t.kind = 'turn') AS complete,
+                           sum(CASE WHEN reasoning_output_tokens BETWEEN 0 AND output_tokens
+                                    THEN reasoning_output_tokens END) AS reported_reasoning_tokens,
+                           sum(coalesce(reasoning_output_tokens BETWEEN 0 AND output_tokens, 0)) AS reasoning_turns,
+                           min(t.status = 'completed') AS complete,
                            min(input_tokens >= cached_input_tokens AND cached_input_tokens >= 0
                                AND output_tokens >= 0) AS valid
                     FROM recent r JOIN turns t ON t.task_id = r.id GROUP BY t.task_id
@@ -1311,7 +1312,8 @@ class Database:
                        r.task_outcome = 'success' AND evidence_result = 'PASS' AS passed,
                        a.retries, a.seconds, coalesce(u.turns, 0) AS recorded_turns,
                        u.turns = a.attempts AND u.valid AND u.complete AS measured,
-                       u.input_tokens, u.cached_input_tokens, u.output_tokens, u.reasoning_output_tokens,
+                       u.input_tokens, u.cached_input_tokens, u.output_tokens,
+                       u.reported_reasoning_tokens, u.reasoning_turns,
                        coalesce(u.models > 1 OR u.efforts > 1 OR u.tiers > 1 OR u.sessions > 1
                                 OR u.profiles > 1 OR u.verbosities > 1, 0)
                            OR coalesce(a.min_effort != a.max_effort OR a.tiers > 1, 0)
