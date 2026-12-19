@@ -22,7 +22,11 @@ WAIT_PREFIX = "Waiting for storage: "
 
 
 class CheckoutDeferred(Exception):
-    """The caller requires a checkout but no Git or task side effect has started."""
+    """The checkout or launch could not proceed at this time."""
+
+    def __init__(self, reason, *, storage_pressure=False):
+        super().__init__(reason)
+        self.storage_pressure = storage_pressure
 
 
 def disk_state(path):

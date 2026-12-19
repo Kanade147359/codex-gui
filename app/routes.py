@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import time
 from pathlib import Path
 from typing import Literal, Optional, Union
 
@@ -21,6 +22,7 @@ from .dependency_graph import graph_view
 from .fs_browser import BrowseError, list_dir
 from .task_manager import RETRY_TRIGGERS, TaskError, TaskManager
 from .logstore import log_page
+from .notification_store import auth_available
 from .gc_processes import _trusted_helper
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent / "templates"))
@@ -384,7 +386,11 @@ def login_error(e: LoginError) -> HTTPException:
 async def codex_account(request: Request):
     """Whether Codex is signed in (and as whom), plus the state of a sign-in in progress."""
     try:
-        return await manager(request).codex_login.status()
+        m = manager(request)
+        result = await m.codex_login.status()
+        if result["signed_in"]:
+            auth_available(m.db, int(time.time()))
+        return result
     except LoginError as e:
         raise login_error(e)
 

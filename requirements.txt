@@ -8,3 +8,4 @@ Pillow>=10.4
 PyYAML>=6.0
 python-multipart>=0.0.9
 tomli>=2; python_version < "3.11"
+pywebpush>=2,<3

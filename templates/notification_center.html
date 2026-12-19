@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}通知 · Codex GUI{% endblock %}
+{% block page %}notifications{% endblock %}
+{% block content %}
+<section class="notice-page" id="notice-center">
+  <header class="notice-heading">
+    <h1>通知</h1>
+    <a class="button" href="/notifications/settings">通知設定</a>
+  </header>
+  <div class="notice-controls">
+    <label><input type="checkbox" id="notice-action"> 未解決の要対応のみ</label>
+    <button type="button" id="notice-read-page" disabled>表示中を既読</button>
+  </div>
+  <p class="muted" id="notice-status" role="status"></p>
+  <ol class="notice-list" id="notice-items"></ol>
+  <div class="notice-controls">
+    <button id="notice-prev" type="button" disabled>新しい履歴</button>
+    <button id="notice-next" type="button" disabled>古い履歴</button>
+  </div>
+</section>
+{% endblock %}

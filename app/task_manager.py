@@ -39,6 +39,8 @@ from .database import Database, DependencyError, ScheduledError
 from .instructions import load_instructions
 from .logstore import TaskLog, read_log
 from .notifications import log_entry
+from . import notification_store as user_notices
+from .task_notifications import TaskNotices, process_fault, quota_until
 from .procinfo import process_identity, same_process
 from .recovery import NO_THREAD_NOTE, RECOVERY_PROMPT, Failure
 from .scheduler import Scheduler
@@ -159,6 +161,7 @@ class TaskManager:
         self.runner.temporary_dir = settings.home / "tmp" / "probes"
         self.runner.instructions = load_instructions(settings.instructions_path)
         self._app_server = app_server
+        self.task_notices = TaskNotices(db)
         self._jobs: dict[str, asyncio.Task] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._active_turns: dict[str, dict] = {}   # task id -> {"thread", "turn"} of the turn being run (app-server)
@@ -218,6 +221,7 @@ class TaskManager:
         if self._app_server is None:
             self._app_server = AppServerClient(self.settings.codex_bin, self.settings.subscription_only)
             self._app_server.on_global(self._on_global_notification)
+        self._app_server.interactive_requests = True
         await self._app_server.start()
         return self._app_server
 
@@ -234,10 +238,14 @@ class TaskManager:
                 f"({'API key' if kind == 'apiKey' else 'not signed in'}); sign in from the dashboard (or run `codex login`). "
                 "Codex GUI does not fall back to API billing.", 409, "not_subscription")
 
+        user_notices.auth_available(self.db, int(time.time()))
+
     # ---------- rate limits (display and history only) ----------
 
     def _on_global_notification(self, method: str, params: dict) -> None:
         self.codex_login.on_notification(method, params)
+        if method == "account/updated" and params.get("authMode") in ("chatgpt", "chatgptAuthTokens"):
+            user_notices.auth_available(self.db, int(time.time()))
         if method != "account/rateLimits/updated":
             return
         parsed = parse_rate_limits(params)
@@ -254,6 +262,10 @@ class TaskManager:
                 parsed[key] = prev.get(key)
         parsed["fetched_at"] = now_iso()
         self._limits, self._limits_at = parsed, time.monotonic()
+        if parsed.get("ordinary_usage_allowed") is True and not quota_exhausted(parsed):
+            user_notices.quota_available(self.db, int(time.time()))
+        elif quota_exhausted(parsed):
+            user_notices.quota_unavailable(self.db, int(time.time()), quota_until(parsed))
         if force_history or time.monotonic() - self._limits_history_at >= self.settings.rate_limit_history_seconds \
                 or self._limits_history_at == 0.0:
             self._limits_history_at = time.monotonic()
@@ -713,11 +725,11 @@ class TaskManager:
         space = self._storage_check(task["worktree"], exclude_task_id=task_id)
         if not space["can_start"]:
             detail = WAIT_PREFIX + space["reason"]
-            if task["status_detail"] != detail:
-                self.db.update_task(task_id, status_detail=detail)
+            if task["status_detail"] != detail or not task["notice_storage_wait"]:
+                self.db.update_task(task_id, status_detail=detail, notice_storage_wait=1)
             return False
-        if (task.get("status_detail") or "").startswith(WAIT_PREFIX):
-            self.db.update_task(task_id, status_detail="")
+        if task["notice_storage_wait"] or (task.get("status_detail") or "").startswith(WAIT_PREFIX):
+            self.db.update_task(task_id, status_detail="", notice_storage_wait=0)
         turn = self._pending_turn(task)
         if task["worktree_pending"]:
             turn.first_launch = True  # also covers pending retries saved before this field existed
@@ -774,6 +786,7 @@ class TaskManager:
                 if self._pause_for_dependencies(task_id, turn, log):
                     return
                 self.db.set_status(task_id, "starting")
+                self.task_notices.observe(task_id, "starting")
                 self._preparing.add(task_id)
                 if await self._prepare(task_id, log, turn):
                     if self._pause_for_dependencies(task_id, turn, log):
@@ -807,6 +820,7 @@ class TaskManager:
                 self._end_attempt(task_id, "failed", turn)
         finally:
             log.close()
+            self.task_notices.finish(task_id)
             self._overlap.discard(task_id)
             if self._jobs.get(task_id) is me:
                 del self._jobs[task_id]
@@ -838,7 +852,7 @@ class TaskManager:
             self._end_attempt(task_id, "dependency_wait", turn)
         return True
 
-    def _requeue_start(self, task_id, turn, log, result, detail):
+    def _requeue_start(self, task_id, turn, log, result, detail, *, storage_pressure=False):
         if task_id in self._stop_requested and task_id not in self._shutdown_starts:
             self._settle(task_id, log, turn, "stopped")
             return
@@ -847,8 +861,10 @@ class TaskManager:
         self._end_attempt(task_id, result, turn)
         if self.get(task_id)["status"] == "queued":
             self.db.release_claim(task_id)
+            if storage_pressure:
+                self.db.update_task(task_id, notice_storage_wait=1)
         else:
-            fields = {}
+            fields = {"notice_storage_wait": int(storage_pressure and task_id not in self._shutdown_starts)}
             if turn.thread_id:
                 turn.preserve_prepared_thread()
                 fields["pending_turn"] = turn.to_json()
@@ -882,7 +898,7 @@ class TaskManager:
         try:
             failure = await self._ensure_worktree(task, log)
         except CheckoutDeferred as error:
-            self._requeue_start(task_id, turn, log, "storage_wait", WAIT_PREFIX + str(error))
+            self._requeue_start(task_id, turn, log, "storage_wait", WAIT_PREFIX + str(error), storage_pressure=error.storage_pressure)
             return False
         if failure:
             log.add_system(f"cannot start: {failure.message}")
@@ -952,7 +968,7 @@ class TaskManager:
                                 raise CheckoutDeferred("checkout gate busy")
                             space = self._storage_check(str(wt), exclude_task_id=task["id"])
                             if not space["can_start"]:
-                                raise CheckoutDeferred(space["reason"])
+                                raise CheckoutDeferred(space["reason"], storage_pressure=True)
                             # If Git finishes before a crash, recovery must
                             # verify the exact branch and resolved commit.
                             self.db.update_task(task["id"], base_sha=sha, checkout_pinned=1)
@@ -1000,7 +1016,7 @@ class TaskManager:
                     raise CheckoutDeferred("checkout gate busy")
                 space = self._storage_check(str(wt), exclude_task_id=task["id"])
                 if not space["can_start"]:
-                    raise CheckoutDeferred(space["reason"])
+                    raise CheckoutDeferred(space["reason"], storage_pressure=True)
         return None
 
     async def _record_git_state(self, task: dict, log: TaskLog) -> None:
@@ -1062,6 +1078,8 @@ class TaskManager:
         fields.setdefault("finished_at", now_iso())
         fields.setdefault("exit_code", exit_code)
         fields.setdefault("completion_pending", 0)
+        fields.update(notice_compact=int(turn.kind == "compact"), notice_process_fault=process_fault(failure),
+                      notice_retry_limit=0, notice_storage_wait=0)
         result = {"completed": "completed", "stopped": "stopped", "interrupted": "shutdown",
                   "waiting-for-quota": "quota", "failed": "failed"}[status]
         if status == "completed":
@@ -1096,11 +1114,13 @@ class TaskManager:
             else:
                 detail = failure.message
                 if decision.reason == "retry_limit":
+                    fields["notice_retry_limit"] = 1
                     detail += f" (automatic retry limit reached: {task['retry_count']}/{task['max_retries']})"
                     log.add_system(f"automatic retry limit reached ({task['retry_count']}/{task['max_retries']}); giving up")
                 elif decision.reason == "auto_retry_disabled" and not failure.category == recovery.NON_RETRYABLE:
                     log.add_system("automatic retry is off for this task")
                 fields["status_detail"] = detail[:500]
+        fields["notice_quota_until"] = quota_until(self._limits) if status == "waiting-for-quota" else None
         self._end_attempt(task_id, result, turn, exit_code=exit_code, failure=failure)
         return self.db.set_status(task_id, status, **fields)["status"]
 
@@ -1300,6 +1320,7 @@ class TaskManager:
             self._settle(task_id, log, turn, "failed", failure=failure)
             return
         self.db.set_status(task_id, "running", pid=client.pid, proc_identity=process_identity(client.pid), started_at=started_at)
+        self.task_notices.observe(task_id, "tool" if compact else "thinking")
         if task_id in self._stop_requested:
             await self._interrupt(task_id)
 
@@ -1313,6 +1334,15 @@ class TaskManager:
                         log.add_system("codex did not finish after the interrupt; giving up on the turn")
                         break
                     continue
+                if method == "__server_request__":
+                    if task_id in self._stop_requested:
+                        client.decline_request(params["id"], params["method"])
+                    else:
+                        self.task_notices.incoming(task_id, info["turn"], self._attempts.get(task_id), client, params)
+                    continue
+                if method == "serverRequest/resolved":
+                    self.task_notices.resolved(task_id, params.get("requestId"))
+                    continue
                 if method == CLOSED["method"]:
                     raise AppServerError(params.get("reason", "app-server closed"), kind="closed")
                 tid = params.get("turnId") or (params.get("turn") or {}).get("id")
@@ -1324,6 +1354,8 @@ class TaskManager:
                         await self._interrupt(task_id)
                 if method in ("turn/started", "turn/completed") or method.startswith("item/"):
                     self._mark_started(task_id, turn)
+                if not compact:
+                    self.task_notices.progress(task_id, method, params)
                 guard = observer.feed(method, params)
                 if guard and task_id not in self._guard_stops:
                     # The retry guard owns this stop (an error Codex would keep retrying, or the same tool failing again
@@ -1358,6 +1390,7 @@ class TaskManager:
             lost = e
         finally:
             client.unsubscribe(thread_id)
+            self.task_notices.finish(task_id, decline=True)
 
         # Record the server's resolved default only in usage history. Do not pin it on future turns.
         effort = task["reasoning_effort"]
@@ -1370,6 +1403,7 @@ class TaskManager:
         info = self._active_turns.get(task_id)
         if not info or not info.get("turn"):
             return  # the turn id is not known yet; the loop interrupts as soon as it is
+        self.task_notices.finish(task_id, decline=True)
         self._stop_deadline.setdefault(task_id, time.monotonic() + self.settings.stop_grace_seconds)
         try:
             await (await self.client()).request("turn/interrupt", {"threadId": info["thread"], "turnId": info["turn"]}, timeout=15)
@@ -1473,6 +1507,7 @@ class TaskManager:
                        (f"\n… (+{len(turn.prompt) - INSTRUCTION_LOG_CHARS} chars)" if len(turn.prompt) > INSTRUCTION_LOG_CHARS else ""))
         log.add_system(f"started pid {proc.pid}: {' '.join(self.runner.build_command(task, turn.resume_thread))}")
         self.db.set_status(task_id, "running", pid=proc.pid, proc_identity=process_identity(proc.pid), started_at=now_iso())
+        self.task_notices.observe(task_id, "thinking")
         if task_id in self._stop_requested:  # stop arrived while starting
             asyncio.create_task(terminate_process(proc, self.settings.stop_grace_seconds))
 
@@ -1566,6 +1601,7 @@ class TaskManager:
 
     def _record_completion_pending(self, task_id: str, text: str, **fields) -> None:
         result = completion.parse_result(text)
+        self.task_notices.observe(task_id, "checking")
         self.db.update_task(task_id, completion_pending=1,
                             semantic_result=json.dumps(result) if result else "", **fields)
 
@@ -1576,9 +1612,10 @@ class TaskManager:
                 # Existing evidence PASS is not execution of the Autopilot validation profile.
                 result=completion.parse_result(text)
                 if result and result["status"]=="SUCCESS":
-                    fields.update(task_outcome="needs_review", approval_source="", approved_at=None,
+                    fields.update(task_outcome="needs_review", approval_source="", approved_at=None, notice_managed_review=1,
                                   outcome_reason="Autopilot candidate validation and independent review pending")
                 return fields
+            fields["notice_managed_review"] = 0
             return completion.approve_verified(fields, self.completion_approval_settings()["auto_approve_verified_success"])
         except Exception as e:
             # Check infrastructure errors are semantic uncertainty, never automatic process retries.
@@ -1668,6 +1705,8 @@ class TaskManager:
         """React to the parsed JSON events that matter here. Never raises: the log must keep flowing."""
         try:
             etype = event.get("type") if event else None
+            if etype:
+                self.task_notices.progress(task_id, etype, event)
             if etype in ("turn.started", "turn.completed") or (etype or "").startswith("item."):
                 self._mark_started(task_id, turn)
             if etype == "thread.started":
@@ -2263,6 +2302,7 @@ class TaskManager:
         - retry_wait: its timer lives in the database; only the worktree is checked again.
         Assumes one GUI process per database (it takes over claims of a previous process).
         """
+        user_notices.orphan_requests(self.db, int(time.time()))
         fixed = []
         for task in self.db.list_tasks_by_status(["queued", "starting", "running", "retry_wait", "completed"]):
             if self._reconcile(task, startup=True):
@@ -2310,6 +2350,7 @@ class TaskManager:
         # starting / running without a job in this process
         if same_process(task["pid"], task["proc_identity"]):
             self._adopted.add(task_id)
+            self.task_notices.observe(task_id, "unknown")
             note = (f"GUI restarted while this task was running; process {task['pid']} is still alive and is left running. "
                     "Its output can no longer be captured; the task is retried if that process ends unexpectedly.")
             TaskLog.note(self.log_path(task_id), note)
@@ -2450,7 +2491,9 @@ class TaskManager:
     def _present(self, task: dict, latest: Optional[dict], by_id: Optional[dict] = None,
                  edges: Optional[dict] = None, scheduled: Optional[dict] = None) -> dict:
         """The task plus the derived figures the UI shows (cache, context, quota, model, retry suggestion, dependencies)."""
-        for internal in ("pending_turn", "claimed_by", "claimed_at", "proc_identity"):
+        for internal in ("pending_turn", "claimed_by", "claimed_at", "proc_identity", "notice_storage_wait",
+                         "notice_retry_limit", "notice_process_fault", "notice_quota_until", "notice_compact",
+                         "notice_managed_review"):
             task.pop(internal, None)
         task["execution_status"] = task["status"]
         task.update(self._dependency_view(task, by_id, edges))

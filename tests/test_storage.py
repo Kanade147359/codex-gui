@@ -10,11 +10,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app import storage
+from app import notification_store, storage
 from app.artifact_gc import launch_guard
 from app.build_environment import BuildEnvironment
 from app.config import Settings
 from app.main import create_app
+from app.notification_delivery import Policy
 from app.storage import GIB, StorageGuard, TemporaryCollector, WAIT_PREFIX
 from conftest import FakeRunner, wait_for
 
@@ -79,6 +80,8 @@ def test_capacity_wait_defers_checkout_then_runs_once(git_repo, make_manager, mo
             assert row["status"] == "queued" and row["claimed_by"] is None
             assert row["status_detail"].startswith(WAIT_PREFIX)
             assert row["retry_count"] == 0 and not m.db.list_attempts(tid)
+            alerts = notification_store.listing(m.db, 2**63-1, False, 25, Policy().in_app)["items"]
+            assert [n["kind"] for n in alerts].count("storage") == 1
             assert row["worktree_pending"] and not Path(row["worktree"]).exists()
             free[0] = 50 * GIB
             m._tick_queue()
@@ -87,6 +90,9 @@ def test_capacity_wait_defers_checkout_then_runs_once(git_repo, make_manager, mo
             assert len(m.db.list_attempts(tid)) == 1
             assert done["worktree"] == task["worktree"] and Path(done["worktree"]).is_dir()
             assert not done["worktree_pending"] and not done["status_detail"].startswith(WAIT_PREFIX)
+            alerts = notification_store.listing(m.db, 2**63-1, False, 25, Policy().in_app)["items"]
+            assert [n["kind"] for n in alerts].count("storage_recovered") == 1
+            assert next(n for n in alerts if n["kind"] == "storage")["resolved"] is not None
         finally:
             await m.shutdown()
 

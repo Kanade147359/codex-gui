@@ -14,6 +14,11 @@ from .cli_updates import CLIUpdates
 from .codex_runner import CodexRunner
 from .config import Settings
 from .database import Database
+from .gui_auth import GuiAuth, guard, router as gui_auth_router, secure_database
+from .notification_delivery import Notifications
+from .notification_routes import router as notification_router
+from .notification_pull_requests import PullRequests, allowed_repositories
+from .notification_transport import external_origin, ntfy_targets
 from .routes import router
 from .file_routes import router as file_router
 from .attachments import AttachmentError
@@ -41,12 +46,15 @@ def create_app(settings: Optional[Settings] = None, runner: Optional[CodexRunner
     settings = settings or Settings.from_env()
     ensure_startup_space(settings.home)
     settings.ensure_dirs()
+    if settings.notification_password_file:
+        secure_database(settings.db_path)
     db = Database(settings.db_path)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.manager.recover()
         app.state.manager.scheduler.start()
+        app.state.notices.start()
         diagnostics = None
         if ssh_agent.diagnostics_enabled():
             # Background: ssh -T may take seconds and must not delay startup.
@@ -58,6 +66,7 @@ def create_app(settings: Optional[Settings] = None, runner: Optional[CodexRunner
             yield
         finally:
             await app.state.cli_updates.stop()
+            await app.state.notices.stop()
             if diagnostics:
                 diagnostics.cancel()
             await app.state.manager.shutdown()
@@ -71,8 +80,19 @@ def create_app(settings: Optional[Settings] = None, runner: Optional[CodexRunner
         return JSONResponse(status_code=getattr(error, 'status', 400),
                             content={'detail': {'message': str(error), 'code': 'invalid_attachment' if isinstance(error, AttachmentError) else 'task_file'}})
     app.state.settings = settings
+    app.state.gui_auth = GuiAuth(db, settings)
+    app.state.notices = Notifications(db, settings, app.state.gui_auth, ntfy_targets(settings.notification_ntfy_targets),
+                                      external_origin(settings.notification_external_url))
+    app.middleware("http")(guard)
+    app.include_router(gui_auth_router)
+    app.include_router(notification_router)
     app.state.completion_validation = completion.validation_capability()
     app.state.manager = TaskManager(settings, db, runner, app_server)
+    if app.state.manager.uses_app_server:
+        app.state.notices.probe = lambda: app.state.manager.read_limits("notification_check")
+    repositories = allowed_repositories(settings.notification_github_repos)
+    if repositories:
+        app.state.notices.pull_requests = PullRequests(db, repositories, app.state.notices.clock)
     app.state.catalog = ModelCatalog(settings.codex_bin)
     app.state.cli_updates = CLIUpdates(db, settings.codex_bin, settings.backend)
     app.include_router(router)

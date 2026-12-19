@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <link rel="manifest" href="/notification.webmanifest">
   <title>{% block title %}Codex GUI{% endblock %}</title>
   <link rel="stylesheet" href="{{ static_url('style.css') if static_url is defined else '/static/style.css?v=20261005' }}">
 </head>
@@ -12,6 +13,10 @@
     {% if request.app.state.settings.hiro_url %}<a href="{{ request.app.state.settings.hiro_url }}">HIRO</a>{% endif %}
     <a href="/autopilot">Autopilot history</a>
     <a href="/storage">Storage</a>
+    <a class="notice-bell" id="notice-bell" href="/notifications" aria-label="通知">
+      <span aria-hidden="true">🔔</span> <span>通知</span> <span id="notice-count" class="notice-count" hidden></span>
+    </a>
+    {% if request.state.gui_session %}<form method="post" action="/logout" class="gui-logout"><button type="submit">ログアウト</button></form>{% endif %}
     <a id="cli-notice" href="/#cli-updates" hidden></a>
     {% block topbar %}{% endblock %}
   </header>
@@ -26,6 +31,7 @@
   <script src="{{ static_url('context.js') if static_url is defined else '/static/context.js?v=20261005' }}"></script>
   <script src="{{ static_url('attachments.js') if static_url is defined else '/static/attachments.js?v=20261005' }}"></script>
   <script src="{{ static_url('files.js') }}"></script>
+  <script defer src="{{ static_url('user-notifications.js') }}"></script>
   <script src="{{ static_url('app.js') if static_url is defined else '/static/app.js?v=20261005' }}"></script>
 </body>
 </html>

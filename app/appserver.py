@@ -6,13 +6,14 @@ Protocol facts below were checked against codex-cli 0.159.2 (`codex app-server g
 - requests are {"id","method","params"}, answered by {"id","result"|"error"};
 - notifications carry no id; thread-scoped ones carry `params.threadId` (or `params.thread.id`);
 - the server may also *request* things from the client (approvals, user input). Those need an answer or the
-  turn stalls. With auto review / policy "never" they should not arrive; if one does, it is declined.
+  turn stalls. The task manager accepts supported requests tied to an active turn.
 """
 import asyncio
 import json
 from typing import Callable, Optional
 
 from .ssh_agent import child_env
+from .task_notifications import REQUEST_METHODS
 
 STREAM_LIMIT = 32 * 1024 * 1024
 CLOSED = {"method": "__closed__", "params": {}}
@@ -20,7 +21,7 @@ CLOSED = {"method": "__closed__", "params": {}}
 # What the GUI would never hand to Codex when it is meant to use the subscription login.
 API_KEY_VARS = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORGANIZATION", "OPENAI_PROJECT")
 
-# Answers for requests the server sends to the client: always "no". This GUI has no approval prompt.
+# Safe fallbacks for unsupported or inactive requests.
 _DECLINES = {
     "item/commandExecution/requestApproval": {"decision": "decline"},
     "item/fileChange/requestApproval": {"decision": "decline"},
@@ -80,6 +81,7 @@ class AppServerClient:
         self.stderr_tail: list[str] = []
         self.process_env: Optional[dict] = None
         self.process_cwd: Optional[str] = None
+        self.interactive_requests = False
 
     # ---------- process ----------
 
@@ -179,7 +181,11 @@ class AppServerClient:
         return q
 
     def unsubscribe(self, thread_id: str) -> None:
-        self._threads.pop(thread_id, None)
+        queue = self._threads.pop(thread_id, None)
+        while queue is not None and not queue.empty():
+            method, params = queue.get_nowait()
+            if method == "__server_request__":
+                self.decline_request(params["id"], params["method"])
 
     def on_global(self, callback: Callable[[str, dict], None]) -> None:
         """Notifications that belong to no thread (account/rateLimits/updated, ...)."""
@@ -217,7 +223,13 @@ class AppServerClient:
     def _dispatch(self, msg: dict) -> None:
         method, mid = msg.get("method"), msg.get("id")
         if method is not None and mid is not None:
-            self._answer_server_request(mid, method)
+            params = msg.get("params")
+            thread = thread_of(params)
+            if (self.interactive_requests and method in REQUEST_METHODS and thread in self._threads
+                    and (method != "item/tool/requestUserInput" or params.get("isBlocking", True))):
+                self._threads[thread].put_nowait(("__server_request__", {"id": mid, "method": method, "params": params}))
+            else:
+                self.decline_request(mid, method)
         elif method is not None:
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             tid = thread_of(params)
@@ -238,7 +250,10 @@ class AppServerClient:
                 else:
                     fut.set_result(msg.get("result"))
 
-    def _answer_server_request(self, mid, method: str) -> None:
+    def respond_request(self, mid, result: dict) -> None:
+        self._send({"id": mid, "result": result})
+
+    def decline_request(self, mid, method: str) -> None:
         try:
             if method in _DECLINES:
                 self._send({"id": mid, "result": _DECLINES[method]})
