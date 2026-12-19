@@ -728,7 +728,8 @@ def test_invalid_link_and_untrusted_forwarding(settings):
         assert response.status_code == 403 and response.json()["detail"]["code"] == "origin_rejected"
 
 
-def test_read_failure_is_safe_and_independent_of_task(settings, monkeypatch):
+@pytest.mark.parametrize("operation", ["mark_read", "listing"])
+def test_read_failure_is_safe_and_independent_of_task(settings, monkeypatch, operation):
     import sqlite3
 
     configure_owner(settings)
@@ -746,11 +747,24 @@ def test_read_failure_is_safe_and_independent_of_task(settings, monkeypatch):
             raise sqlite3.OperationalError("private path")
 
         with monkeypatch.context() as m:
-            m.setattr(store, "mark_read", unavailable)
-            reply = gui.post(url + "/read", json={"ids": [notice["id"]]})
+            m.setattr(store, operation, unavailable)
+            reply = gui.get(url) if operation == "listing" else gui.post(url + "/read", json={"ids": [notice["id"]]})
             assert reply.status_code == 503 and reply.json()["detail"]["code"] == "notice_database"
             assert "private path" not in reply.text
             assert gui.get(url + "/count").json()["unread"] == 1
+        assert gui.get(url).json()["unread"] == 1
         assert gui.post(url + "/read", json={"ids": [notice["id"]]}).is_success
         assert gui.get(url + "/count").json()["unread"] == 0
         assert db.get_task("task") == before
+
+
+def test_loopback_https_login_without_origin_keeps_secure_cookie(settings):
+    configure_owner(settings)
+    settings.notification_external_url = "https://node.private.ts.net"
+    app = create_app(settings, FakeRunner())
+    with TestClient(app, base_url="http://127.0.0.1:8766", client=("127.0.0.1", 43820)) as gui:
+        gui.headers["X-Forwarded-Proto"] = "https"
+        response = login(gui)
+        assert response.status_code == 303
+        attributes = response.headers["set-cookie"].split("; ")[1:]
+        assert {"Secure", "HttpOnly", "SameSite=strict"} <= set(attributes)

@@ -129,6 +129,11 @@ class GuiAuth:
             c.execute("DELETE FROM gui_notice_sessions WHERE id=?", (ident,))
 
 
+def _loopback_https(request):
+    return (request.client is not None and request.client.host in ("127.0.0.1", "::1")
+            and request.headers.getlist("x-forwarded-proto") == ["https"])
+
+
 def origins(request):
     """Pin rewritten hosts to the configured URL. Never take an authority from forwarding headers."""
     notices = request.app.state.notices
@@ -139,9 +144,7 @@ def origins(request):
     https = external
     # run.sh preserves the real TCP peer. Only a loopback hop preserving the
     # Serve Host may upgrade its scheme, and only without an explicit pin.
-    if (not configured and url.scheme == "http" and request.client
-            and request.client.host in ("127.0.0.1", "::1")
-            and request.headers.getlist("x-forwarded-proto") == ["https"]
+    if (not configured and url.scheme == "http" and _loopback_https(request)
             and re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net(?::[0-9]{1,5})?", url.netloc.lower())):
         https = "https://" + url.netloc.lower().removesuffix(":443")
     return {"backend": backend, "https": https, "external": external,
@@ -213,7 +216,10 @@ def login_submit(request: Request, username: str = Form(max_length=128), passwor
     token, status = auth.login(request, username, password)
     if token:
         response = RedirectResponse(target, status_code=status, headers={"Cache-Control": "no-store"})
-        secure = (request.url.scheme == "https" or request.headers.get("origin", "").startswith("https://")
+        # A proxy can rewrite Host to localhost and a login need not include Origin.
+        # Tightening the cookie here never adds an Origin to the allowlist.
+        secure = (request.url.scheme == "https" or _loopback_https(request)
+                  or request.headers.get("origin", "").startswith("https://")
                   or request.url.hostname not in ("localhost", "127.0.0.1", "::1"))
         response.set_cookie(COOKIE, token, max_age=_LIFETIME, httponly=True, samesite="strict", secure=secure)
         return response
