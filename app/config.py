@@ -53,6 +53,13 @@ class Settings:
     # Migration freeze: existing workflows keep their scheduler and recovery behavior.
     autopilot_new_starts: bool = False
     hiro_url: str = ""
+    notification_owner: str = "owner"
+    notification_password_file: str = ""
+    notification_external_url: str = ""
+    notification_external_disabled: bool = False
+    notification_ntfy_targets: str = ""
+    notification_github_repos: str = ""
+    notification_vapid_subject: str = "mailto:codex-gui@localhost"
 
     # Autopilot caps are shared across opt-in workflows; existing ordinary tasks retain their settings.
     autopilot_implementation_slots: int = 3
@@ -103,6 +110,13 @@ class Settings:
             scheduler_interval_seconds=float(os.environ.get("CODEX_GUI_SCHEDULER_INTERVAL", "2")),
             autopilot_new_starts=os.environ.get("CODEX_GUI_AUTOPILOT_NEW_STARTS", "0") == "1",
             hiro_url=os.environ.get("CODEX_GUI_HIRO_URL", ""),
+            notification_owner=os.environ.get("CODEX_GUI_NOTIFICATION_OWNER", "owner"),
+            notification_password_file=os.environ.get("CODEX_GUI_NOTIFICATION_PASSWORD_FILE", ""),
+            notification_external_url=os.environ.get("CODEX_GUI_NOTIFICATION_EXTERNAL_URL", ""),
+            notification_external_disabled=os.environ.get("CODEX_GUI_DISABLE_EXTERNAL_NOTIFICATIONS", "0") == "1",
+            notification_ntfy_targets=os.environ.get("CODEX_GUI_NTFY_TARGETS", ""),
+            notification_github_repos=os.environ.get("CODEX_GUI_NOTIFICATION_GITHUB_REPOS", ""),
+            notification_vapid_subject=os.environ.get("CODEX_GUI_VAPID_SUBJECT", "mailto:codex-gui@localhost"),
             autopilot_implementation_slots=int(os.environ.get("CODEX_GUI_AUTOPILOT_IMPLEMENTATION_SLOTS","3")),
             autopilot_review_slots=int(os.environ.get("CODEX_GUI_AUTOPILOT_REVIEW_SLOTS","1")),
             autopilot_validator_slots=int(os.environ.get("CODEX_GUI_AUTOPILOT_VALIDATOR_SLOTS","1")),

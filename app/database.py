@@ -219,6 +219,7 @@ TASK_COLUMNS = (
     "latest_input_tokens latest_cached_input_tokens latest_output_tokens context_tokens context_window "
     "five_hour_used_before five_hour_used_after weekly_used_before weekly_used_after quota_overlap "
     "last_prompt status_detail failure_source "
+    "notice_storage_wait notice_retry_limit notice_process_fault notice_quota_until notice_compact notice_managed_review "
     "dependency_policy auto_retry_enabled max_retries retry_count next_retry_at last_failure_kind last_failure_message "
     "last_exit_code last_retry_at pending_turn claimed_by claimed_at worktree_pending checkout_pinned proc_identity "
     "allow_subagents tool_output_preset tool_output_limit skills_preset skills_budget tool_profile tool_profile_config "
@@ -256,6 +257,12 @@ def _task_list_filter(repository: str, status: str, q: str) -> tuple[str, list]:
 # Columns added after the first release: (name, definition) applied to databases that lack them.
 # service_tier holds Codex's own id: "default" is Standard speed, "priority" is Fast.
 TASK_MIGRATIONS = [
+    ("notice_storage_wait", "INTEGER NOT NULL DEFAULT 0"),
+    ("notice_retry_limit", "INTEGER NOT NULL DEFAULT 0"),
+    ("notice_process_fault", "INTEGER NOT NULL DEFAULT 0"),
+    ("notice_quota_until", "INTEGER"),
+    ("notice_compact", "INTEGER NOT NULL DEFAULT 0"),
+    ("notice_managed_review", "INTEGER NOT NULL DEFAULT 0"),
     ("evidence_result", "TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(evidence_result IN ('PASS','FAIL','UNKNOWN'))"),
     ("evidence_reason", "TEXT NOT NULL DEFAULT 'Completion has not been checked.'"),
     ("approval_source", "TEXT NOT NULL DEFAULT ''"), ("approved_at", "TEXT"),
@@ -423,6 +430,8 @@ class Database:
         self._conn.commit()
         from .autopilot.ledger import migrate
         migrate(self)
+        from .notification_store import install
+        install(self)
 
     def _migrate(self) -> None:
         # A pre-atomic save could have persisted a shorter retention period
@@ -1201,17 +1210,18 @@ class Database:
     def block_unstarted_scheduled(self, sid, task, on_block):
         """A final dependency failure releases the thread without reporting success."""
         reason = "Scheduled instruction blocked before launch by a failed prerequisite."
+        finished = now_iso()
         try:
             with self._lock, self._conn:
                 blocked = self._conn.execute(f"""UPDATE scheduled_instructions SET status = 'blocked',
                     finished_at = ?, blocked_reason = ? WHERE id = ? AND task_id = ? AND status = 'running'
-                    AND {_si_deps_failed('scheduled_instructions')}""", (now_iso(), reason, sid, task["id"]))
+                    AND {_si_deps_failed('scheduled_instructions')}""", (finished, reason, sid, task["id"]))
                 if not blocked.rowcount:
                     return
                 idle = self._conn.execute("""UPDATE tasks SET status = 'completed', finished_at = ?,
                     task_outcome = 'blocked', outcome_reason = ?, status_detail = ?, pending_turn = NULL
                     WHERE id = ? AND status = 'queued' AND claimed_by IS NULL AND pending_turn = ?""",
-                    (now_iso(), reason, reason, task["id"], task["pending_turn"]))
+                    (finished, reason, reason, task["id"], task["pending_turn"]))
                 if not idle.rowcount:
                     raise _Rollback()
                 # Keep the record for history, but an unsent instruction must

@@ -545,3 +545,35 @@ body.graph-wide .graph-shell { grid-template-columns:minmax(0,1fr); height:calc(
 .artifact-option input { width:auto; }
 .file-preview { max-height:60vh; white-space:pre-wrap; overflow-wrap:anywhere; }
 @media (max-width:768px) { .task-file-row { align-items:start; } .file-row-actions { margin-left:1.5rem; } .file-dialog { padding:.7rem; } }
+
+/* Task notifications */
+.notice-bell { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; }
+.notice-count { background: #244b80; color: #eff6ff; border-radius: 12px; padding: 0 6px; }
+.gui-logout { margin: 0; }
+.notice-page { max-width: 900px; }
+.notice-heading, .notice-controls, .notice-item-meta { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.notice-heading { justify-content: space-between; }
+.notice-list { margin: 16px 0; padding: 0; list-style: none; }
+.notice-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start;
+  padding: 12px 14px; border: 1px solid var(--border); background: var(--panel); margin-bottom: 8px; border-radius: 6px; }
+.notice-item[data-unread="true"] { border-inline-start: 3px solid var(--accent); }
+.notice-item-meta { font-size: 12px; color: #a5afbf; margin-bottom: 4px; }
+.notice-priority.action { color: #ff9aa4; }
+.notice-priority.warning { color: var(--yellow); }
+.notice-priority.complete { color: var(--green); }
+.notice-task-link { font-weight: 650; }
+.notice-task-name, .notice-item, .notice-requests-form { overflow-wrap: anywhere; }
+.notice-settings-form, .notice-requests-form { display: grid; gap: 12px; margin-bottom: 16px; }
+.notice-settings-form label, .notice-requests-form label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.notice-settings-form fieldset { margin: 0; min-width: 0; border: 1px solid var(--border); border-radius: 6px; padding: 12px; }
+.notice-settings-form input:not([type="checkbox"]), .notice-settings-form select { max-width: 100%; }
+.notice-channels, .notice-settings-fields, #notice-events { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
+.notice-channel, .notice-event { display: grid; gap: 5px; }
+.notice-requests-form pre { white-space: pre-wrap; margin: 0; }
+.notice-requests-form label input { width: 100%; }
+#notice-device-list li, #notice-results li { margin: 6px 0; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .notice-item { grid-template-columns: minmax(0, 1fr); gap: 7px; }
+  .notice-item button { justify-self: start; }
+  .notice-page button, .notice-page .button, .notice-bell { min-height: 42px; }
+}

@@ -13,7 +13,7 @@ A local web GUI for running several Codex CLI instances at once and managing the
 
 - Attach arbitrary files, browse/download task files, and transfer immutable artifacts between tasks ([guide, API and validation](docs/file-transfer/README.md))
 
-> **Note:** The GUI itself has no login (authentication). Read [Security](#security) before exposing it to anyone else.
+> **Note:** By default, GUI authentication is disabled. Read [Security](#security) before exposing it to anyone else.
 
 ## Table of Contents
 
@@ -90,7 +90,9 @@ Task list API and performance measurements: [pagination validation](docs/task-pa
 
 ## Security
 
-The GUI itself has no login (authentication). Anyone who can open it can drive Codex on the server — that means running commands, editing files and pushing to Git.
+By default, GUI authentication is disabled. Anyone who can open it can drive Codex on the server — that means running commands, editing files and pushing to Git.
+See [task notifications](docs/task-notifications.md) for the optional single-owner GUI login and delivery setup.
+
 By default it listens on `127.0.0.1` only. If you expose it to other machines, put it behind an authenticated reverse proxy or a VPN (Tailscale / WireGuard, etc.).
 ([Signing in to Codex](#signing-in-to-codex) is a sign-in to Codex (your ChatGPT account), not a login to the GUI.)
 
@@ -550,7 +552,7 @@ CODEX_GUI_REAL=1 .venv/bin/python -m pytest tests/test_real_ab.py -s            
 - Adaptive reasoning only suggests; it never escalates automatically.
 - The context size right after a compact is unknown until the next turn.
 - Usage-limit percentages are coarse integers, and per-task consumption cannot be separated during parallel runs.
-- The GUI itself has no login (authentication). Signing in to Codex is for a ChatGPT account only (no API key, no sign-out action).
+- The optional single-owner GUI login is separate from the ChatGPT account used by Codex.
 
 ## Project Layout
 

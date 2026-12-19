@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}通知設定 · Codex GUI{% endblock %}
+{% block page %}notification-settings{% endblock %}
+{% block content %}
+<section class="notice-page" id="notice-settings">
+  <header class="notice-heading">
+    <h1>通知設定</h1>
+    <a class="button" href="/notifications">通知履歴</a>
+  </header>
+  <p id="notice-settings-status" role="status"></p>
+  <form id="notice-policy" class="notice-settings-form" hidden>
+    <fieldset>
+      <legend>配信経路</legend>
+      <p id="notice-external-status" class="muted"></p>
+      <div id="notice-channels" class="notice-channels"></div>
+      <label>管理者が許可した ntfy 送信先 <select id="notice-target"></select></label>
+      <label><input id="notice-names" type="checkbox"> 外部通知にタスク名を含める</label>
+    </fieldset>
+    <details>
+      <summary>イベント別の配信</summary>
+      <div id="notice-events"></div>
+    </details>
+    <fieldset class="notice-settings-fields">
+      <legend>配信時間と履歴</legend>
+      <label><input id="notice-night" type="checkbox"> 夜間の外部通知を抑制</label>
+      <label><input id="notice-urgent" type="checkbox"> 夜間も要対応を配信</label>
+      <label>タイムゾーン <input id="notice-zone" list="notice-zones" required><datalist id="notice-zones"></datalist></label>
+      <label>開始 <input id="notice-night-start" type="time" required></label>
+      <label>終了 <input id="notice-night-end" type="time" required></label>
+      <label>警告・情報の集約（分） <input id="notice-aggregate" type="number" min="0" max="120" required></label>
+      <label>サマリー間隔（時間） <input id="notice-summary" type="number" min="1" max="168" required></label>
+      <label>進捗警告まで（分） <input id="notice-stall" type="number" min="5" max="1440" required></label>
+      <label>履歴の保持（日） <input id="notice-retention" type="number" min="1" max="365" required></label>
+    </fieldset>
+    <div class="notice-controls">
+      <button class="primary" type="submit">保存</button>
+      <button type="button" id="notice-clear">保存済みの履歴を削除</button>
+    </div>
+  </form>
+  <section class="panel" id="notice-devices">
+    <h2>Web Push の端末</h2>
+    <p id="notice-browser-status"></p>
+    <div class="notice-controls">
+      <button type="button" id="notice-register" disabled>このブラウザーを登録</button>
+      <button type="button" id="notice-test-push" disabled>この端末へテスト</button>
+    </div>
+    <ul id="notice-device-list"></ul>
+  </section>
+  <section class="panel">
+    <h2>直近の外部配信</h2>
+    <p class="muted">送信先が受け付けた時点で「受付済み」と表示します。端末への到達は配信先で確認してください。</p>
+    <button type="button" id="notice-test-ntfy" disabled>ntfy へテスト</button>
+    <button type="button" id="notice-refresh">更新</button>
+    <ul id="notice-results"></ul>
+  </section>
+</section>
+{% endblock %}

@@ -25,6 +25,7 @@ import uuid
 STATE = os.environ["FAKE_CODEX_STATE"]
 os.makedirs(os.path.join(STATE, "threads"), exist_ok=True)
 OUT = threading.Lock()
+REPLIES = {}
 ACTIVE = {}  # thread id -> {"turn", "interrupted", "steered"}
 
 
@@ -118,7 +119,36 @@ def run_turn(tid, turn_id, prompt, compact=False):
                    item={"type": "agentMessage", "id": "final", "phase": "final_answer",
                          "text": json.dumps({"status": "SUCCESS", "reason": "Steered work completed."})})
             usage_update(tid, turn_id, 1000, 0 if first else 900)
-    elif mode == "die":
+    elif mode == "interactive":
+        requests = [("question", "item/tool/requestUserInput",
+                     {"isBlocking": True, "questions": [{"id": "choice", "header": "Input", "question": "Which choice?"}]}),
+                    ("approval", "item/commandExecution/requestApproval",
+                     {"command": "printf check", "availableDecisions": ["accept", "decline"]})]
+        for label, method, params in requests:
+            rid = f"{turn_id}-{label}"
+            message = {"id": rid, "method": method,
+                       "params": dict(params, threadId=tid, turnId=turn_id, itemId=label)}
+            emit(message)
+            emit(message)  # replayed operation must have exactly one notice
+            for _ in range(100):
+                if rid in REPLIES or st["interrupted"]:
+                    break
+                time.sleep(.03)
+            response = REPLIES.pop(rid, {})
+            notify("serverRequest/resolved", threadId=tid, requestId=rid)
+            emit(message)  # a replay after the operation has already been answered
+            if st["interrupted"]:
+                status = "interrupted"
+                break
+            if label == "question" and not response.get("answers", {}).get("choice"):
+                status = "failed"
+            if label == "approval" and response.get("decision") != "accept":
+                status = "failed"
+        if status == "completed":
+            notify("item/completed", threadId=tid, turnId=turn_id,
+                   item={"type": "agentMessage", "id": "final", "phase": "final_answer",
+                         "text": json.dumps({"status": "SUCCESS", "reason": "Answered and approved."})})
+    elif mode == "die" or mode == "dieonce" and once("dieonce"):
         os._exit(7)
     elif mode in ("fail", "quota"):
         info = "usageLimitExceeded" if mode == "quota" else "other"
@@ -161,6 +191,9 @@ def rate_limits():
 
 def handle(msg):
     method, rid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method is None and rid is not None and "result" in msg:
+        REPLIES[rid] = msg["result"]
+        return
     if method == "initialized":
         return
     note(method, params)
