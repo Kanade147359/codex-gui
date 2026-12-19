@@ -75,6 +75,12 @@ class GuiAuth:
                 message = (self.user + "\0" + self._password).encode()
                 self.revision = hmac.digest(bytes.fromhex(key), message, "sha256").hex()
                 store.set_meta(c, "owner_revision", self.revision)
+        else:
+            with store.transaction(db) as c:
+                if store.meta(c, "owner_revision") is not None:
+                    c.execute("DELETE FROM gui_notice_meta WHERE key IN ('owner_revision','external_revision')")
+                    c.execute("DELETE FROM gui_notice_devices")
+                    c.execute("DELETE FROM gui_notice_sessions")
 
     @property
     def enabled(self):

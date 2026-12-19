@@ -256,15 +256,17 @@ class TaskManager:
         prev = self._limits or {}
         if prev.get("limit_id") and parsed.get("limit_id") and prev["limit_id"] != parsed["limit_id"]:
             return prev  # another bucket's update; the dashboard shows the main one
+        reported_exhaustion = quota_exhausted(parsed)
+        reported_allowance = parsed.get("ordinary_usage_allowed") is True and not reported_exhaustion
         # Push updates carry only the windows: keep what only a full read tells us.
         for key in ("ordinary_usage_allowed", "available_resets"):
             if parsed.get(key) is None:
                 parsed[key] = prev.get(key)
         parsed["fetched_at"] = now_iso()
         self._limits, self._limits_at = parsed, time.monotonic()
-        if parsed.get("ordinary_usage_allowed") is True and not quota_exhausted(parsed):
+        if reported_allowance:
             user_notices.quota_available(self.db, int(time.time()))
-        elif quota_exhausted(parsed):
+        elif reported_exhaustion:
             user_notices.quota_unavailable(self.db, int(time.time()), quota_until(parsed))
         if force_history or time.monotonic() - self._limits_history_at >= self.settings.rate_limit_history_seconds \
                 or self._limits_history_at == 0.0:

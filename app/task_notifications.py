@@ -12,6 +12,29 @@ _TOOL_ITEMS = {"commandExecution", "command_execution", "mcpToolCall", "mcp_tool
                "dynamicToolCall", "collabAgentToolCall", "collab_tool_call", "fileChange", "file_change"}
 
 
+def file_scope(changes):
+    entries = []
+    for change in changes[:20]:
+        if not isinstance(change, dict):
+            continue
+        path, kind = change.get("path"), change.get("kind")
+        if (not isinstance(path, str) or not 0 < len(path) <= 500
+                or not isinstance(kind, dict) or set(kind) - {"type", "move_path"}):
+            continue
+        action = kind.get("type")
+        destination = kind.get("move_path")
+        if action not in ("add", "delete", "update"):
+            continue
+        if destination is not None and (action != "update" or not isinstance(destination, str)
+                                        or not 0 < len(destination) <= 500):
+            continue
+        entry = {"type": action, "path": path}
+        if destination is not None:
+            entry["move_path"] = destination
+        entries.append(entry)
+    return entries, len(entries) == len(changes)
+
+
 def process_fault(failure):
     return int(bool(failure and failure.kind in _PROCESS_FAULTS))
 
@@ -42,13 +65,11 @@ class TaskNotices:
         ended = method in ("item/completed", "item.completed")
         if item_type == "fileChange" and isinstance(item_id, str):
             if started and isinstance(item.get("changes"), list):
-                changes = item["changes"]
-                paths = [change["path"] for change in changes[:20]
-                         if isinstance(change, dict) and isinstance(change.get("path"), str)
-                         and 0 < len(change["path"]) <= 500]
-                self.file_changes.setdefault(task_id, {})[item_id] = (paths, len(paths) == len(changes))
+                self._file_change(task_id, item_id, item["changes"])
             elif ended:
                 self.file_changes.get(task_id, {}).pop(item_id, None)
+        elif method == "item/fileChange/patchUpdated" and isinstance(params.get("itemId"), str):
+            self._file_change(task_id, params["itemId"], params.get("changes"))
         if item_type in _TOOL_ITEMS and isinstance(item_id, str):
             if started:
                 tools.add(item_id)
@@ -64,6 +85,14 @@ class TaskNotices:
             self.activity[task_id] = (next_phase, now, tools)
             store.observe(self.db, task_id, next_phase, int(time.time()))
 
+    def _file_change(self, task_id, item_id, changes):
+        summary = file_scope(changes) if isinstance(changes, list) else ([], False)
+        self.file_changes.setdefault(task_id, {})[item_id] = summary
+        for request in self.requests.values():
+            if (request["task"] == task_id and request["method"] == "item/fileChange/requestApproval"
+                    and request["raw"].get("itemId") == item_id):
+                request["view"] = self._view(request["method"], request["raw"], *summary)
+
     def incoming(self, task_id, turn_id, attempt, client, params):
         mid, method, raw = params["id"], params["method"], params["params"]
         if (not turn_id or raw.get("turnId") != turn_id or len(self.requests) >= 100
@@ -74,8 +103,8 @@ class TaskNotices:
             if request["client"] is client and request["mid"] == mid:
                 return
         kind = "question" if method == "item/tool/requestUserInput" else "approval"
-        paths, complete = self.file_changes.get(task_id, {}).get(raw.get("itemId"), ([], False))
-        view = self._view(method, raw, paths, complete)
+        changes, complete = self.file_changes.get(task_id, {}).get(raw.get("itemId"), ([], False))
+        view = self._view(method, raw, changes, complete)
         if view is None:
             client.decline_request(mid, method)
             return
@@ -86,7 +115,7 @@ class TaskNotices:
         store.observe(self.db, task_id, "user", int(time.time()))
 
     @staticmethod
-    def _view(method, raw, paths, paths_complete):
+    def _view(method, raw, changes, changes_complete):
         if method == "item/tool/requestUserInput":
             questions = raw.get("questions")
             if not isinstance(questions, list) or not 1 <= len(questions) <= 12:
@@ -103,28 +132,31 @@ class TaskNotices:
         kind = {"item/commandExecution/requestApproval": "コマンド",
                 "item/fileChange/requestApproval": "ファイル変更",
                 "item/permissions/requestApproval": "追加の権限"}[method]
+        scope = "operation"
         if method == "item/commandExecution/requestApproval":
             details = {key: raw[key] for key in ("command", "cwd", "commandActions", "networkApprovalContext",
                                                 "additionalPermissions") if raw.get(key)}
             can_approve = bool(details.get("command") or details.get("commandActions") or details.get("networkApprovalContext"))
         elif method == "item/fileChange/requestApproval":
-            details = {"paths": paths, "grantRoot": raw.get("grantRoot")}
-            can_approve = bool(paths) and paths_complete
+            details = {"changes": changes, "grantRoot": raw.get("grantRoot")}
+            can_approve = bool(changes) and changes_complete
         else:
             details = raw.get("permissions") or {}
             can_approve = bool(details) and isinstance(details, dict)
+            scope = "turn"
         decisions = raw.get("availableDecisions")
         if isinstance(decisions, list):
             can_approve = can_approve and "accept" in decisions
         detail_text = json.dumps(details, ensure_ascii=True)
         return {"kind": "approval", "title": kind, "details": detail_text[:4000],
                 "reason": str(raw.get("reason") or "")[:1000],
-                "can_approve": can_approve and len(detail_text) <= 4000}
+                "can_approve": can_approve and len(detail_text) <= 4000, "scope": scope,
+                "revision": uuid.uuid4().hex if method == "item/fileChange/requestApproval" else None}
 
     def list(self, task_id):
         return [dict(r["view"], id=operation) for operation, r in self.requests.items() if r["task"] == task_id]
 
-    def respond(self, task_id, operation, approve, answers):
+    def respond(self, task_id, operation, approve, answers, *, scope=None, revision=None):
         r = self.requests.get(operation)
         if not r or r["task"] != task_id:
             return False
@@ -142,7 +174,13 @@ class TaskNotices:
             return True
         elif approve is not True or not r["view"]["can_approve"]:
             raise ValueError("操作を確認してください")
+        elif r["method"] == "item/fileChange/requestApproval":
+            if revision != r["view"]["revision"]:
+                raise ValueError("変更範囲を再度確認してください")
+            result = {"decision": "accept"}
         elif r["method"] == "item/permissions/requestApproval":
+            if scope != "turn":
+                raise ValueError("このターン全体に適用する権限を確認してください")
             result = {"permissions": r["raw"]["permissions"], "scope": "turn"}
         else:
             result = {"decision": "accept"}

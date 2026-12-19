@@ -552,3 +552,122 @@ def test_https_login_exposes_pwa_and_keeps_secure_session(settings):
         assert response.status_code == 303 and "Secure" in response.headers["set-cookie"]
         policy = client.get("/api/notifications/settings").json()
         assert policy["external_link"] and policy["can_manage_external"]
+
+
+def test_ntfy_alias_change_discards_prior_claims_and_backlog(db, settings):
+    clock, sender = Clock(), Capture()
+    first = worker(db, settings, clock, sender)
+    policy = prefs()
+    policy.push.enabled = False
+    first.save(policy, True)
+
+    def complete(tid):
+        task(db, tid)
+        start(db, tid)
+        db.set_status(tid, "completed", task_outcome="success", finished_at="done")
+        clock.now = max(clock.now, int(time.time()))
+
+    complete("reserved")
+    claims, _ = first._claim(clock.now)
+    assert len(claims) == 1
+    complete("unprojected")
+    changed = worker(db, settings, clock, sender, json.dumps({
+        "private": {"url": "http://127.0.0.1:8766", "topic": "different-topic"}}))
+    asyncio.run(changed.tick())
+    assert not sender.calls
+    changed.save(policy, True)
+    asyncio.run(changed._deliver(*claims[0]))
+    asyncio.run(changed.tick())
+    assert not sender.calls
+    assert [row["state"] for row in status_rows(db)] == ["cancelled"]
+
+    complete("new")
+    asyncio.run(changed.tick())
+    assert len(sender.calls) == 1
+
+
+def test_local_policy_save_preserves_disabled_external_settings(db, settings):
+    notifications = worker(db, settings, Clock(), Capture())
+    notifications.save(prefs(), True)
+    password_file = settings.notification_password_file
+    settings.notification_password_file = ""
+    settings.notification_ntfy_targets = ""
+    with TestClient(create_app(settings, FakeRunner())) as client:
+        saved = client.get("/api/notifications/settings").json()
+        assert saved["targets"] == [] and not saved["can_manage_external"]
+        policy = saved["policy"]
+        policy["retention_days"] = 10
+        result = client.put("/api/notifications/settings", json=policy)
+        assert result.status_code == 200
+        assert result.json()["policy"]["target"] == "private"
+        policy["ntfy"]["enabled"] = False
+        assert client.put("/api/notifications/settings", json=policy).status_code == 403
+    settings.notification_password_file = password_file
+    resumed = worker(db, settings, Clock(), Capture())
+    with db._lock:
+        assert not resumed._authorized(db._conn, "ntfy", resumed.policy(db._conn))
+
+
+def test_quota_recovery_requires_fresh_allowance(make_manager):
+    manager = make_manager()
+    db = manager.db
+    snapshot = {"windows": [], "reached_type": None}
+    manager._set_limits(dict(snapshot, ordinary_usage_allowed=True), "read")
+    task(db)
+    db.set_status("task", "starting")
+    db.set_status("task", "waiting-for-quota")
+    manager._set_limits(dict(snapshot), "update")
+    with db._lock:
+        assert db._conn.execute("SELECT resolved FROM gui_notices WHERE kind='quota'").fetchone()[0] is None
+        assert db._conn.execute("SELECT count(*) FROM gui_notices WHERE kind='quota_recovered'").fetchone()[0] == 0
+    manager._set_limits(dict(snapshot, ordinary_usage_allowed=True), "read")
+    with db._lock:
+        assert db._conn.execute("SELECT resolved FROM gui_notices WHERE kind='quota'").fetchone()[0] is not None
+        assert db._conn.execute("SELECT count(*) FROM gui_notices WHERE kind='quota_recovered'").fetchone()[0] == 1
+
+
+def test_file_change_approval_shows_delete_and_move_and_rechecks_scope(db):
+    from unittest.mock import Mock
+    from app.task_notifications import TaskNotices
+
+    notices = TaskNotices(db)
+    task(db)
+    client = Mock()
+    changes = [
+        {"path": "old.txt", "kind": {"type": "delete"}, "diff": "sample change"},
+        {"path": "first.txt", "kind": {"type": "update", "move_path": "second.txt"}},
+    ]
+    notices.progress("task", "item/started", {"item": {"type": "fileChange", "id": "patch", "changes": changes}})
+    notices.incoming("task", "turn", 1, client, {"id": 1, "method": "item/fileChange/requestApproval",
+        "params": {"turnId": "turn", "itemId": "patch"}})
+    old = notices.list("task")[0]
+    assert old["can_approve"]
+    details = json.loads(old["details"])["changes"]
+    assert details == [{"type": "delete", "path": "old.txt"},
+                       {"type": "update", "path": "first.txt", "move_path": "second.txt"}]
+    notices.progress("task", "item/fileChange/patchUpdated", {"itemId": "patch", "changes": changes[:1]})
+    new = notices.list("task")[0]
+    with pytest.raises(ValueError, match="変更範囲"):
+        notices.respond("task", old["id"], True, {}, revision=old["revision"])
+    client.respond_request.assert_not_called()
+    assert notices.respond("task", new["id"], True, {}, revision=new["revision"])
+    client.respond_request.assert_called_once_with(1, {"decision": "accept"})
+
+
+def test_turn_permission_grant_requires_explicit_turn_scope(db):
+    from unittest.mock import Mock
+    from app.task_notifications import TaskNotices
+
+    task(db)
+    notices = TaskNotices(db)
+    client = Mock()
+    permissions = {"network": {"enabled": True}}
+    notices.incoming("task", "turn", 1, client, {"id": 1, "method": "item/permissions/requestApproval",
+        "params": {"turnId": "turn", "permissions": permissions}})
+    item = notices.list("task")[0]
+    assert item["can_approve"] and item["scope"] == "turn"
+    with pytest.raises(ValueError, match="ターン全体"):
+        notices.respond("task", item["id"], True, {})
+    client.respond_request.assert_not_called()
+    assert notices.respond("task", item["id"], True, {}, scope="turn")
+    client.respond_request.assert_called_once_with(1, {"permissions": permissions, "scope": "turn"})

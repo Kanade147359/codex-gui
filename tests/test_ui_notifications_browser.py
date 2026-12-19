@@ -153,3 +153,33 @@ def test_push_enroll_background_click_and_revoke(notice_gui, chromium):
     page.get_by_text("端末を解除しました。").wait_for()
     assert page.request.get(url + f"/api/notifications/devices/{device}/active").status == 404
     context.close()
+
+
+def test_turn_permission_button_explains_duration(notice_gui, chromium):
+    url, _ = notice_gui
+    context = chromium.new_context(viewport={"width": 390, "height": 840})
+    page = context.new_page()
+    sign_in(page, url)
+    answers, prompts = [], []
+
+    def requests(route):
+        if route.request.method == "POST":
+            answers.append(route.request.post_data_json)
+            route.fulfill(json={"ok": True})
+        else:
+            route.fulfill(json={"requests": [] if answers else [{
+                "id": "operation", "kind": "approval", "title": "追加の権限", "details": "表示された権限",
+                "reason": "", "scope": "turn", "can_approve": True, "revision": None}]})
+
+    def confirm(dialog):
+        prompts.append(dialog.message)
+        dialog.accept()
+
+    page.route("**/api/tasks/notice-browser/codex-requests**", requests)
+    page.on("dialog", confirm)
+    page.goto(url + "/tasks/notice-browser#codex-requests")
+    with page.expect_response("**/codex-requests/operation"):
+        page.get_by_role("button", name="このターンの権限を付与").click()
+    assert prompts == ["表示された権限を、このターンの終了まで付与しますか？"]
+    assert answers == [{"approve": True, "scope": "turn", "revision": None}]
+    context.close()

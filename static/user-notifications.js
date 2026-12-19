@@ -194,9 +194,16 @@
         if (operation.details) item.append(create("pre", operation.details));
         if (operation.reason) item.append(create("p", operation.reason));
         const controls = create("div", undefined, "notice-controls");
-        if (operation.can_approve) controls.append(button("今回のみ承認", () => {
-          if (confirm("表示された操作を今回だけ承認しますか？")) respond({ approve: true });
-        }));
+        if (operation.can_approve) {
+          const wholeTurn = operation.scope === "turn";
+          const label = wholeTurn ? "このターンの権限を付与" : "今回のみ承認";
+          const prompt = wholeTurn ? "表示された権限を、このターンの終了まで付与しますか？"
+            : "表示された操作を今回だけ承認しますか？";
+          controls.append(button(label, () => {
+            if (confirm(prompt)) respond({ approve: true, scope: wholeTurn ? "turn" : null,
+                                           revision: operation.revision });
+          }));
+        }
         controls.append(button("拒否", () => respond({ approve: false })));
         item.append(controls);
       }
@@ -348,9 +355,11 @@
       const payload = structuredClone(model.policy);
       for (const [key, name] of Object.entries(fields)) {
         const input = id(name);
+        if (input.disabled) continue;
         payload[key] = input.type === "checkbox" ? input.checked : input.type === "number" ? input.valueAsNumber : input.value;
       }
       for (const key of Object.keys(channels)) {
+        if (key !== "in_app" && !model.can_manage_external) continue;
         payload[key].enabled = id("enabled-" + key).checked;
         payload[key].minimum = id("minimum-" + key).value;
         payload[key].summary = id("summary-" + key)?.checked || false;

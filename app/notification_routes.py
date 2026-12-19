@@ -212,6 +212,8 @@ def test_notification(request: Request, channel: Literal["push", "ntfy"]):
 class Answer(BaseModel):
     approve: bool | None = None
     answers: dict[str, str] = Field(default_factory=dict, max_length=12)
+    scope: Literal["turn"] | None = None
+    revision: str | None = Field(default=None, max_length=32)
 
 
 @router.get("/api/tasks/{task_id}/codex-requests")
@@ -231,7 +233,8 @@ async def reply(request: Request, task_id: str, operation: str, answer: Answer):
     if task["status"] != "running" or task_id in manager._stop_requested:
         raise HTTPException(409, "この操作はすでに終了しました")
     try:
-        if not manager.task_notices.respond(task_id, operation, answer.approve, answer.answers):
+        if not manager.task_notices.respond(task_id, operation, answer.approve, answer.answers,
+                                            scope=answer.scope, revision=answer.revision):
             raise HTTPException(404, "操作が見つかりません")
     except ValueError as e:
         raise HTTPException(422, str(e)) from None

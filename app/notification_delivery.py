@@ -120,29 +120,32 @@ class Notifications:
         return True
 
     def save(self, new, external_authorized):
-        if new.target and new.target not in self.targets:
-            raise ValueError("管理者が許可した送信先を選んでください")
-        if new.ntfy.enabled and not new.target:
-            raise ValueError("ntfy の送信先を選んでください")
         with store.transaction(self.db) as c:
             old = self.policy(c)
+            changed_target = False
             if external_authorized:
+                target = self.targets.get(new.target)
+                if (new.target or new.ntfy.enabled) and target is None:
+                    raise ValueError("管理者が許可した送信先を選んでください")
                 changed_auth = store.meta(c, "external_revision") != self.auth.revision
+                revision = target_revision(target) if target else ""
+                changed_target = old.target != new.target or store.meta(c, "target_revision", "") != revision
                 store.set_meta(c, "external_revision", self.auth.revision)
-                store.set_meta(c, "target_revision", target_revision(self.targets.get(new.target)))
+                store.set_meta(c, "target_revision", revision)
             else:
                 changed_auth = False
                 if new.push != old.push or new.ntfy != old.ntfy or new.target != old.target:
                     raise PermissionError
             for channel in CHANNELS:
                 previous, setting = getattr(old, channel), getattr(new, channel)
-                changed_target = channel == "ntfy" and old.target != new.target
-                if changed_auth or changed_target or previous.enabled != setting.enabled:
+                changed_destination = channel == "ntfy" and changed_target
+                if changed_auth or changed_destination or previous.enabled != setting.enabled:
                     store.set_meta(c, f"cursor.{channel}", str(store.latest(c)))
-                    c.execute("""UPDATE gui_notice_delivery SET state='cancelled',result='configuration_changed',updated=?
-                                 WHERE channel=? AND state='pending'""", (int(self.clock()), channel))
+                    c.execute("""UPDATE gui_notice_delivery SET state='cancelled',result='configuration_changed',
+                                 updated=?,claim=NULL,lease=NULL
+                                 WHERE channel=? AND state IN ('pending','sending')""", (int(self.clock()), channel))
                 if (previous.summary != setting.summary or previous.enabled != setting.enabled
-                        or new.summary_hours != old.summary_hours or changed_auth or changed_target):
+                        or new.summary_hours != old.summary_hours or changed_auth or changed_destination):
                     store.set_meta(c, f"summary.{channel}", str(int(self.clock()) + new.summary_hours * 3600))
             store.set_meta(c, "policy", new.model_dump_json())
         self.wake()
