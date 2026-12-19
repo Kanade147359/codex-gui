@@ -3,6 +3,7 @@ import hmac
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import threading
 import time
@@ -128,20 +129,57 @@ class GuiAuth:
             c.execute("DELETE FROM gui_notice_sessions WHERE id=?", (ident,))
 
 
+def _loopback_https(request):
+    return (request.client is not None and request.client.host in ("127.0.0.1", "::1")
+            and request.headers.getlist("x-forwarded-proto") == ["https"])
+
+
+def origins(request):
+    """Pin rewritten hosts to the configured URL. Never take an authority from forwarding headers."""
+    notices = request.app.state.notices
+    configured = notices.settings.notification_external_url
+    external = notices.origin
+    url = request.url
+    backend = f"{url.scheme}://{url.netloc.lower()}"
+    https = external
+    # run.sh preserves the real TCP peer. Only a loopback hop preserving the
+    # Serve Host may upgrade its scheme, and only without an explicit pin.
+    if (not configured and url.scheme == "http" and _loopback_https(request)
+            and re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net(?::[0-9]{1,5})?", url.netloc.lower())):
+        https = "https://" + url.netloc.lower().removesuffix(":443")
+    return {"backend": backend, "https": https, "external": external,
+            "invalid": bool(configured and not external)}
+
+
 def require_origin(request):
-    origin = request.headers.get("origin")
-    fetch_site = request.headers.get("sec-fetch-site")
-    allowed = {f"{request.url.scheme}://{request.url.netloc}", request.app.state.notices.origin} - {""}
-    return fetch_site != "cross-site" and (origin is None or origin in allowed)
+    values = request.headers.getlist("origin")
+    if request.headers.get("sec-fetch-site") == "cross-site" or len(values) > 1:
+        return False
+    if not values:
+        return True  # Existing non-browser clients
+    info = origins(request)
+    return bool(values[0]) and values[0] in (info["backend"], info["https"])
 
 
 async def guard(request, proceed):
     path = request.url.path
-    app = request.app
-    auth = app.state.gui_auth
+    auth = request.app.state.gui_auth
     protected = auth.enabled or path.startswith("/api/notifications") or "/codex-requests" in path
     if protected and request.method not in ("GET", "HEAD", "OPTIONS") and not require_origin(request):
-        return JSONResponse({"detail": "同一オリジンから操作してください"}, status_code=403)
+        return JSONResponse({"detail": {"code": "origin_rejected", "message":
+            "アクセス元を確認できません。CODEX_GUI_NOTIFICATION_EXTERNAL_URL にブラウザーの HTTPS オリジンを設定し、GUI を再起動してください。"}},
+            status_code=403, headers={"Cache-Control": "no-store"})
+    try:
+        return await _authenticated(request, proceed, auth, path)
+    except sqlite3.Error:
+        if not path.startswith("/api/notifications"):
+            raise
+        return JSONResponse({"detail": {"code": "notice_database", "message":
+            "通知DBを読み書きできません。ロック、空き容量、書き込み権限を確認してください。"}},
+            status_code=503, headers={"Cache-Control": "no-store"})
+
+
+async def _authenticated(request, proceed, auth, path):
     request.state.gui_session = auth.session(request) if auth.enabled else None
     public = path == "/login" or path.startswith("/static/") or path in ("/notification-sw.js", "/notification.webmanifest")
     if auth.enabled and not request.state.gui_session and not public:
@@ -178,8 +216,11 @@ def login_submit(request: Request, username: str = Form(max_length=128), passwor
     token, status = auth.login(request, username, password)
     if token:
         response = RedirectResponse(target, status_code=status, headers={"Cache-Control": "no-store"})
-        secure = request.url.scheme == "https" or (request.url.hostname
-                 not in ("localhost", "127.0.0.1", "::1"))
+        # A proxy can rewrite Host to localhost and a login need not include Origin.
+        # Tightening the cookie here never adds an Origin to the allowlist.
+        secure = (request.url.scheme == "https" or _loopback_https(request)
+                  or request.headers.get("origin", "").startswith("https://")
+                  or request.url.hostname not in ("localhost", "127.0.0.1", "::1"))
         response.set_cookie(COOKIE, token, max_age=_LIFETIME, httponly=True, samesite="strict", secure=secure)
         return response
     from .routes import TEMPLATES

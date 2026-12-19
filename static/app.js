@@ -24,9 +24,9 @@ function errText(data) {
   if (!d) return "request failed";
   return typeof d === "string" ? d : d.message || JSON.stringify(d);
 }
-async function api(method, url, body) {
+async function api(method, url, body, signal) {
   const res = await fetch(url, {
-    method,
+    method, signal,
     headers: body ? { "Content-Type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -34,6 +34,7 @@ async function api(method, url, body) {
   try { data = await res.json(); } catch (_) {}
   if (!res.ok) {
     const err = new Error(errText(data));
+    err.status = res.status;
     err.code = data && data.detail && data.detail.code;
     throw err;
   }

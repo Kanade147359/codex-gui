@@ -671,3 +671,100 @@ def test_turn_permission_grant_requires_explicit_turn_scope(db):
     client.respond_request.assert_not_called()
     assert notices.respond("task", item["id"], True, {}, scope="turn")
     client.respond_request.assert_called_once_with(1, {"permissions": permissions, "scope": "turn"})
+
+
+@pytest.mark.parametrize("configured,host", [
+    ("https://NODE.private.ts.net:443/", "127.0.0.1:8766"),
+    ("", "node.private.ts.net"),
+])
+def test_serve_https_read_restart_and_origin_guard(settings, configured, host):
+    settings.notification_external_url = configured
+    origin = "https://node.private.ts.net"
+    request = {"Origin": origin, "X-Forwarded-Proto": "https", "Sec-Fetch-Site": "same-origin"}
+    base = "http://" + host
+    app = create_app(settings, FakeRunner())
+    with TestClient(app, base_url=base, client=("127.0.0.1", 39420)) as gui:
+        db = app.state.manager.db
+        for tid in ("alpha", "beta", "gamma"):
+            task(db, tid, status="completed", task_outcome="needs_input")
+        url = "/api/notifications"
+        ids = [row["id"] for row in gui.get(url).json()["items"]]
+        assert len(ids) == 3
+        read = url + "/read"
+        assert gui.post(read, headers=request, json={"ids": ids[:1]}).status_code == 200
+        assert gui.get(url + "/count").json()["unread"] == 2
+        info = gui.get(url + "/settings", headers=request).json()["origins"]
+        assert info["backend"] == base and info["https"] == origin
+        for spoof in ({"Origin": "null"}, {"Origin": origin + ":8443"}, {"Sec-Fetch-Site": "cross-site"},
+                      {"Origin": origin + ".evil.example", "X-Forwarded-Host": "node.private.ts.net.evil.example"},
+                      {"Origin": "https://other.private.ts.net", "Forwarded": 'proto=https;host=other.private.ts.net'}):
+            assert gui.post(read, headers=request | spoof, json={"ids": ids}).status_code == 403
+        assert gui.get(url + "/count").json()["unread"] == 2
+        assert gui.post(read, headers=request, json={"ids": ids}).status_code == 200
+        assert gui.post(read, headers=request, json={"ids": ids}).status_code == 200
+        assert gui.get(url + "/count").json()["unread"] == 0
+    with TestClient(create_app(settings, FakeRunner()), base_url=base) as again:
+        rows = again.get(url + "?action=true").json()["items"]
+        assert len(rows) == 3 and all(row["seen"] and row["resolved"] is None for row in rows)
+        assert again.get(url + "/count").json()["unread"] == 0
+
+
+def test_invalid_link_and_untrusted_forwarding(settings):
+    settings.notification_external_url = "https://user:secret@node.private.ts.net/path"
+    app = create_app(settings, FakeRunner())
+    url = "/api/notifications"
+    with TestClient(app, base_url="http://127.0.0.1:8766") as gui:
+        info = gui.get(url + "/settings")
+        assert info.json()["origins"]["invalid"] and "secret" not in info.text
+        assert not info.json()["external_link"]
+        assert gui.post(url + "/read", json={"ids": [1]},
+                        headers={"Origin": "https://node.private.ts.net"}).status_code == 403
+    settings.notification_external_url = ""
+    app = create_app(settings, FakeRunner())
+    with TestClient(app, base_url="http://node.private.ts.net", client=("192.0.2.1", 1000)) as gui:
+        headers = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1",
+                   "Origin": "https://node.private.ts.net", "Sec-Fetch-Site": "same-origin"}
+        response = gui.post(url + "/read", headers=headers, json={"ids": [1]})
+        assert response.status_code == 403 and response.json()["detail"]["code"] == "origin_rejected"
+
+
+@pytest.mark.parametrize("operation", ["mark_read", "listing"])
+def test_read_failure_is_safe_and_independent_of_task(settings, monkeypatch, operation):
+    import sqlite3
+
+    configure_owner(settings)
+    app = create_app(settings, FakeRunner())
+    with TestClient(app, base_url="https://testserver") as gui:
+        url = "/api/notifications"
+        assert gui.post(url + "/read", json={"ids": [1]}).status_code == 401
+        assert login(gui).status_code == 303
+        db = app.state.manager.db
+        task(db, status="completed", task_outcome="needs_input")
+        notice = gui.get(url).json()["items"][0]
+        before = db.get_task("task")
+
+        def unavailable(*args):
+            raise sqlite3.OperationalError("private path")
+
+        with monkeypatch.context() as m:
+            m.setattr(store, operation, unavailable)
+            reply = gui.get(url) if operation == "listing" else gui.post(url + "/read", json={"ids": [notice["id"]]})
+            assert reply.status_code == 503 and reply.json()["detail"]["code"] == "notice_database"
+            assert "private path" not in reply.text
+            assert gui.get(url + "/count").json()["unread"] == 1
+        assert gui.get(url).json()["unread"] == 1
+        assert gui.post(url + "/read", json={"ids": [notice["id"]]}).is_success
+        assert gui.get(url + "/count").json()["unread"] == 0
+        assert db.get_task("task") == before
+
+
+def test_loopback_https_login_without_origin_keeps_secure_cookie(settings):
+    configure_owner(settings)
+    settings.notification_external_url = "https://node.private.ts.net"
+    app = create_app(settings, FakeRunner())
+    with TestClient(app, base_url="http://127.0.0.1:8766", client=("127.0.0.1", 43820)) as gui:
+        gui.headers["X-Forwarded-Proto"] = "https"
+        response = login(gui)
+        assert response.status_code == 303
+        attributes = response.headers["set-cookie"].split("; ")[1:]
+        assert {"Secure", "HttpOnly", "SameSite=strict"} <= set(attributes)

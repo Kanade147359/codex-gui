@@ -79,4 +79,4 @@ setup_ssh_agent
 HOST="${CODEX_GUI_HOST:-127.0.0.1}"
 PORT="${CODEX_GUI_PORT:-8765}"
 echo "Codex GUI: http://${HOST}:${PORT}"
-exec .venv/bin/python -m uvicorn --factory app.main:create_app --host "$HOST" --port "$PORT"
+exec .venv/bin/python -m uvicorn --no-proxy-headers --factory app.main:create_app --host "$HOST" --port "$PORT"

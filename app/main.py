@@ -81,8 +81,13 @@ def create_app(settings: Optional[Settings] = None, runner: Optional[CodexRunner
                             content={'detail': {'message': str(error), 'code': 'invalid_attachment' if isinstance(error, AttachmentError) else 'task_file'}})
     app.state.settings = settings
     app.state.gui_auth = GuiAuth(db, settings)
+    try:
+        origin = external_origin(settings.notification_external_url)
+    except ValueError:
+        # A malformed link must not take down the task manager or become a trusted Origin.
+        origin = ""
     app.state.notices = Notifications(db, settings, app.state.gui_auth, ntfy_targets(settings.notification_ntfy_targets),
-                                      external_origin(settings.notification_external_url))
+                                      origin)
     app.middleware("http")(guard)
     app.include_router(gui_auth_router)
     app.include_router(notification_router)

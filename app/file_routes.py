@@ -1,6 +1,6 @@
 """Files and artifacts API. Existing task/attachment APIs remain compatible."""
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -9,12 +9,12 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from .attachments import AttachmentError
+from .gui_auth import require_origin
 from .task_files import FileError, MAX_DOWNLOAD, MAX_PREVIEW, MAX_ZIP_FILES, chunks
 
 
 def same_origin(request: Request):
-    origin = request.headers.get('origin')
-    if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and (urlsplit(origin).scheme, urlsplit(origin).netloc) != (request.url.scheme, request.url.netloc)):
+    if not require_origin(request):
         raise HTTPException(403, detail={'message': '同一オリジンから操作してください。', 'code': 'file_origin'})
 
 
