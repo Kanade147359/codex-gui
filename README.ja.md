@@ -120,7 +120,7 @@ Dashboard の **Codex CLI** に、タスクと共通の `CODEX_BIN`（既定は 
 
 Linux・WSL・macOS で実行ファイルのリンク先から配布元を判定します。npm 版は [@openai/codex の latest](https://registry.npmjs.org/@openai%2fcodex/latest)、Homebrew 版は [codex cask](https://formulae.brew.sh/cask/codex)、standalone 版や判別できないラッパーは [OpenAI の GitHub Releases](https://github.com/openai/codex/releases/latest) と比較します。配布時期は異なることがあります。SemVer のプレリリースは通知対象外です。
 
-CLI 未検出、実行失敗、通信失敗、解析失敗を「更新なし」と区別します。実行は 5 秒、通信は 10 秒でタイムアウトし、自動再試行は 5 分から設定間隔を上限に倍増します。プロキシ環境変数は使わず、認証情報やプロジェクト情報を送信しません。実行するのは `--version` のみで、モデルの利用枠は消費しません。GUI 自体の更新とは独立しており、CLI のインストールや更新、app-server の再起動は行いません。
+CLI 未検出、実行失敗、バージョン解析失敗、GitHub API 取得失敗、その他の配布元エラーを区別します。CLI の実行は 5 秒、通信は 10 秒でそれぞれタイムアウトを表示し、自動再試行は 5 分から設定間隔を上限に倍増します。プロキシ環境変数は使わず、認証情報やプロジェクト情報を送信しません。実行するのは `--version` のみで、モデルの利用枠は消費しません。GUI 自体の更新とは独立しており、CLI のインストールや更新、app-server の再起動は行いません。
 
 exec で `./codex` などの相対パスを指定すると、worktree ごとに異なるファイルを実行できるため、更新確認を見送ります。`CODEX_BIN` には絶対パスか PATH 上のコマンド名を指定してください。
 
@@ -190,7 +190,7 @@ CODEX_GUI_BROWSER=1 .venv/bin/python -m pytest tests/test_ui_attachments_browser
 
 ### Recommended model
 
-Dashboard には直近90日で比較対象が最も多いグループを表示します。New Task では冒頭512文字の英日キーワードと文字数（200字以下、1,000字以下、それ以上）を種類と規模の目安にします。下書きの判定はブラウザ内で完結します。モデル・推論強度・速度の選択は変更しません。
+Dashboard には直近90日で最も件数の多いタスク分類の推奨と、全分類の実測を表示します。モデル・推論設定・速度ごとに集計し、推奨候補件数と除外分を含む実測件数を表示します。比較の詳細には除外理由、Gate 通過率と Wilson 法の95%信頼区間、再試行を含むタスク実行時間の中央値と最近順位法による P95 を表示します。New Task では冒頭512文字の英日キーワードと文字数（200字以下、1,000字以下、それ以上）を種類と規模の目安にします。下書きの判定はブラウザ内で完結します。モデル・推論強度・速度の選択は変更しません。
 
 - CLI のカタログを更新すると新しい候補も評価します。同等の履歴がなければ推奨を保留し、手動選択を維持します。
 - 各5件以上で全試行の使用量がそろった構成を2つ以上比較します。Completion Gate 通過率が90%以上かつ最高値から5ポイント以内の構成を対象に、再試行や未通過分を含む入力と出力の合計を通過件数で割り、最小の構成を提案します。キャッシュ入力と推論出力は内数です。サブスクリプション利用枠は計算に使いません。
@@ -201,7 +201,7 @@ Dashboard には直近90日で比較対象が最も多いグループを表示�
 | 設定 | 既定 | 備考 |
 | --- | --- | --- |
 | Model | Codex default または明示した `CODEX_GUI_PREFERRED_MODEL` | `Use Codex default` / `Other…` も選べる |
-| Reasoning | 既定モデルでは Codex の設定を優先。未設定時は対応していれば **Low** | `Auto` = Codex / モデルの既定。選べるのはそのモデルが対応する値だけ（Low〜Ultra） |
+| Reasoning | 既定モデルでは Codex の設定を優先。未設定時は対応していれば **Low** | `Auto` は Codex またはモデルの既定値を使用します。選択肢は CLI カタログに従います。 |
 | Speed | **Standard** | Fast を選ぶと小さく *Fast mode consumes included usage more quickly.* |
 | Output verbosity | **Low**（Advanced） | `model_verbosity` |
 | Auto approve | **ON** | `--approve-for-me` 相当（[自動承認とネットワーク](#自動承認とネットワーク)） |

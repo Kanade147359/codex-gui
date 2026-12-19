@@ -70,7 +70,18 @@ def test_all_recorded_attempts_and_models_count_once_in_usage():
     assert usage["turns"] == 3 and usage["unpriced_turns"] == 1
     assert usage["input_tokens"] == 220 and usage["output_tokens"] == 40
     assert usage["cached_input_tokens"] == 150 and usage["total_tokens"] == 260
+    assert usage["uncached_input_tokens"] == 70
+    assert usage["reasoning_output_tokens"] == 12 and usage["reasoning_turns"] == 3
     assert usage["estimated"]["turns"] == 1 and usage["exact"]["turns"] == 1
+
+
+@pytest.mark.parametrize("reasoning", [None, -1, 21])
+def test_missing_or_invalid_reasoning_keeps_output_and_coverage(reasoning):
+    rows = [dict(turn(100, 80, 20), reasoning_output_tokens=r) for r in (reasoning, 4)]
+    usage = aggregate([(r, SOL, "default", False) for r in rows])
+    assert usage["output_tokens"] == 40 and usage["total_tokens"] == 240
+    assert usage["reasoning_output_tokens"] is None and usage["reasoning_turns"] == 1
+    assert usage["reported_reasoning_tokens"] == 4
 
 
 def test_zero_input():

@@ -147,9 +147,11 @@ def turn_efficiency(turn: dict, task_model: Optional[str] = None, task_tier: Opt
     cached = min(cached_raw, inp)  # cached > input is impossible: clamp to input and flag it
     write = min(max(int(write_raw or 0), 0), inp - cached)
     anomaly = anomaly or int(write_raw or 0) > inp - cached
+    reasoning = turn.get("reasoning_output_tokens")
     model = (turn.get("model") or task_model or "").strip()
     tier = turn.get("service_tier") or task_tier
     res = {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": out,
+           "reasoning_output_tokens": reasoning if isinstance(reasoning, int) and 0 <= reasoning <= out else None,
            "cache_write_tokens": write, "uncached_regular_tokens": inp - cached - write,
            "cache_hit_rate": cached / inp * 100 if inp else None,
            "usage_exact": (turn.get("status") or "completed") == "completed", "anomaly": anomaly,
@@ -225,6 +227,7 @@ def aggregate(rows: Iterable[tuple[dict, Optional[str], Optional[str], bool]]) -
     only the completed turns, `estimated` only the rest."""
     exact, estimated, total = _bucket(), _bucket(), _bucket()
     tokens = {"input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 0}
+    reasoning_tokens = reasoning_turns = 0
     unpriced = anomalies = lc_requests = no_request_data = 0
     fast_tasks, auto_review = set(), False
     for turn, model, tier, auto in rows:
@@ -233,6 +236,9 @@ def aggregate(rows: Iterable[tuple[dict, Optional[str], Optional[str], bool]]) -
         tokens["output_tokens"] += e["output_tokens"]
         tokens["cached_input_tokens"] += e["cached_input_tokens"]
         tokens["cache_write_input_tokens"] += e["cache_write_tokens"]
+        if e["reasoning_output_tokens"] is not None:
+            reasoning_tokens += e["reasoning_output_tokens"]
+            reasoning_turns += 1
         anomalies += e["anomaly"]
         auto_review = auto_review or bool(auto)
         if e["speed"] == SPEED_FAST:
@@ -259,10 +265,12 @@ def aggregate(rows: Iterable[tuple[dict, Optional[str], Optional[str], bool]]) -
         notes.append(f"{unpriced} turn(s) are not included in savings: {UNPRICED} (unknown model or service tier).")
     if anomalies:
         notes.append(f"{anomalies} turn(s) reported cached input above input; cached was clamped to input.")
-    return {"pricing_version": PRICING_VERSION, "pricing_source": SOURCE,
-            "turns": exact["turns"] + estimated["turns"] + unpriced, "unpriced_turns": unpriced,
+    turns = exact["turns"] + estimated["turns"] + unpriced
+    return {"pricing_version": PRICING_VERSION, "pricing_source": SOURCE, "turns": turns, "unpriced_turns": unpriced,
             "anomalies": anomalies, "input_tokens": tokens["input_tokens"],
             "output_tokens": tokens["output_tokens"],
+            "reasoning_output_tokens": reasoning_tokens if reasoning_turns and reasoning_turns == turns else None,
+            "reported_reasoning_tokens": reasoning_tokens if reasoning_turns else None, "reasoning_turns": reasoning_turns,
             "total_tokens": tokens["input_tokens"] + tokens["output_tokens"],
             "cached_input_tokens": tokens["cached_input_tokens"],
             "cache_write_input_tokens": tokens["cache_write_input_tokens"], "long_context_requests": lc_requests,
