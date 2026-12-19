@@ -43,10 +43,13 @@ def external_origin(value):
     if not value:
         return ""
     u = url(value)
-    if (u.path not in ("", "/") or u.query or u.hostname == "localhost" or u.hostname.endswith(".localhost")
+    if (u.path not in ("", "/") or "?" in value or "#" in value or u.netloc.endswith(":")
+            or u.hostname == "localhost" or u.hostname.endswith(".localhost")
             or _loopback(u.hostname)):
         raise ValueError("外部閲覧用URLには HTTPS のオリジンを指定してください")
-    return f"https://{u.netloc}"
+    # Browser Origin serialisation lowercases DNS names and omits default ports.
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    return "https://" + host + (f":{u.port}" if u.port and u.port != 443 else "")
 
 
 def _loopback(host):

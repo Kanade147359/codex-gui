@@ -22,35 +22,40 @@
     node.addEventListener("click", click);
     return node;
   }
-  async function refreshCount() {
-    try {
-      const { unread } = await api("GET", base + "/count");
-      const badge = q("#notice-count");
-      badge.hidden = !unread;
-      badge.textContent = unread > 99 ? "99+" : unread;
-      bell.setAttribute("aria-label", unread ? `通知、未読 ${unread} 件` : "通知");
-    } catch { /* A logged-out tab or offline browser has no current count. */ }
+  function explain(error) {
+    if (error.status === 401) return "ログインの有効期限が切れました。再ログインしてください（HTTP 401）。";
+    if (error.status) return error.message + "（HTTP " + error.status + "）";
+    if (error.name === "TimeoutError") return "サーバーからの応答がありません。";
+    if (error instanceof TypeError) return "通信に失敗しました。ネットワークを確認してください。";
+    return error.message;
+  }
+  function badge(unread) {
+    const node = q("#notice-count");
+    node.hidden = !unread;
+    node.textContent = unread > 99 ? "99+" : unread;
+    bell.setAttribute("aria-label", unread ? "通知、未読 " + unread + " 件" : "通知");
+    bell.removeAttribute("title");
+  }
+  function readApi(path) {
+    return api("GET", base + path, undefined, window.AbortSignal?.timeout?.(15000));
   }
   async function refreshHistory() {
     const ticket = ++version, params = new URLSearchParams();
     if (pageCursor.at(-1)) params.set("before", pageCursor.at(-1));
     if (q("#notice-action").checked) params.set("action", "true");
-    try {
-      const result = await api("GET", `${base}?${params}`);
-      if (ticket !== version) return;
-      q("#notice-status").textContent = result.items.length ? "" : "表示する通知はありません。";
-      nextCursor = result.next;
-      q("#notice-prev").disabled = pageCursor.length === 1;
-      q("#notice-next").disabled = !nextCursor;
-      shown = result.items.filter(item => item.seen === null).map(item => item.id);
-      q("#notice-read-page").disabled = shown.length === 0;
-      const list = q("#notice-items");
-      if (list.dataset.snapshot === JSON.stringify(result.items)) return;
-      list.dataset.snapshot = JSON.stringify(result.items);
-      list.replaceChildren(...result.items.map(renderNotice));
-    } catch (error) {
-      if (ticket === version) q("#notice-status").textContent = error.message;
-    }
+    const result = await readApi("?" + params);
+    if (ticket !== version) return;
+    badge(result.unread);
+    q("#notice-status").textContent = result.items.length ? "" : "表示する通知はありません。";
+    nextCursor = result.next;
+    q("#notice-prev").disabled = pageCursor.length === 1;
+    q("#notice-next").disabled = !nextCursor;
+    shown = result.items.filter(item => item.seen === null).map(item => item.id);
+    q("#notice-read-page").disabled = shown.length === 0;
+    const list = q("#notice-items");
+    if (list.dataset.snapshot === JSON.stringify(result.items)) return;
+    list.dataset.snapshot = JSON.stringify(result.items);
+    list.replaceChildren(...result.items.map(renderNotice));
   }
   function renderNotice(item) {
     const node = create("li", undefined, "notice-item");
@@ -81,48 +86,81 @@
     if (item.seen === null) node.append(button("既読にする", () => mark([item.id])));
     return node;
   }
+  let saving = false;
   async function mark(ids) {
-    if (!ids.length) return;
+    if (!ids.length || saving) return;
+    saving = true;
+    const errorNode = q("#notice-write-error");
+    errorNode.hidden = true;
     try {
       await api("POST", base + "/read", { ids });
+      version++;
       updates?.postMessage("changed");
       await refresh();
     } catch (error) {
-      q("#notice-status").textContent = error.message;
+      errorNode.textContent = "既読を保存できませんでした。" + explain(error);
+      errorNode.hidden = false;
+    } finally {
+      saving = false;
     }
   }
+  let timer, failures = 0;
   async function refresh() {
+    clearTimeout(timer);
     if (document.hidden) return;
     if (refreshing) { refreshAgain = true; return; }
     refreshing = true;
+    const status = q("#notice-sync");
     try {
-      await Promise.all([refreshCount(), center ? refreshHistory() : null]);
+      if (center) await refreshHistory();
+      else badge((await readApi("/count")).unread);
+      if (settings && q("#notice-policy").hidden) await loadSettings(true);
+      failures = 0;
+      if (status) status.hidden = true;
+    } catch (error) {
+      failures++;
+      const message = explain(error);
+      bell.title = message;
+      bell.setAttribute("aria-label", "通知 · " + message);
+      if (status) {
+        status.hidden = false;
+        status.textContent = message;
+      }
+      if (error.status === 401) {
+        q("#notice-count").hidden = true;
+        if (center) {
+          shown = [];
+          const list = q("#notice-items");
+          list.replaceChildren();
+          delete list.dataset.snapshot;
+          q("#notice-read-page").disabled = true;
+        }
+        if (settings) q("#notice-policy").hidden = true;
+      }
     } finally {
       refreshing = false;
-      if (refreshAgain) { refreshAgain = false; refresh(); }
+      const delay = failures ? Math.min(60000, 2000 * 2 ** failures) : center ? 4000 : 20000;
+      if (!document.hidden) timer = setTimeout(refresh, refreshAgain ? 0 : delay);
+      refreshAgain = false;
     }
   }
   if (center) {
-    q("#notice-action").onchange = () => { pageCursor = [null]; refreshHistory(); };
-    q("#notice-prev").onclick = () => { pageCursor.pop(); refreshHistory(); };
-    q("#notice-next").onclick = () => { if (nextCursor) { pageCursor.push(nextCursor); refreshHistory(); } };
     q("#notice-read-page").onclick = () => mark(shown);
-  }
-  if (updates) updates.onmessage = refresh;
-  let timer;
-  function visibleRefresh() {
-    clearInterval(timer);
-    if (!document.hidden) {
+    const navigate = () => {
+      version++;
+      q("#notice-read-page").disabled = true;
       refresh();
-      timer = setInterval(refresh, 20000);
-    }
+    };
+    q("#notice-action").onchange = () => { pageCursor = [null]; navigate(); };
+    q("#notice-prev").onclick = () => { pageCursor.pop(); navigate(); };
+    q("#notice-next").onclick = () => { if (nextCursor) { pageCursor.push(nextCursor); navigate(); } };
   }
-  document.addEventListener("visibilitychange", visibleRefresh);
-  window.addEventListener("focus", refresh);
-  window.addEventListener("pageshow", visibleRefresh);
-  visibleRefresh();
+  const loadSettings = settings ? initSettings() : null;
+  if (updates) updates.onmessage = refresh;
+  document.addEventListener("visibilitychange", refresh);
+  for (const event of ["focus", "pageshow", "online"]) window.addEventListener(event, refresh);
+  refresh();
 
-  if (settings) initSettings();
   const requestPanel = q("#codex-requests");
   if (requestPanel) {
     let before = "";
@@ -255,6 +293,21 @@
     }
     function renderForm() {
       const external = model.can_manage_external;
+      const { backend, https, invalid, external: configured } = model.origins;
+      const here = location.origin;
+      const lines = [
+        "外部閲覧用URL　" + (configured || (invalid ? "設定が無効です" : "未設定")),
+        "ブラウザー　" + here,
+        "Backend　" + backend,
+        "許可された HTTPS Origin　" + (https || "なし"),
+      ];
+      if (invalid || (here !== backend && here !== https)) {
+        lines.push((invalid ? "URL にはパス・認証情報・クエリを含められません。" : "ブラウザーの Origin が一致しないため更新できません。")
+          + " CODEX_GUI_NOTIFICATION_EXTERNAL_URL に閲覧用 HTTPS オリジン（標準以外のポートも含む）を設定して GUI を再起動してください。");
+      } else if (https && here === https && !configured) {
+        lines.push("Tailscale Serve の接続を認識しました。外部通知にリンクを付ける場合は CODEX_GUI_NOTIFICATION_EXTERNAL_URL を設定してください。");
+      }
+      id("origins").textContent = lines.join("\n");
       id("external-status").textContent = model.external_disabled
         ? "サーバー設定で外部配信を停止しています。" : external
         ? (model.external_link ? "外部通知に設定済みの閲覧URLを使用します。" : "外部閲覧用URLが未設定です。外部にはリンクを送信しません。")
@@ -341,14 +394,14 @@
       }));
     }
     async function read(render = false) {
-      model = await api("GET", base + "/settings");
+      model = await readApi("/settings");
       if (render) renderForm();
       renderStatus();
     }
     async function run(action, success) {
       message.textContent = "";
       try { await action(); await read(); message.textContent = success; }
-      catch (error) { message.textContent = error.message; if (model) renderStatus(); }
+      catch (error) { message.textContent = explain(error); if (model) renderStatus(); }
     }
     form.onsubmit = async event => {
       event.preventDefault();
@@ -372,7 +425,7 @@
         updates?.postMessage("changed");
         refresh();
         message.textContent = "通知設定を保存しました。";
-      } catch (error) { message.textContent = error.message; }
+      } catch (error) { message.textContent = explain(error); }
     };
     id("refresh").onclick = () => run(() => Promise.resolve(), "配信結果を更新しました。");
     id("clear").onclick = () => {
@@ -407,6 +460,6 @@
     };
     for (const channel of ["push", "ntfy"]) id("test-" + channel).onclick = () => run(
       () => api("POST", base + "/test/" + channel), "テスト通知を予約しました。配信結果は「更新」で確認できます。");
-    read(true).catch(error => { message.textContent = error.message; });
+    return read;
   }
 })();

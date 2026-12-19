@@ -550,7 +550,9 @@ body.graph-wide .graph-shell { grid-template-columns:minmax(0,1fr); height:calc(
 .notice-bell { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; }
 .notice-count { background: #244b80; color: #eff6ff; border-radius: 12px; padding: 0 6px; }
 .gui-logout { margin: 0; }
-.notice-page { max-width: 900px; }
+.notice-page { max-width: 900px; overflow-wrap: anywhere; }
+#notice-origins { white-space: pre-line; margin: 10px 0; }
+#notice-sync, #notice-write-error { border-left: 3px solid currentColor; padding-left: 10px; }
 .notice-heading, .notice-controls, .notice-item-meta { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .notice-heading { justify-content: space-between; }
 .notice-list { margin: 16px 0; padding: 0; list-style: none; }

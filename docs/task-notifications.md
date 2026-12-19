@@ -36,6 +36,14 @@ ntfy の設定例です。トークンを使用する場合はトピックに対
 2. Codex GUI の待受は既定の `127.0.0.1:8765` を使い、既存の Tailscale Serve の HTTPS プロキシを経由します。`CODEX_GUI_NOTIFICATION_EXTERNAL_URL` には利用端末で開く Tailscale の HTTPS オリジンを設定します。外部配信を使う場合はパスワードファイルも用意します。設定を反映する際は通常の運用手順でサービスを再起動してください。アプリの起動時に既存 SQLite へ通知用のテーブルが追加されます。 [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
 3. iOS／iPadOS 16.4 以降で Tailscale の HTTPS URL を開き、共有メニューからホーム画面に追加します。ホーム画面のアイコンから起動してログインし、通知設定で Web Push を有効にします。「このブラウザーを登録」で権限を許可し、テスト通知を送ります。 [WebKit の iOS／iPadOS Web Push ガイド](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)
 
+### 既読の保存が HTTP 403 になるとき
+
+「通知設定」でブラウザーと Backend の Origin、外部閲覧用URLを確認します。HTTPS を HTTP に中継する場合、ブラウザーの Origin を許可するには、起動環境で例えば `CODEX_GUI_NOTIFICATION_EXTERNAL_URL=https://desktop.example.ts.net` を指定します。標準以外のポート番号は含め、パスや認証情報は含めません。通常の再起動後に「許可された HTTPS Origin」がブラウザーの値と一致することを確認してください。
+
+`run.sh` は接続元を転送ヘッダーで置き換えません。URL 未設定でも、ループバックからの接続で元の Tailscale Serve の Host を保持し、`X-Forwarded-Proto: https` を一つだけ渡す場合は同じホスト・ポートの HTTPS Origin を認識します。Host を書き換える構成や WSL の中継で接続元が異なる場合は外部閲覧用URLの設定が必要です。`X-Forwarded-Host` と `Forwarded` から許可先は追加しません。
+
+通知履歴を開いている端末は既読状態を定期的に同期します。通信が戻ると自動で再取得します。ログイン期限切れなら再ログインし、保存に失敗した通知が未読のままなら再度既読にしてください。
+
 ntfy の宛先やトピックを変更した場合は設定の再保存が必要です。再保存後に発生した通知から新しい宛先へ配信します。外部配信を停止するには該当経路を無効にして保存します。端末だけを止める場合は端末一覧で解除します。ログアウトすると現在のログインに属する購読が解除されます。GUI のパスワードやログイン名を変更した場合、既存セッションは失効し、外部配信には新しいログインで設定の保存と端末再登録が必要です。VAPID 鍵は端末の初回登録時に作成し、Codex GUI の SQLite データとともに保持されます。鍵と購読情報を含むDBのバックアップはアクセスを制限してください。
 
 ## 配信と履歴

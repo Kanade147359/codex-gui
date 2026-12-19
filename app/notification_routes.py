@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from . import notification_store as store
+from .gui_auth import origins
 from .notification_delivery import Policy
 from .notification_transport import generate_vapid, public_vapid, validate_subscription
 from .routes import TEMPLATES
@@ -55,7 +56,7 @@ def history(request: Request, before: int = Query(2**63-1, ge=1, le=2**63-1), ac
     n = service(request)
     with n.db._lock:
         policy = n.policy(n.db._conn).in_app
-        return store.listing(n.db, before, action, limit, policy)
+        return {**store.listing(n.db, before, action, limit, policy), "unread": store.count(n.db, policy)}
 
 
 @router.get("/api/notifications/count")
@@ -119,7 +120,7 @@ def get_policy(request: Request):
                 "events": {k: v[:2] for k, v in store.LABELS.items()
                 if k not in ("test", "summary")}, "can_manage_external": bool(ident),
                 "login_enabled": n.auth.enabled, "external_disabled": n.settings.notification_external_disabled, "targets": sorted(n.targets) if ident else [],
-                "external_link": bool(n.origin), "devices": [dict(r) for r in devices],
+                "external_link": bool(n.origin), "origins": origins(request), "devices": [dict(r) for r in devices],
                 "channel_ready": {k: bool(ident and n._authorized(c, k, policy)) for k in ("push", "ntfy")},
                 "results": [dict(r) for r in results]}
 
